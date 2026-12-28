@@ -1,0 +1,1487 @@
+"""FastAPI entrypoint for deal-monitor Phase 2.1.
+
+Webhook:
+  auth -> parse -> short transaction persists raw event_log (pending for LLM) + dedup claim
+  -> returns 200 immediately; background worker then runs:
+     parse-cache reuse / DeepSeek atomic extraction (direct, no proxy, quota, retry policy)
+     -> deterministic pricing -> completed-day ledger benchmark (cold-start Xianbao reference)
+     -> immutable price_history append -> alert decision
+     -> atomic (event update + pending placeholder + notify_queue) in one transaction
+     -> atomic-claim dispatcher sends ringing HTML card; delivery writes 12h cooldown.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import re
+import sys
+import time
+import urllib.parse
+from contextlib import asynccontextmanager, suppress
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import JSONResponse
+
+from app import __version__
+from app.adapters.xianbao import parse_xianbao_payload
+from app.benchmark import XianbaoPriceClient, beijing_day
+from app.calculator import CALC_VERSION, SPEC_WARNING_REASONS
+from app.config import BASE_DIR, RuleSet, Settings, load_rules, load_settings
+from app.db import (
+    DECISION_ANALYZED,
+    DECISION_DROPPED_DEDUP,
+    DECISION_DROPPED_DYNAMIC_BLOCK,
+    DECISION_DROPPED_GATE,
+    DECISION_DROPPED_NON_TARGET,
+    DECISION_DROPPED_RULE,
+    DECISION_SAMPLED,
+    cancel_removed_broadcasts,
+    claim_pending_event,
+    claim_system_alert,
+    check_db_health,
+    commit_event_outcome,
+    fetch_pending_event_ids,
+    get_event_row,
+    get_last_event_ts,
+    get_llm_usage,
+    get_parse_cache,
+    get_parse_observability,
+    ingest_webhook_deal,
+    init_db,
+    put_parse_cache,
+    reserve_llm_call,
+    reset_processing_events,
+    update_event_result,
+)
+from app.health import HeartbeatMonitor, cleanup_loop, heartbeat_loop
+from app.llm_parser import (
+    DeepSeekClient,
+    LLMCapExceeded,
+    LLMConfigError,
+    LLMParseError,
+    PROMPT_VERSION,
+    build_parse_cache_key_for_deal,
+    llm_error_reason,
+    parse_analysis_json,
+)
+from app.cards import CardDeliveryService, build_reply_markup, render_card_plain
+from app.media_fetcher import CardMedia, MediaFetcher, validate_article_url
+from app.models import RawDeal, WebhookResponse
+from app.notifications import NotificationDispatcher
+from app.pipeline import evaluate_analysis, persist_analysis_side_effects
+from app.prefilter import build_fingerprint_key, evaluate, evaluate_gates
+from app.reports import monthly_report_loop
+from app.telegram_bot import TelegramBot
+from app.watches import (
+    handle_webhook_watch_alerts,
+    record_watch_seen_for_deal,
+    watch_poll_loop,
+)
+from app.xianbao_public import XianbaoPublicClient, extract_xianbao_article_id
+
+logger = logging.getLogger("deal_monitor")
+
+MAX_BODY_BYTES = 256 * 1024
+BROADCAST_PRODUCT_KINDS = frozenset({"hot", "normal", "price_drop", "spec_warning"})
+LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+LOG_FILE_MAX_BYTES = 10 * 1024 * 1024
+LOG_FILE_BACKUPS = 3
+
+_UNPARSEABLE = object()
+_AUTO = object()
+
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+def setup_logging(log_dir: str | Path) -> None:
+    """RotatingFileHandler app.log (10MB x 3) + stdout; redact noisy HTTP clients."""
+    directory = Path(log_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter(LOG_FORMAT)
+
+    file_handler = RotatingFileHandler(
+        directory / "app.log",
+        maxBytes=LOG_FILE_MAX_BYTES,
+        backupCount=LOG_FILE_BACKUPS,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        with suppress(Exception):
+            handler.close()
+    root.setLevel(logging.INFO)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(name)
+        uv_logger.handlers.clear()
+        uv_logger.propagate = True
+
+    # httpx logs full request URLs at INFO, which would expose the TG bot token.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def _redact(text: Any, secret: str) -> str:
+    value = str(text)
+    if not secret:
+        return value
+    return value.replace(secret, "***")
+
+
+def _one_line(value: Any, limit: int = 120) -> str:
+    if value is None:
+        return ""
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+# ---------------------------------------------------------------------------
+# Payload parsing (tolerant: JSON object, JSON scalar, form-urlencoded, raw text)
+# ---------------------------------------------------------------------------
+def _decode_body(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("gb18030")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace")
+
+
+def _parse_payload(raw_text: str, content_type: str | None) -> dict[str, Any]:
+    stripped = raw_text.strip()
+    if stripped:
+        try:
+            parsed: Any = json.loads(stripped)
+        except (ValueError, TypeError):
+            parsed = _UNPARSEABLE
+        if parsed is not _UNPARSEABLE:
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, str):
+                return {"text": parsed}
+            return {"value": parsed}
+
+    content_type_lower = (content_type or "").lower()
+    looks_like_form = "application/x-www-form-urlencoded" in content_type_lower or (
+        "=" in stripped and not stripped.startswith(("{", "["))
+    )
+    if looks_like_form and stripped:
+        try:
+            pairs = urllib.parse.parse_qs(stripped, keep_blank_values=True)
+        except Exception:
+            pairs = {}
+        if pairs:
+            flattened: dict[str, Any] = {}
+            for key, values in pairs.items():
+                flattened[key] = values[0] if len(values) == 1 else values
+            return flattened
+
+    if stripped:
+        return {"text": stripped}
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Lifespan helpers
+# ---------------------------------------------------------------------------
+def _load_rules_with_fallback(settings: Settings) -> tuple[RuleSet, str, str | None]:
+    try:
+        return load_rules(settings.rules_path), settings.rules_path, None
+    except Exception as exc:
+        example = BASE_DIR / "config" / "rules.example.yaml"
+        try:
+            same_file = Path(settings.rules_path).resolve() == example.resolve()
+        except OSError:
+            same_file = False
+        if not same_file and example.is_file():
+            warning = (
+                f"规则文件 {settings.rules_path} 解析失败：{exc}；"
+                f"当前已回退使用示例规则 {example}，请修正 config/rules.yaml 后重启。"
+            )
+            logger.error(warning)
+            return load_rules(example), str(example), warning
+        raise
+
+
+async def _maybe_close(obj: Any) -> None:
+    if obj is None:
+        return
+    close = getattr(obj, "aclose", None)
+    if close is None:
+        return
+    try:
+        await close()
+    except Exception:  # pragma: no cover
+        pass
+
+
+def _schedule_background(app: FastAPI, coro: Any, *, name: str) -> asyncio.Task[Any]:
+    """Track fire-and-forget background tasks so they are cancelled cleanly on shutdown."""
+    tasks: set[asyncio.Task[Any]] = app.state.background_tasks
+    task = asyncio.create_task(coro, name=name)
+    tasks.add(task)
+
+    def _done(t: asyncio.Task[Any]) -> None:
+        tasks.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:  # pragma: no cover - defensive
+            logger.error("后台任务 %s 异常退出：%s", t.get_name(), type(exc).__name__)
+
+    task.add_done_callback(_done)
+    return task
+
+
+def _deal_from_event_row(row: dict[str, Any]) -> Any:
+    """Rebuild RawDeal from the durably persisted raw payload."""
+    raw_payload = str(row.get("raw_payload") or "")
+    payload = _parse_payload(raw_payload, None)
+    deal = parse_xianbao_payload(payload, raw_text=raw_payload)
+    if not deal.source and row.get("source"):
+        deal = deal.model_copy(update={"source": str(row.get("source"))})
+    return deal
+
+
+def _prefilter_tag_from_pending_reason(reason: str) -> str:
+    text = str(reason or "")
+    marker = "prefilter:"
+    if marker in text:
+        return text.split(marker, 1)[1].strip() or "none"
+    return "none"
+
+
+_STEPS_SPEC_PRICE_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:g|kg|ml|l|斤|克|千克|公斤|毫升|升|抽|卷|颗|粒|片|袋|包|盒|瓶|支|件|个))"
+    r"|(?:[¥￥]\s*\d+(?:\.\d+)?)"
+    r"|(?:\d+(?:\.\d+)?\s*元)",
+    re.IGNORECASE,
+)
+
+
+def _steps_have_spec_or_price(steps: list[str] | None) -> bool:
+    for step in steps or []:
+        if _STEPS_SPEC_PRICE_RE.search(str(step or "")):
+            return True
+    return False
+
+
+def _norm_info_text(value: Any) -> str:
+    text = str(value or "").casefold()
+    return re.sub(r"[\s，,。.;；:：!！?？()（）\[\]【】\-_/|]+", "", text)
+
+
+def _steps_add_new_info(deal: RawDeal, steps: list[str] | None) -> bool:
+    """Skip the second LLM call when fetched steps add no new spec/price evidence."""
+    step_list = [str(s or "").strip() for s in (steps or []) if str(s or "").strip()]
+    if not step_list:
+        return False
+    combined = " ".join([
+        str(getattr(deal, "title", "") or ""),
+        str(getattr(deal, "summary", "") or ""),
+        str(getattr(deal, "content", "") or ""),
+        str(getattr(deal, "category_raw", "") or ""),
+        str(getattr(deal, "price_raw", "") or ""),
+        str(getattr(deal, "history_low", "") or ""),
+    ])
+    orig_norm = _norm_info_text(combined)
+    for step in step_list:
+        for match in _STEPS_SPEC_PRICE_RE.finditer(step):
+            token = _norm_info_text(match.group(0))
+            if token and token not in orig_norm:
+                return True
+    return False
+
+
+def _needs_steps_reprice(outcome: Any, deal: Any, media: Any) -> bool:
+    """Only SMZDM-fetched steps for an initially spec-incomplete quote qualify (once)."""
+    if media is None or not getattr(media, "buy_steps", None):
+        return False
+    ref = getattr(media, "ref", None)
+    source = str(getattr(ref, "source", "") or "")
+    if source and source != "smzdm":
+        return False
+    steps = getattr(media, "buy_steps", None)
+    if not _steps_have_spec_or_price(steps):
+        return False
+    if not _steps_add_new_info(deal, steps):
+        return False
+    calc = getattr(outcome, "calc", None)
+    if calc is None:
+        return False
+    if (
+        getattr(calc, "ok", False)
+        and getattr(calc, "order_total_known", False)
+        and getattr(calc, "ledger_eligible", False)
+        and not getattr(calc, "display_only", False)
+    ):
+        return False
+    return str(getattr(calc, "invalid_reason", "") or "") in SPEC_WARNING_REASONS
+
+
+def _deal_with_post_steps(deal: RawDeal, steps: list[str] | None) -> RawDeal:
+    lines: list[str] = []
+    for idx, step in enumerate(steps or [], start=1):
+        text = " ".join(str(step or "").split())
+        if text:
+            lines.append(f"{idx}. {text}")
+    if not lines:
+        return deal
+    block = "原帖怎么买步骤：\n" + "\n".join(lines)
+    if len(block) > 900:
+        block = block[:900]
+    base = str(deal.summary or "").strip()
+    if base:
+        room = max(0, 1000 - len(block) - 1)
+        prefix = base[:room].rstrip() if room > 0 else ""
+        summary = (prefix + "\n" + block) if prefix else block
+    else:
+        summary = block
+    summary = summary[:1000]
+    return deal.model_copy(update={"summary": summary})
+
+
+def _reprice_improved(outcome: Any) -> bool:
+    calc = getattr(outcome, "calc", None)
+    return bool(
+        getattr(outcome, "decision", "") == DECISION_ANALYZED
+        and calc is not None
+        and getattr(calc, "ok", False)
+        and getattr(calc, "order_total_known", False)
+        and getattr(calc, "ledger_eligible", False)
+        and not getattr(calc, "display_only", False)
+    )
+
+
+async def _send_llm_config_alert(app: FastAPI, *, status_code: int | None, event_id: int) -> None:
+    """One Chinese TG alert per config-error signature per 24h (never leaks secrets)."""
+    settings: Settings = app.state.settings
+    key = f"alert:llm:config:{status_code or 'unknown'}"
+    try:
+        claimed = await asyncio.to_thread(
+            claim_system_alert, settings.db_path, key, int(time.time()), 86400
+        )
+    except Exception:
+        logger.exception("记录 DeepSeek 配置告警节流失败")
+        return
+    if not claimed:
+        return
+    bot = getattr(app.state, "bot", None)
+    if bot is None:
+        return
+    code_text = f"HTTP {status_code}" if status_code else "配置缺失"
+    text = (
+        f"⚠️ DeepSeek 接口配置异常（{code_text}），已停止对该条重试，24 小时内不再重复提醒。"
+        "请核对 DEEPSEEK_API_KEY、模型名或账户余额；线报原文已落盘保存（事件 #%s）。" % event_id
+    )
+    try:
+        await bot.send_message(text)
+    except Exception:
+        logger.warning("DeepSeek 配置异常提醒发送失败")
+
+
+async def _process_pending_event(app: FastAPI, event_id: int) -> None:
+    """Background worker: cache reuse / DeepSeek -> pricing -> ledger -> atomic enqueue."""
+    settings: Settings = app.state.settings
+    db_path = settings.db_path
+    try:
+        row = await asyncio.to_thread(claim_pending_event, db_path, event_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("领取待处理事件 #%s 失败", event_id)
+        return
+    if row is None:
+        return
+
+    try:
+        deal = _deal_from_event_row(row)
+    except Exception as exc:
+        logger.warning("待处理事件 #%s 原文重建失败：%s", event_id, type(exc).__name__)
+        await asyncio.to_thread(
+            update_event_result,
+            db_path,
+            event_id,
+            decision=DECISION_SAMPLED,
+            reason="llm_error:payload_rebuild",
+            now=int(time.time()),
+        )
+        return
+
+    fallback_reason = f"prefilter:{_prefilter_tag_from_pending_reason(row.get('reason') or '')}"
+    runtime: Settings = settings
+    deepseek = getattr(app.state, "deepseek", None)
+    llm_model = str(getattr(deepseek, "model", "") or runtime.deepseek_model) if deepseek is not None else runtime.deepseek_model
+    if deepseek is None:
+        await asyncio.to_thread(
+            update_event_result,
+            db_path,
+            event_id,
+            decision=DECISION_SAMPLED,
+            reason=fallback_reason,
+            now=int(time.time()),
+            llm_model=llm_model,
+            prompt_version=PROMPT_VERSION,
+            calc_version=CALC_VERSION,
+        )
+        return
+
+    # 1) Parse-cache reuse keyed by ALL six model inputs + model/prompt/calc versions.
+    cache_key = build_parse_cache_key_for_deal(
+        deal,
+        llm_model=llm_model,
+        prompt_version=PROMPT_VERSION,
+        calc_version=CALC_VERSION,
+    )
+    analysis = None
+    cache_hit = False
+    cached_model: str | None = None
+    if cache_key:
+        try:
+            cached = await asyncio.to_thread(get_parse_cache, db_path, cache_key)
+        except Exception:
+            cached = None
+        if cached:
+            try:
+                analysis = parse_analysis_json(str(cached.get("llm_json") or ""))
+                cache_hit = True
+                cached_model = str(cached.get("llm_model") or "") or None
+            except Exception:
+                analysis = None
+                cache_hit = False
+
+    # 2) DeepSeek atomic extraction with persistent daily cap.
+    if not cache_hit:
+        def quota_check() -> tuple[bool, int, int, bool]:
+            return reserve_llm_call(db_path, beijing_day(int(time.time())), runtime.daily_llm_cap)
+
+        try:
+            analysis = await deepseek.analyze(deal, quota_check=quota_check)
+        except asyncio.CancelledError:
+            raise
+        except LLMCapExceeded as exc:
+            logger.warning("DeepSeek 今日调用达到上限：%d/%d，暂停调用并降级采样", exc.used, exc.cap)
+            if exc.first_hit:
+                bot = getattr(app.state, "bot", None)
+                if bot is not None:
+                    try:
+                        await bot.send_message(
+                            f"⚠️ DeepSeek 今日调用已达上限（{exc.used}/{exc.cap}），已暂停自动解析，明日自动恢复；期间新线报仅本地门禁后采样落盘。"
+                        )
+                    except Exception:
+                        logger.warning("DeepSeek 熔断提醒发送失败")
+            await asyncio.to_thread(
+                update_event_result,
+                db_path,
+                event_id,
+                decision=DECISION_SAMPLED,
+                reason="llm_cap_reached",
+                now=int(time.time()),
+                llm_model=llm_model,
+                prompt_version=PROMPT_VERSION,
+                calc_version=CALC_VERSION,
+            )
+            return
+        except LLMConfigError as exc:
+            reason = llm_error_reason(exc)
+            logger.error("DeepSeek 配置错误（HTTP %s，不重试）事件 #%s", exc.status_code, event_id)
+            await _send_llm_config_alert(app, status_code=exc.status_code, event_id=event_id)
+            await asyncio.to_thread(
+                update_event_result,
+                db_path,
+                event_id,
+                decision=DECISION_SAMPLED,
+                reason=reason,
+                now=int(time.time()),
+                llm_model=llm_model,
+                prompt_version=PROMPT_VERSION,
+                calc_version=CALC_VERSION,
+            )
+            return
+        except LLMParseError as exc:
+            reason = llm_error_reason(exc)
+            if reason.startswith("llm_config_error"):
+                # Also treat config-looking LLMParseError (e.g. wrapped HTTP 400/401/403) as
+                # non-retryable config failure and alert once.
+                logger.error("DeepSeek 配置错误（不重试）事件 #%s：%s", event_id, reason)
+                match = re.search(r"http_(\d{3})", reason)
+                await _send_llm_config_alert(
+                    app, status_code=int(match.group(1)) if match else None, event_id=event_id
+                )
+            else:
+                logger.warning("DeepSeek 抽取失败（已降级采样落盘）事件 #%s：%s", event_id, reason)
+            await asyncio.to_thread(
+                update_event_result,
+                db_path,
+                event_id,
+                decision=DECISION_SAMPLED,
+                reason=reason,
+                now=int(time.time()),
+                llm_model=llm_model,
+                prompt_version=PROMPT_VERSION,
+                calc_version=CALC_VERSION,
+            )
+            return
+        except Exception as exc:
+            reason = llm_error_reason(LLMParseError(type(exc).__name__, code="error"))
+            logger.warning("DeepSeek 调用异常（已降级采样落盘）事件 #%s：%s", event_id, type(exc).__name__)
+            await asyncio.to_thread(
+                update_event_result,
+                db_path,
+                event_id,
+                decision=DECISION_SAMPLED,
+                reason=reason,
+                now=int(time.time()),
+                llm_model=llm_model,
+                prompt_version=PROMPT_VERSION,
+                calc_version=CALC_VERSION,
+            )
+            return
+
+    assert analysis is not None
+    llm_json = analysis.model_dump_json()
+    if cache_hit and cached_model:
+        llm_model = cached_model
+    if not cache_hit and cache_key:
+        try:
+            await asyncio.to_thread(
+                put_parse_cache,
+                db_path,
+                cache_key,
+                llm_json=llm_json,
+                llm_model=llm_model,
+                prompt_version=PROMPT_VERSION,
+                calc_version=CALC_VERSION,
+                now=int(time.time()),
+            )
+        except Exception:
+            logger.debug("写入解析缓存失败（已忽略）", exc_info=True)
+
+    # 3) Deterministic pricing -> completed-day benchmark -> immutable ledger -> alert decision.
+    finished_at = int(time.time())
+    chat_id = (
+        int(runtime.tg_allowed_chat_id)
+        if runtime.tg_enabled and runtime.tg_allowed_chat_id is not None
+        else None
+    )
+    runtime_rules = getattr(app.state, "rules", None)
+    cold_start_baselines = (
+        dict(getattr(runtime_rules, "cold_start_baselines", {}) or {})
+        if runtime_rules is not None
+        else None
+    )
+    try:
+        outcome = await evaluate_analysis(
+            db_path=db_path,
+            deal=deal,
+            analysis=analysis,
+            now=finished_at,
+            dry_run=runtime.dry_run,
+            chat_id=chat_id,
+            xianbao_client=getattr(app.state, "xianbao_client", None),
+            llm_model=llm_model,
+            region_province=runtime.user_region_province,
+            region_city=runtime.user_region_city,
+            region_hard_filter=runtime.region_hard_filter,
+            persist=False,
+            event_id=event_id,
+            cold_start_baselines=cold_start_baselines,
+            dairy_import_only=bool(getattr(app.state, "dairy_import_only", False)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception("分析后处理异常，已降级采样落盘：%s", type(exc).__name__)
+        await asyncio.to_thread(
+            update_event_result,
+            db_path,
+            event_id,
+            decision=DECISION_SAMPLED,
+            reason="analysis_error",
+            now=int(time.time()),
+            llm_json=llm_json,
+            llm_model=llm_model,
+            prompt_version=PROMPT_VERSION,
+            calc_version=CALC_VERSION,
+            cache_hit=cache_hit,
+        )
+        return
+
+    # On-demand public SMZDM fetch + compliant 线报酷 native Webhook images fallback
+    # ONLY for confirmed live pushes (existing policy). Network work stays outside DB txns.
+    media = None
+    webhook_image = None
+    media_fetcher = getattr(app.state, "media_fetcher", None)
+    if (
+        runtime.enable_photo_cards
+        and not runtime.dry_run
+        and outcome.notification is not None
+        and outcome.notification.snapshot_data
+        and media_fetcher is not None
+    ):
+        if getattr(deal, "url", ""):
+            try:
+                media = await media_fetcher.fetch_for_card(deal.url, budget=2.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("公开原帖取图/取步骤异常（已降级纯文字卡片）", exc_info=True)
+                media = None
+        has_media_image = bool(
+            media is not None
+            and (
+                getattr(media, "detail_image", None) is not None
+                or getattr(media, "product_image", None) is not None
+                or getattr(media, "detail_image_url", None)
+                or getattr(media, "main_image_url", None)
+            )
+        )
+        deal_images = [str(x) for x in (getattr(deal, "images", None) or []) if str(x or "").strip()]
+        if not has_media_image and deal_images and callable(getattr(media_fetcher, "fetch_webhook_image", None)):
+            try:
+                webhook_image = await media_fetcher.fetch_webhook_image(deal_images, budget=2.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Webhook 合规备选图下载异常（已降级纯文字卡片）", exc_info=True)
+                webhook_image = None
+            if webhook_image is not None:
+                image_url = str(getattr(webhook_image, "url", "") or "")
+                if media is None:
+                    media = CardMedia(
+                        ref=None,
+                        title=str(getattr(deal, "title", "") or ""),
+                        product_image=webhook_image,
+                        main_image_url=image_url or None,
+                    )
+                else:
+                    media.product_image = webhook_image
+                    media.main_image_url = image_url or None
+
+    # Feature 1 (v1.1.5): an initially spec-incomplete SMZDM quote whose public original-post
+    # steps contain spec/price facts is re-parsed ONCE through DeepSeek (same daily quota),
+    # then deterministically priced/booked again to remove the "spec missing above, spec in
+    # steps below" contradiction. Any failure keeps the original initial outcome.
+    reprice_ok = False
+    persist_deal = deal
+    if media is not None and deepseek is not None and _needs_steps_reprice(outcome, deal, media):
+        try:
+            steps_deal = _deal_with_post_steps(deal, getattr(media, "buy_steps", None))
+
+            def reprice_quota_check() -> tuple[bool, int, int, bool]:
+                return reserve_llm_call(
+                    db_path, beijing_day(int(time.time())), runtime.daily_llm_cap
+                )
+
+            second_analysis = await deepseek.analyze(steps_deal, quota_check=reprice_quota_check)
+            second_outcome = await evaluate_analysis(
+                db_path=db_path,
+                deal=steps_deal,
+                analysis=second_analysis,
+                now=finished_at,
+                dry_run=runtime.dry_run,
+                chat_id=chat_id,
+                xianbao_client=getattr(app.state, "xianbao_client", None),
+                llm_model=llm_model,
+                region_province=runtime.user_region_province,
+                region_city=runtime.user_region_city,
+                region_hard_filter=runtime.region_hard_filter,
+                persist=False,
+                event_id=event_id,
+                cold_start_baselines=cold_start_baselines,
+                dairy_import_only=bool(getattr(app.state, "dairy_import_only", False)),
+            )
+            if _reprice_improved(second_outcome):
+                outcome = second_outcome
+                analysis = second_analysis
+                llm_json = second_analysis.model_dump_json()
+                cache_hit = False
+                reprice_ok = True
+                persist_deal = steps_deal
+                logger.info(
+                    "原帖怎么买步骤补算成功 event_id=%s ledger=%s kind=%s",
+                    event_id,
+                    second_outcome.ledger_action,
+                    getattr(second_outcome.notification, "kind", None),
+                )
+            else:
+                logger.info("原帖怎么买步骤补算未改善，保留初判 event_id=%s", event_id)
+        except asyncio.CancelledError:
+            raise
+        except LLMCapExceeded as exc:
+            logger.warning(
+                "原帖步骤补算达到今日调用上限（%d/%d），保留初判 event_id=%s",
+                exc.used, exc.cap, event_id,
+            )
+        except LLMConfigError as exc:
+            logger.warning(
+                "原帖步骤补算配置错误（HTTP %s），保留初判 event_id=%s", exc.status_code, event_id
+            )
+        except Exception as exc:
+            logger.warning(
+                "原帖步骤补算失败，保留初判 event_id=%s：%s", event_id, type(exc).__name__
+            )
+
+    # Side effects are NOT written here: commit_event_outcome writes them once inside the
+    # same BEGIN IMMEDIATE transaction as snapshot/queue/event completion (rollback on failure).
+    reason = outcome.reason
+    if cache_hit:
+        reason = f"{reason};cache=hit"
+    if reprice_ok:
+        reason = f"{reason};reprice=steps_ok"
+    notification: dict[str, Any] | None = None
+    card_snapshot: dict[str, Any] | None = None
+    if outcome.notification is not None:
+        payload = outcome.notification
+        notification = {
+            "chat_id": payload.chat_id,
+            "html_text": payload.html_text,
+            "reply_markup_json": payload.reply_markup_json,
+            "kind": payload.kind,
+            "dedup_key": payload.dedup_key,
+            "unit_price": payload.unit_price,
+            "ttl_seconds": 7200,
+            "card_id": str(event_id),
+        }
+        if payload.snapshot_data:
+            snapshot = dict(payload.snapshot_data)
+            snapshot["card_id"] = str(event_id)
+            snapshot["event_id"] = int(event_id)
+            snapshot["chat_id"] = int(payload.chat_id)
+            if media is not None:
+                ref = getattr(media, "ref", None)
+                post_id_value = None
+                if ref is not None and getattr(ref, "post_id", None) is not None:
+                    post_id_value = str(ref.post_id)
+                if not post_id_value and getattr(deal, "url", ""):
+                    smzdm_ref = validate_article_url(deal.url)
+                    if smzdm_ref is not None:
+                        post_id_value = str(smzdm_ref.post_id)
+                if not post_id_value and getattr(deal, "url", ""):
+                    xianbao_article_id = extract_xianbao_article_id(deal.url)
+                    if xianbao_article_id:
+                        post_id_value = str(xianbao_article_id)
+                if not post_id_value and webhook_image is not None:
+                    webhook_url = str(
+                        getattr(webhook_image, "url", "") or getattr(media, "main_image_url", "") or ""
+                    ).strip()
+                    if webhook_url:
+                        post_id_value = "wb:" + hashlib.sha256(webhook_url.encode("utf-8")).hexdigest()[:16]
+                if post_id_value:
+                    snapshot["post_id"] = post_id_value
+                snapshot["detail_image_url"] = getattr(media, "detail_image_url", None)
+                if getattr(media, "main_image_url", None) and getattr(media, "product_image", None) is not None:
+                    snapshot["main_image_url"] = media.main_image_url
+                if getattr(media, "buy_steps", None):
+                    snapshot["buy_steps_json"] = json.dumps(media.buy_steps, ensure_ascii=False)
+                if getattr(media, "buy_url", None):
+                    snapshot["buy_url"] = media.buy_url
+            # Default first-screen state: steps expanded, price-detail image preferred.
+            snapshot["how_open"] = 1
+            snapshot["media_role"] = "price" if snapshot.get("detail_image_url") else "product"
+            # Store expanded native card text in queue (used only for plain fallbacks/tools;
+            # actual delivery is driven by the immutable snapshot).
+            notification["html_text"] = render_card_plain(
+                snapshot, how_open=True, layout=runtime.effective_layout
+            )
+            notification["reply_markup_json"] = json.dumps(
+                build_reply_markup(snapshot, how_open=True, layout=runtime.effective_layout, is_photo=False),
+                ensure_ascii=False,
+            )
+            card_snapshot = snapshot
+
+    # Optional pure read-only group/channel broadcasts: ONLY product cards (hot/normal/
+    # price_drop/spec_warning), sanitized (no personal compare, row-1 URL buttons only).
+    broadcast_notifications: list[dict[str, Any]] = []
+    if (
+        card_snapshot is not None
+        and notification is not None
+        and runtime.tg_broadcast_chat_ids
+        and str(notification.get("kind") or "") in BROADCAST_PRODUCT_KINDS
+    ):
+        b_kind = str(notification.get("kind") or "")
+        broadcast_html = render_card_plain(
+            card_snapshot, how_open=True, layout=runtime.effective_layout, broadcast=True
+        )
+        broadcast_markup = build_reply_markup(
+            card_snapshot, how_open=True, layout=runtime.effective_layout, is_photo=False, broadcast=True
+        )
+        broadcast_markup_json = json.dumps(broadcast_markup, ensure_ascii=False)
+        for broadcast_chat_id in runtime.tg_broadcast_chat_ids:
+            broadcast_notifications.append({
+                "chat_id": int(broadcast_chat_id),
+                "html_text": broadcast_html,
+                "reply_markup_json": broadcast_markup_json,
+                "kind": f"broadcast:{b_kind}",
+                "ttl_seconds": 7200,
+            })
+
+    # v1.1.7 custom watches (all persisted inside commit_event_outcome's single transaction):
+    #  - regular product card triggered => mark matching watches seen (never double-send);
+    #  - dropped_non_target or analyzed without a regular push notification => direct watch alerts.
+    runtime_rules = getattr(app.state, "rules", None)
+    watch_seen_for_deal: dict[str, Any] | None = None
+    watch_direct: dict[str, Any] | None = None
+    watch_broadcast_ids = runtime.tg_broadcast_chat_ids
+    if outcome.notification is not None:
+        watch_seen_for_deal = {
+            "title": deal.title, "url": deal.url, "now": finished_at,
+        }
+    elif outcome.decision in {DECISION_DROPPED_NON_TARGET, DECISION_ANALYZED}:
+        watch_direct = {
+            "title": deal.title,
+            "url": deal.url,
+            "price_raw": deal.price_raw,
+            "summary": deal.summary,
+            "content": deal.content,
+            "source": deal.source,
+            "event_id": event_id,
+            "rules": runtime_rules,
+            "dry_run": runtime.dry_run,
+            "owner_chat_id": runtime.tg_allowed_chat_id,
+            "broadcast_chat_ids": watch_broadcast_ids,
+            "watch_broadcast_enabled": bool(runtime.watch_broadcast_enabled),
+            "now": finished_at,
+        }
+
+    # 4) ONE transaction: side effects + watch seen/direct + snapshot + queue + event done.
+    try:
+        commit_result = await asyncio.to_thread(
+            commit_event_outcome,
+            db_path,
+            event_id=event_id,
+            decision=outcome.decision,
+            reason=reason,
+            now=finished_at,
+            notification=notification,
+            broadcast_notifications=broadcast_notifications or None,
+            card_snapshot=card_snapshot,
+            llm_json=outcome.llm_json or llm_json,
+            llm_model=llm_model,
+            prompt_version=PROMPT_VERSION,
+            calc_version=CALC_VERSION,
+            cache_hit=cache_hit,
+            persist_side_effects={
+                "deal": persist_deal,
+                "analysis": analysis,
+                "outcome": outcome,
+                "now": finished_at,
+                "event_id": event_id,
+                "card_id": str(event_id),
+            },
+            watch_seen_for_deal=watch_seen_for_deal,
+            watch_direct=watch_direct,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("提交事件 #%s 结果失败", event_id)
+        return
+
+    watch_result = commit_result.get("watch_result") or {}
+    if watch_result.get("queued"):
+        dispatcher = getattr(app.state, "dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.wake()
+        logger.info(
+            "关注直通车入队 event_id=%s queued=%s", event_id, watch_result.get("queued")
+        )
+
+    queue_status = commit_result.get("queue_status")
+    if notification and queue_status in {"enqueued", "updated_lower"}:
+        dispatcher = getattr(app.state, "dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.wake()
+        logger.info(
+            "通知入队 id=%s event_id=%s kind=%s status=%s（2 小时内有效，实时发送）",
+            commit_result.get("notification_id"),
+            event_id,
+            notification.get("kind"),
+            queue_status,
+        )
+        if commit_result.get("broadcast_queue_count"):
+            logger.info(
+                "群广播入队 event_id=%s count=%s（脱敏卡片/仅第1排按钮/2小时有效）",
+                event_id,
+                commit_result.get("broadcast_queue_count"),
+            )
+    logger.info(
+        "事件处理完成 event_id=%s decision=%s source=%s | title=%s | reason=%s",
+        event_id,
+        outcome.decision,
+        deal.source,
+        _one_line(deal.title, 60) or "（无标题）",
+        _one_line(commit_result.get("reason") or reason, 200),
+    )
+
+
+async def _schedule_pending_events(
+    app: FastAPI, *, page_size: int = 200, concurrency: int = 4
+) -> int:
+    """Bounded page loop: schedule all pending events with a small concurrency semaphore."""
+    db_path = app.state.settings.db_path
+    semaphore = asyncio.Semaphore(max(1, int(concurrency)))
+    after_id = 0
+    scheduled = 0
+    while True:
+        try:
+            ids = await asyncio.to_thread(
+                fetch_pending_event_ids, db_path, int(page_size), after_id=after_id
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("分页读取待处理事件失败")
+            return scheduled
+        if not ids:
+            return scheduled
+        for pending_id in ids:
+            async def _runner(pid: int = int(pending_id)) -> None:
+                async with semaphore:
+                    await _process_pending_event(app, pid)
+
+            _schedule_background(app, _runner(), name=f"process-event-{pending_id}")
+        scheduled += len(ids)
+        last_id = int(ids[-1])
+        if last_id <= after_id:
+            return scheduled
+        after_id = last_id
+        if len(ids) < int(page_size):
+            return scheduled
+
+
+async def pending_sweep_loop(app: FastAPI, *, interval_seconds: float = 60.0) -> None:
+    """Light periodic recovery sweep for any pending events that missed scheduling."""
+    interval = max(10.0, float(interval_seconds))
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            scheduled = await _schedule_pending_events(app)
+            if scheduled:
+                logger.info("定期补扫：重新调度待处理事件 %d 条", scheduled)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("定期补扫待处理事件失败（不影响 Webhook 服务）")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings: Settings = app.state.settings
+    setup_logging(settings.log_dir)
+    started_at = int(time.time())
+    app.state.started_at = started_at
+    app.state.background_tasks = set()
+
+    init_db(settings.db_path)
+    rules, rules_used, rules_warning = _load_rules_with_fallback(settings)
+    effective_dairy_import_only = (
+        settings.dairy_import_only
+        if settings.dairy_import_only is not None
+        else bool(getattr(rules, "dairy_import_only", False))
+    )
+    # Env override (DAIRY_IMPORT_ONLY) takes precedence over rules.yaml for both gate and stage-2.
+    rules.dairy_import_only = bool(effective_dairy_import_only)
+    app.state.rules = rules
+    app.state.rules_used = rules_used
+    app.state.rules_warning = rules_warning
+    app.state.dairy_import_only = bool(effective_dairy_import_only)
+
+    deepseek = app.state.injected_deepseek
+    if deepseek is _AUTO:
+        deepseek = None
+        if settings.deepseek_api_key.strip():
+            deepseek = DeepSeekClient(
+                api_key=settings.deepseek_api_key,
+                base_url=settings.deepseek_base_url,
+                model=settings.deepseek_model,
+            )
+    app.state.deepseek = deepseek
+
+    xianbao_client = app.state.injected_xianbao
+    if xianbao_client is _AUTO:
+        xianbao_client = XianbaoPriceClient()
+    app.state.xianbao_client = xianbao_client
+
+    media_fetcher = app.state.injected_media_fetcher
+    if media_fetcher is _AUTO:
+        media_fetcher = MediaFetcher() if settings.enable_photo_cards else None
+    app.state.media_fetcher = media_fetcher
+
+    xianbao_public = app.state.injected_xianbao_public
+    if xianbao_public is _AUTO:
+        xianbao_public = XianbaoPublicClient()
+    app.state.xianbao_public = xianbao_public
+
+    logger.info("deal-monitor v1.1.8 启动（version=%s）", __version__)
+    logger.info(
+        "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
+        settings.dry_run,
+        "干跑：完成解析/算价/入账，不发商品推送" if settings.dry_run else "实时推送模式",
+        settings.tz,
+        settings.db_path,
+        settings.log_dir,
+    )
+    logger.info(
+        "原生图文卡片：ENABLE_PHOTO_CARDS=%s｜CARD_ACTION_LAYOUT=%s（仅确定推送的公开值得买原帖按需取图，预算≤2.5s，不重试）",
+        settings.enable_photo_cards, settings.effective_layout,
+    )
+    if settings.tg_broadcast_chat_ids:
+        logger.info(
+            "纯净好价群广播：已启用 %d 个目标（仅商品好价/破底/降价/规格不全；脱敏+仅第1排按钮；独立队列）",
+            len(settings.tg_broadcast_chat_ids),
+        )
+    else:
+        logger.info("纯净好价群广播：未配置 TG_BROADCAST_CHAT_IDS（默认不启用）")
+    if settings.watch_broadcast_enabled:
+        if settings.tg_broadcast_chat_ids:
+            logger.info(
+                "关注提醒群广播：已启用（独立公开正文，不含关注词/上限价/取消按钮；仅第1排链接按钮）"
+            )
+        else:
+            logger.info("关注提醒群广播：WATCH_BROADCAST_ENABLED=true 但未配置 TG_BROADCAST_CHAT_IDS，仅私聊")
+    else:
+        logger.info("关注提醒群广播：未启用（默认仅私聊；如需同步发群请在 .env 设置 WATCH_BROADCAST_ENABLED=true）")
+    logger.info(
+        "规则：%s（黑名单 %d / 白名单 %d / 门禁词 %d / 纸品白名单品牌 %d / 洗护国产拦截 %d）",
+        rules_used,
+        len(rules.hard_blacklist),
+        len(rules.whitelist),
+        len(rules.gate_blocklist),
+        len(rules.paper_allowed_brands),
+        len(rules.wash_domestic_brands),
+    )
+    logger.info(
+        "乳品进口门禁：DAIRY_IMPORT_ONLY=%s（%s；纯牛奶/酸奶严格仅收原装进口，面包/吐司等烘焙主商品豁免）",
+        bool(effective_dairy_import_only),
+        "显式环境变量覆盖" if settings.dairy_import_only is not None else "沿用 rules.yaml",
+    )
+    logger.info("Webhook：容器内 0.0.0.0:8000（宿主机仅 127.0.0.1:18080）；内网地址 http://deal-monitor:8000/webhook/xianbao")
+
+    if not settings.webhook_token_configured:
+        logger.warning("WEBHOOK_TOKEN 未配置：/webhook/xianbao 将拒绝所有请求")
+    elif settings.webhook_token_is_placeholder:
+        logger.warning("WEBHOOK_TOKEN 仍是示例占位值，请尽快改为随机密钥")
+
+    if deepseek is None:
+        logger.warning("DEEPSEEK_API_KEY 未配置：DeepSeek 抽取优雅降级，仅本地门禁通过后采样落盘（不崩溃重启）")
+    else:
+        actual_model = str(getattr(deepseek, "model", "") or settings.deepseek_model)
+        logger.info(
+            "DeepSeek 已启用（直连 %s，实际调用模型=%s（来自 DEEPSEEK_MODEL），并发 2，每日上限 %d；HTTP 400/401/403 等配置错误不重试）",
+            settings.deepseek_base_url,
+            actual_model,
+            settings.daily_llm_cap,
+        )
+    logger.info("线报酷 /api/v1/price 冷启动参考已就绪（直连，10 分钟缓存，≤30 次/分钟；标题组口径不参与定级）")
+    logger.info(
+        "线报酷公开查询已就绪（直连｜每端点≤20次/分钟｜限流尊重 Retry-After｜MCP 社区共识5分钟缓存）；月报自动推送 ENABLE_MONTHLY_REPORT=%s（每月1日10:00 北京时间推送上月，空月跳过）",
+        settings.enable_monthly_report,
+    )
+
+    monitor = HeartbeatMonitor(settings.db_path, started_at)
+    app.state.heartbeat = monitor
+
+    bot: TelegramBot | None = None
+    if settings.tg_enabled:
+        try:
+            bot = TelegramBot(
+                token=settings.tg_bot_token,
+                allowed_chat_id=int(settings.tg_allowed_chat_id or 0),
+                proxy=settings.tg_proxy,
+                db_path=settings.db_path,
+                dry_run=settings.dry_run,
+                started_at=started_at,
+                heartbeat=monitor,
+                daily_llm_cap=settings.daily_llm_cap,
+                llm_configured=deepseek is not None,
+                enable_photo_cards=settings.enable_photo_cards,
+                card_layout=settings.effective_layout,
+                media_fetcher=media_fetcher,
+                xianbao_client=xianbao_client,
+                xianbao_public=xianbao_public,
+                deepseek=deepseek,
+                rules=rules,
+                rules_warning=rules_warning,
+            )
+            monitor.sender = bot
+            await bot.start()
+            logger.info(
+                "Telegram Bot 已启动（Long Polling；仅响应白名单 chat_id；代理=%s）",
+                "TG_PROXY" if settings.tg_proxy else "直连",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Telegram Bot 初始化失败（已优雅降级为仅 Webhook 服务，请检查 TG_PROXY 等配置）：%s",
+                _redact(str(exc), settings.tg_bot_token),
+            )
+            bot = None
+            monitor.sender = None
+    elif settings.tg_partially_configured:
+        logger.warning("Telegram 配置不完整：需同时设置 TG_BOT_TOKEN 与 TG_ALLOWED_CHAT_ID；已降级为仅 Webhook 服务")
+    else:
+        logger.warning("Telegram Bot 未配置（TG_BOT_TOKEN / TG_ALLOWED_CHAT_ID 为空），已降级为仅 Webhook 服务")
+    app.state.bot = bot
+
+    card_delivery = None
+    if bot is not None:
+        card_delivery = CardDeliveryService(
+            settings.db_path, bot, media_fetcher=media_fetcher,
+            enable_photo_cards=settings.enable_photo_cards,
+            layout=settings.effective_layout, heartbeat=monitor,
+            broadcast_prefer_product_photo=settings.broadcast_prefer_product_photo,
+        )
+    dispatcher = NotificationDispatcher(
+        settings.db_path, sender=bot, heartbeat=monitor, card_delivery=card_delivery,
+        xianbao_public=xianbao_public,
+        broadcast_chat_ids=settings.tg_broadcast_chat_ids,
+        owner_chat_id=settings.tg_allowed_chat_id,
+        watch_broadcast_enabled=settings.watch_broadcast_enabled,
+    )
+    app.state.dispatcher = dispatcher
+    app.state.card_delivery = card_delivery
+    # Startup cleanup: drop unsent/retrying broadcast rows whose target is no longer configured,
+    # and cancel pending watch broadcasts when WATCH_BROADCAST_ENABLED=false.
+    try:
+        cancelled_broadcasts = await asyncio.to_thread(
+            cancel_removed_broadcasts,
+            settings.db_path,
+            settings.tg_broadcast_chat_ids,
+            watch_broadcast_enabled=settings.watch_broadcast_enabled,
+        )
+        if cancelled_broadcasts:
+            logger.info("启动核验：已取消 %d 条已移除群目标或关闭关注群播的旧广播任务", cancelled_broadcasts)
+    except Exception:
+        logger.debug("启动核验旧群广播任务失败（已忽略）", exc_info=True)
+
+    cleanup_task = asyncio.create_task(
+        cleanup_loop(
+            settings.db_path,
+            settings.event_retention_days,
+            dedup_retention_days=settings.dedup_retention_days,
+        ),
+        name="cleanup-loop",
+    )
+    heartbeat_task = asyncio.create_task(heartbeat_loop(monitor), name="heartbeat-loop")
+    dispatcher_task = asyncio.create_task(dispatcher.run(), name="notify-dispatcher")
+    watch_task = asyncio.create_task(
+        watch_poll_loop(
+            settings.db_path,
+            xianbao_public,
+            rules=rules,
+            dry_run=settings.dry_run,
+            owner_chat_id=settings.tg_allowed_chat_id,
+            broadcast_chat_ids=settings.tg_broadcast_chat_ids,
+            watch_broadcast_enabled=settings.watch_broadcast_enabled,
+            interval_seconds=settings.watch_poll_interval_seconds,
+            dispatcher=dispatcher,
+        ),
+        name="watch-poll-loop",
+    )
+    monthly_task: asyncio.Task[Any] | None = None
+    if settings.enable_monthly_report and bot is not None:
+        monthly_task = asyncio.create_task(
+            monthly_report_loop(settings.db_path, bot, rules=rules),
+            name="monthly-report-loop",
+        )
+    app.state.cleanup_task = cleanup_task
+    app.state.heartbeat_task = heartbeat_task
+    app.state.dispatcher_task = dispatcher_task
+    app.state.watch_task = watch_task
+    app.state.monthly_task = monthly_task
+
+    pending_sweep_task = asyncio.create_task(
+        pending_sweep_loop(app), name="pending-sweep-loop"
+    )
+    app.state.pending_sweep_task = pending_sweep_task
+
+    # Startup recovery: interrupted 'processing' rows return to pending; bounded paging drain.
+    try:
+        reset_count = await asyncio.to_thread(reset_processing_events, settings.db_path)
+        pending_scheduled = await _schedule_pending_events(app, page_size=200, concurrency=4)
+        if reset_count or pending_scheduled:
+            logger.info("启动恢复：重置 processing=%d 条，分页重新调度待处理=%d 条", reset_count, pending_scheduled)
+    except Exception:
+        logger.exception("启动恢复待处理事件失败（不影响 Webhook 服务）")
+
+    try:
+        yield
+    finally:
+        logger.info("deal-monitor 正在关闭…")
+        loop_tasks = [dispatcher_task, cleanup_task, heartbeat_task, watch_task, pending_sweep_task]
+        if monthly_task is not None:
+            loop_tasks.append(monthly_task)
+        for task in loop_tasks:
+            task.cancel()
+        bg_tasks = list(getattr(app.state, "background_tasks", set()))
+        for task in bg_tasks:
+            task.cancel()
+        await asyncio.gather(*loop_tasks, *bg_tasks, return_exceptions=True)
+        if bot is not None:
+            await bot.stop()
+        await _maybe_close(deepseek)
+        await _maybe_close(xianbao_client)
+        await _maybe_close(xianbao_public)
+        await _maybe_close(media_fetcher)
+        logger.info("deal-monitor 已停止")
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+def create_app(
+    settings: Settings | None = None,
+    *,
+    deepseek_client: Any = _AUTO,
+    xianbao_client: Any = _AUTO,
+    media_fetcher: Any = _AUTO,
+    xianbao_public: Any = _AUTO,
+    xianbao_public_client: Any = _AUTO,
+) -> FastAPI:
+    app = FastAPI(
+        title="deal-monitor",
+        version=__version__,
+        description="v1.1.8: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> same-product price memory & SMZDM steps reprice -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, purchase-time monthly reference report, region/user hardening",
+        lifespan=lifespan,
+    )
+    app.state.settings = settings or load_settings()
+    app.state.injected_deepseek = deepseek_client
+    app.state.injected_xianbao = xianbao_client
+    app.state.injected_media_fetcher = media_fetcher
+    app.state.injected_xianbao_public = (
+        xianbao_public if xianbao_public is not _AUTO else xianbao_public_client
+    )
+
+    @app.post("/webhook/xianbao", response_model=WebhookResponse)
+    async def webhook_xianbao(
+        request: Request,
+        x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
+    ) -> Any:
+        runtime: Settings = request.app.state.settings
+        rules: RuleSet = request.app.state.rules
+        remote = request.client.host if request.client else "-"
+
+        # 1) Token auth (fail closed; never log secrets)
+        if not runtime.webhook_token_configured or runtime.webhook_token_is_placeholder:
+            logger.error("webhook 被拒绝：服务端未配置有效 WEBHOOK_TOKEN 或仍为示例占位值 remote=%s", remote)
+            return JSONResponse(status_code=503, content={"ok": False, "detail": "webhook token not configured"})
+        if not x_webhook_token or not hmac.compare_digest(
+            x_webhook_token.encode("utf-8"), runtime.webhook_token.encode("utf-8")
+        ):
+            logger.warning("webhook 鉴权失败 remote=%s", remote)
+            return JSONResponse(status_code=401, content={"ok": False, "detail": "invalid webhook token"})
+
+        # 2) Body size guard + tolerant read
+        declared_length = request.headers.get("content-length")
+        if declared_length and declared_length.isdigit() and int(declared_length) > MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"ok": False, "detail": "payload too large"})
+        raw_bytes = await request.body()
+        if len(raw_bytes) > MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"ok": False, "detail": "payload too large"})
+        if not raw_bytes.strip():
+            return JSONResponse(status_code=400, content={"ok": False, "detail": "empty body"})
+
+        raw_text = _decode_body(raw_bytes)
+        payload = _parse_payload(raw_text, request.headers.get("content-type"))
+
+        # 3) Normalize + pure local prefilter/gates (no network / no LLM in request path).
+        deal = parse_xianbao_payload(payload, raw_text=raw_text)
+        now = int(time.time())
+        db_path = runtime.db_path
+        monitor = getattr(request.app.state, "heartbeat", None)
+        if monitor is not None:
+            monitor.note_inbound(now)
+
+        prefilter_result = evaluate(deal, rules)
+        gate_reason = evaluate_gates(deal, rules)
+        dedup_key = build_fingerprint_key(
+            deal.title,
+            deal.content,
+            deal.summary,
+            deal.price_raw,
+            fallback_url=deal.url,
+        )
+        deepseek_available = getattr(request.app.state, "deepseek", None) is not None
+
+        # 4) ONE short transaction: dynamic blocklist -> raw dedup claim -> blacklist/gate ->
+        #    persist raw payload (pending when LLM work is required) + optional direct watch
+        #    alerts (same connection/transaction) -> commit -> return 200.
+        webhook_watch_broadcast_ids = runtime.tg_broadcast_chat_ids
+        outcome = await asyncio.to_thread(
+            ingest_webhook_deal,
+            db_path,
+            deal=deal,
+            prefilter=prefilter_result,
+            gate_reason=gate_reason,
+            dedup_key=dedup_key,
+            window_seconds=runtime.dedup_window_seconds,
+            now=now,
+            llm_enabled=deepseek_available,
+            watch_direct={
+                "title": deal.title,
+                "url": deal.url,
+                "price_raw": deal.price_raw,
+                "summary": deal.summary,
+                "content": deal.content,
+                "source": deal.source,
+                "rules": rules,
+                "dry_run": runtime.dry_run,
+                "owner_chat_id": runtime.tg_allowed_chat_id,
+                "broadcast_chat_ids": webhook_watch_broadcast_ids,
+                "watch_broadcast_enabled": bool(runtime.watch_broadcast_enabled),
+                "now": now,
+            },
+        )
+
+        if outcome.decision == DECISION_DROPPED_DYNAMIC_BLOCK:
+            logger.info(
+                "webhook 入站 event_id=%s decision=%s source=%s | 动态黑名单命中「%s」",
+                outcome.event_id,
+                outcome.decision,
+                deal.source,
+                _one_line(outcome.reason.split("dynamic_block:", 1)[-1], 30),
+            )
+        elif outcome.deduped:
+            logger.info(
+                "webhook 入站 event_id=%s decision=%s deduped=True source=%s | title=%s",
+                outcome.event_id,
+                outcome.decision,
+                deal.source,
+                _one_line(deal.title, 60) or "（无标题）",
+            )
+        elif outcome.pending:
+            logger.info(
+                "webhook 入站 event_id=%s decision=pending source=%s | 原文已落盘，转后台解析 | title=%s",
+                outcome.event_id,
+                deal.source,
+                _one_line(deal.title, 60) or "（无标题）",
+            )
+            _schedule_background(
+                request.app, _process_pending_event(request.app, outcome.event_id), name=f"process-event-{outcome.event_id}"
+            )
+        else:
+            logger.info(
+                "webhook 入站 event_id=%s decision=%s source=%s | title=%s | reason=%s",
+                outcome.event_id,
+                outcome.decision,
+                deal.source,
+                _one_line(deal.title, 60) or "（无标题）",
+                _one_line(outcome.reason, 120),
+            )
+
+        # v1.1.7 custom watch Channel B (immediate pre-gate / non-LLM path) was enqueued inside
+        # ingest_webhook_deal's transaction; here we only wake the dispatcher / log the result.
+        watch_result = outcome.watch_result or {}
+        if watch_result.get("queued"):
+            dispatcher = getattr(request.app.state, "dispatcher", None)
+            if dispatcher is not None:
+                dispatcher.wake()
+            logger.info(
+                "关注直通车入队 event_id=%s queued=%s",
+                outcome.event_id, watch_result.get("queued"),
+            )
+        return WebhookResponse(ok=True, event_id=outcome.event_id, deduped=outcome.deduped)
+
+    @app.get("/healthz")
+    async def healthz(request: Request) -> Any:
+        runtime: Settings = request.app.state.settings
+        now = int(time.time())
+        started_at = int(getattr(request.app.state, "started_at", now))
+        db_ok, journal_mode, error = await asyncio.to_thread(check_db_health, runtime.db_path)
+        last_event_ts: int | None = None
+        observability: dict[str, Any] = {}
+        if db_ok:
+            try:
+                last_event_ts = await asyncio.to_thread(get_last_event_ts, runtime.db_path)
+            except Exception:
+                last_event_ts = None
+            try:
+                observability = await asyncio.to_thread(get_parse_observability, runtime.db_path, now)
+            except Exception:
+                observability = {}
+        deepseek = getattr(request.app.state, "deepseek", None)
+        usage = await asyncio.to_thread(get_llm_usage, runtime.db_path, beijing_day(now)) if db_ok else {"calls": 0}
+        monitor = getattr(request.app.state, "heartbeat", None)
+        body: dict[str, Any] = {
+            "status": "ok" if db_ok else "error",
+            "service": "deal-monitor",
+            "version": __version__,
+            "phase": "phase3.2",
+            "dry_run": runtime.dry_run,
+            "uptime_seconds": max(0, now - started_at),
+            "db": {"ok": True, "journal_mode": journal_mode} if db_ok else {"ok": False, "error": error},
+            "webhook_token_configured": bool(
+                runtime.webhook_token_configured and not runtime.webhook_token_is_placeholder
+            ),
+            "rules_warning": getattr(request.app.state, "rules_warning", None),
+            "telegram": {
+                "configured": runtime.tg_enabled,
+                "bot_started": getattr(request.app.state, "bot", None) is not None,
+            },
+            "llm": {
+                "configured": deepseek is not None,
+                "model": runtime.deepseek_model,
+                "calls_today": int(usage.get("calls", 0)),
+                "daily_cap": int(runtime.daily_llm_cap),
+            },
+            "last_event_ts": last_event_ts,
+            "parse": {
+                "last_ok_ts": observability.get("last_parse_ok_ts"),
+                "last_success_ts": observability.get("last_parse_ok_ts"),
+                "ok_1h": observability.get("parse_ok_1h", 0),
+                "success_1h": observability.get("parse_ok_1h", 0),
+                "fail_1h": observability.get("parse_fail_1h", 0),
+                "failure_1h": observability.get("parse_fail_1h", 0),
+                "budget_skips_today": observability.get("budget_skips_today", 0),
+            },
+            "last_parse_ok_ts": observability.get("last_parse_ok_ts"),
+            "last_parse_success_ts": observability.get("last_parse_ok_ts"),
+            "parse_ok_1h": observability.get("parse_ok_1h", 0),
+            "parse_success_1h": observability.get("parse_ok_1h", 0),
+            "parse_fail_1h": observability.get("parse_fail_1h", 0),
+            "parse_failure_1h": observability.get("parse_fail_1h", 0),
+            "budget_skips_today": observability.get("budget_skips_today", 0),
+            "last_product_delivered_ts": observability.get("last_product_delivered_ts"),
+        }
+        if monitor is not None:
+            snapshot = monitor.snapshot()
+            last_product = max(
+                [
+                    int(v)
+                    for v in (
+                        observability.get("last_product_delivered_ts"),
+                        snapshot.get("last_product_delivered_ts"),
+                    )
+                    if v is not None
+                ],
+                default=None,
+            )
+            body["last_product_delivered_ts"] = last_product
+            body["heartbeat"] = {
+                "last_inbound_ts": snapshot.get("last_inbound_ts"),
+                "last_notify_success_ts": snapshot.get("last_notify_success_ts"),
+                "last_product_delivered_ts": last_product,
+                "failure_count": snapshot.get("failure_count"),
+                "next_retry_ts": snapshot.get("next_retry_ts"),
+            }
+        return JSONResponse(status_code=200 if db_ok else 503, content=body)
+
+    return app
+
+
+app = create_app()

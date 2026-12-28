@@ -1,0 +1,375 @@
+# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.8）
+
+用一个 Telegram 私聊机器人，查看快消日用品好价、记录个人实付、回看家庭月度花费。适合个人在 **Linux / VPS / NAS** 上用 **Docker Compose V2** 自托管，也支持先在空目录完成本机自检，再逐项接入 Telegram、DeepSeek 与线报酷。
+
+本仓库为脱敏后的通用版本，不包含任何个人地区偏好、真实订单截图、实盘统计或私有部署路径。模板默认采用保守配置：干跑（`DRY_RUN=true`）、关闭商品图片、关闭自动月报、关闭关注群广播（`WATCH_BROADCAST_ENABLED=false`，关注提醒默认仅私聊）、纯牛奶/酸奶进口门禁默认关闭（`dairy_import_only: false`，可用 `DAIRY_IMPORT_ONLY` 显式覆盖）、每日模型调用上限 10 次、地区留空，方便先跑通再按需开启。
+
+**v1.1.8 最终收官版本：** 新增纯牛奶/酸奶「严格仅收原装进口」两阶段门禁（`config/rules.example.yaml` 默认 `dairy_import_only: false`；生产部署可按需在 `rules.yaml` 设为 `true`，可用 `DAIRY_IMPORT_ONLY=true/false` 覆盖；先由 `app/prefilter.py` 在开启时拦截国产乳品品牌并豁免面包/吐司/餐包/欧包/可颂/牛角包/手撕包/贝果/馒头/花卷/包子/手抓饼/汤圆等烘焙面点，再剔除「进口奶源/澳洲奶源/新西兰奶源/欧洲奶源/荷兰奶源/国外奶源/海外奶源/进口菌种」弱营销词后仅放行进口品牌或强进口线索；Stage 2 在 `calculator.py` / `pipeline.py` 对 `乳品-*` 执行原装进口证据校验，弱词或国产代工一律判 `non_import`；提示词同步覆盖 `进口-*` 与 `乳品-*`，手动 `记账` 保持不受阻）。线报酷原生 Webhook 新增 `images: []` 合规备选图源（`RawDeal.images` 最多 8 个去空白 URL，不改变指纹与发给模型的 6 字段 payload；独立 `validate_webhook_image_url` 强制 HTTPS/443/无 userinfo/长度与路径校验、拒绝字面 IP/localhost/单标签及 `.local/.internal/.lan/.home.arpa`，DNS 解析失败或任一非公网 IP 一律拒绝；`MediaFetcher.fetch_webhook_image` 优先非缩略图、最多尝试 2 张、统一 2.5s 预算；仅在主流程值得买取图无果且 `images` 非空时启用，`wb:` 前缀归属 `webhook` 媒体缓存并支持群广播复用 `file_id`）。一次性补齐全部 13 项策略项（关注群播底层默认仅私聊且 `enqueue_watch_alert` 显式参数兼容、搜索词/品牌组匹配过滤无关结果、引号与科技型号数字保护、调理肉禁止回退原切冷启动线、拒绝/0/独立 0 否定词、查价按品类/单位/加工状态分组、按品类核实头部品牌并降级虚构头部、二层同类存在时旧冷启动信号退场、共识/行情缓存期限与容量清扫、`watch_seen` 增加 `last_seen_at/last_price_cents/notified_at` 支持持续可见旧帖不复活与跨上限提醒一次、默认返回全部待处理并启动时 200/并发 4 分页调度加定期补扫）。新增安全门禁词并豁免空气炸锅食材标题；清理 5 个母品牌下重复子品牌别名（保留 7 个独立顶级键，子品牌标题不再与母品牌双命中）；`HELP_TEXT` 与双仓文档同步更新。
+
+**v1.1.7 核心可靠性与一致性修复：** 关注提醒默认仅私聊，新增 `WATCH_BROADCAST_ENABLED`（默认 `false`，仅核心读取；开启后群内发送独立公开正文，仅含公开标题/可信价格/来源与链接、只留第 1 排只读链接按钮，绝不含关注词、个人上限价、取消按钮或私人比较）；退订会在同一事务内取消该关注尚未发送的私聊/群任务，入队与发送前均复核关注存在、版本与当前上限价。建词基线改为 `pending → ready` 状态机：新建关注仅在搜索完整成功后同事务写入已见并转 `ready`，超时/429/被限流器跳过保持 `pending`，期间巡逻只静默补做基线、Webhook 不直通旧帖。双通道去重改为 URL 优先的统一身份键（线报酷 `xianbao:<id>`、值得买 `smzdm:<id>`、其余 URL 去除已知跟踪参数后归一化），`watch_seen` 占位与入队/计数同事务提交，队列写失败可重试；标题价格提取优先结构化实付并排除券额、满减、返利和块装数量，冲突时有上限不放行；巡逻按最近检查时间公平轮转 20 个词，后台限额跳过时中止本轮且不推进被跳过词/基线。无卡关注消息使用共享 Telegram 响应分类（403/400 chat not found 终态、400 迁移只提示本人、429 严守 `retry_after`）；关注提醒每次发送前（含 Webhook 即时任务）核验可信线报酷文章 ID 的社区失效共识。事件落盘改为单一 `BEGIN IMMEDIATE` 事务：行情、价格观察、关注已见/直通入队、卡片快照、通知队列与 `event_log=done` 原子提交，失败整事务回滚保持可重试；新增可空 `price_history.event_id` 部分唯一索引与 `price_memory_observations(event_id)` 幂等防重。`card_snapshots` 补回 `comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning` 五个参考字段，SQLite 回读后的图片/文字与私聊/群投递均保留冷启动参考、同类参考与缺尺码提醒。个人同系列参考隔离加工状态与标准单位；`奶酪面包`/`奶酪吐司` 门禁豁免而 `奶酪棒` 仍拦截。
+
+**v1.1.6 品类与主流品牌库扩容：** 新增 10 个受控细分品类（冻肉/半成品肉类 7 类：鸡翅中鸡爪、鸡腿鸡胸翅根、炸鸡翅鸡块鸡米花、烤肠培根肉制品、牛肉卷肥牛牛腩、牛腱子、羊肉卷羊排，统一按 `元/斤`；乳品 3 类：常规纯牛奶、高端纯奶低温奶按 `元/L`，酸奶按 `元/斤` 或 `元/500ml`），受控品类由 28 增至 38，并配置各自物理合理区间与冷启动参考线（共 38 项，随 `rules.example.yaml` 一并提供）。扩充主流品牌/别名（肉品/乳品/面点/米面油/调味等）及进口洗护/牙膏白名单，明确不把「金典」全局映射到乳品品牌（避免误伤大米）；`五粱红` 作为大米品牌规范名，`五梁红` 仅作别名归一。新增非目标乳饮/乳制品门禁（含乳饮料、乳酸菌饮料、调制乳、婴幼儿配方奶粉、奶酪棒、奶茶粉、吸管杯、奶瓶等，否定前缀仍生效）。对红肉中标题/摘要/模型标记「调理/拼接/合成/重组」的商品自动打 `调理拼接肉` 风险标签，在卡片/通知明确提示非原切，并在严格账本基准、同类参考、同款价格记忆与实买基准中与原切肉隔离，避免拉低原切参考。月报新增「生鲜冻肉」「乳品」两个分组；`PROMPT_VERSION` 与 `CALC_VERSION` 递增以刷新解析缓存。
+
+**v1.1.5 随手关注盯货（`关注` / `关注列表` / `取消关注`）：** 新增 `关注 <关键词> [上限价]`（`/watch`，如 `关注 咖啡豆 50`、`关注 牛奶 35元`）、`关注列表`（`/watches`）、`取消关注 <关键词|编号>`（`/unwatch`）三组中文直发/斜杠命令，并同步注册 Telegram 菜单。新增关注时静默同步一次当前搜索结果作为已见基线（不推送旧帖，确认回复附最新 1 条参考）；后台轻量巡逻默认每 300 秒（`WATCH_POLL_INTERVAL_SECONDS` 可配，最小 60 秒，无关注词时零请求）逐词搜索并保持词间 ≥1.5 秒、复用公开搜索限流与 429 退避；Webhook 入站中非目标/门禁前条目命中关注词走直通车，而已由主流程正常触发商品卡的条目只记已见、不重复双发。关注提醒为 `watch_alert`（2 小时过期，去重保留 14 天，最多 20 个关注词，支持 `dynamic_blocklist`/硬黑名单否定前缀/上限价/明确失效共识过滤），绝不写入 `price_history`、`purchase_history` 或月报。私聊卡片有 `[直达购买 ↗]`+`[看原文 ↗]`（或通栏 `[去原文看看 ↗]`）与第 2 排 `[🔕 取消关注]` 一键退订（仅本人可点）；配置 `TG_BROADCAST_CHAT_IDS` 时同步发送独立 `broadcast:watch_alert` 群广播队列项，群版卡片仅保留第 1 排链接按钮、完全移除取消关注按钮，群内仍保持只读零控制权。
+
+**v1.1.4 冷启动好价召回优化：** 新增三层比价（精确同款本地账本 ≥3 天沿用原严格逻辑；不足 3 天时头部品牌可降级到同细分品类+同档次+同标准单位/同纸品尺码层数的本地日低中位数，≥15% 折扣触发 `🟢 常规好价` 并展示「同类参考」；本地两层均不足 3 天且调用方传入 `cold_start_baselines` 时，用受控细分品类的保守常识阈值兜底，仅严格低于阈值才触发 `🟢 常规好价`）。冷启动参考线默认不参与普通调用，本地满 3 天自动退场；仅触发常规好价，绝不升级破底、不宣称新低，也不把阈值本身写入 `price_history`。缺尺码头部抽纸仅在严格低于对应常识阈值时放行，卡片附注「⚠️ 原文未标抽纸尺寸，请点开确认大小」，仍不与 S/M/L 码混比。DeepSeek 提示词版本递增：仅含标题与类目摘要的导购条目，标题已明确品牌/单包规格/件数与标价且无隐藏门槛时可判 `parse_confidence: high`。
+
+**v1.1.3 稳定性修复（终审回归）：** 群广播目标移除后会立即取消旧群待发/重试任务（保留取消原因），投递采用原子领取最新版本并核对领取版本后写冷却，群卡随私聊降价同步替换；Telegram 403/400 找不到群/群迁移直接终态、429 严格遵守 `Retry-After` 且不立即图转文；评估与落盘分离（补算仅写最终版本一次，被拒不写），`price_memory_observations` 支持「算错了」软删错误观察并重建最近/最低有效价与撤销错误冷却；抽纸记忆/月报/严格行情统一尺寸+层数；限区判断按分句匹配。新增可选开关 `BROADCAST_PREFER_PRODUCT_PHOTO`（默认 `false` 复用主卡首图；`true` 时群仅尝试公开商品主图）。
+
+**v1.1.2 新增可选「纯净好价群广播（`TG_BROADCAST_CHAT_IDS`）」：**
+
+- **仅商品卡进群**：只广播商品好价 / 破底漏价 / 降价提醒 / 规格不全提醒卡片；启动通知、心跳告警、LLM 熔断告警、月报、个人命令回复与记账确认卡**绝不进群**。
+- **强制脱敏**：群广播模式不渲染个人实买对比行，也不显示个人实买史低标签；按钮只保留第 1 排 `[直达购买 ↗]`（`style=primary`）+ `[看原文 ↗]`，无直达链时为通栏 `[去值得买看原文 ↗]` / `[去线报看原文 ↗]`，完全没有 `[🛒 我买了] / [🚫 买不到] / [❌ 算错了]` 第 2 排。
+- **独立广播队列**：主卡入队时在同一事务内为每个目标群生成独立 `notify_queue` 项（共享 2 小时过期防积压），优先复用主卡缓存的 `media_cache.telegram_file_id` 秒发不重复拉图；某个群失败/被踢只影响该群自己的队列项，不影响私聊送达、12h 冷却或账本。
+- **群内只读 + 本人 `/chatid`**：群内其他任何人的消息、命令、按钮回调静默忽略；只有 `TG_ALLOWED_CHAT_ID` 本人在 `group/supergroup` 发 `/chatid`（兼容 `/chatid@机器人名`）时，Bot 不在群里回复，而是私聊发送群标题、数字 `chat_id` 和 `.env` 中 `TG_BROADCAST_CHAT_IDS` 的填写提示。
+- `TG_BROADCAST_CHAT_IDS` 为逗号分隔数字 ID（支持负整数如 `-1001234567890`），默认空字符串不启用；无效项忽略并写告警日志。
+
+**v1.1.1 新增两项体验升级：**
+
+- **同款产品价格记忆尺**：独立轻量表 `product_price_memory` 按归一化品牌、品类、系列与规格提示记住同款最近一次价格与历史最低价，**不写入严格单价账本 `price_history`，也不影响月报**。同一商品本次明确价格比上次见过价低 ≥5%（如 ¥9.80 → ¥8.80）时，即使本地严格账本不足 3 天，或缺克重未入单价账本，也会推送 `🟢 降价提醒` 并展示 `📌 同款上次见过 ¥9.80（X小时/天前）→ 本次 ¥8.80（少花 ¥1.00）`；缺克重会附注 `缺克重请确认同包装`。同价或跌幅 <5% 不会因此重复打扰，也不会虚标「破底新低」。
+- **值得买原帖步骤回补算价**：当值得买条目初判规格不全、未入账，但已抓取公开原帖且在 `▸ 怎么买` 步骤里找到新规格或实付信息（例如「450g×1到手9.8元」）时，会把步骤交给 DeepSeek 补算一次（受每日调用额度约束），再重跑确定性算价与入账，避免出现「上面写规格不足未入账、下面写 450g×1 到手 9.8 元」的矛盾；补算失败或额度耗尽时保留初判并附上步骤。
+
+```text
+线报酷设备托管 → 可选 pusher → 内网 Webhook → 核心服务 → SQLite 本地记录
+                                             ├→ DeepSeek 按需解析
+                                             ├→ 公开行情、热榜与社区状态
+                                             └→ Telegram 私聊、按钮和月报
+```
+
+| 你想先做什么 | 需要准备 | 如何知道成功 |
+|---|---|---|
+| 跑通本机 | 项目源码、Docker、Compose V2、Python 3、curl | `/healthz` 正常，模拟入站收到事件编号 |
+| 用手机查状态和热榜 | 专用 Telegram Bot、自己的私聊 ID | `ping` 返回北京时间，`状态` 返回运行信息 |
+| 试算价格与记账 | 可用的 DeepSeek Key 和少量额度 | 模拟或手动记账被解析，可查看用量 |
+| 自动收线报 | 线报酷设备托管权限、自定义 Webhook、个人托管配置 | 新事件到达，符合规则时推送 |
+
+> 当前版本聚焦家庭快消品（早餐面点、米面粮油、调味、生鲜冻肉与半成品、乳品、纸品、仅进口款洗护牙膏）。只改 YAML 无法让模型和算价器支持全新品类；商品图文与第三方托管脚本的权利说明见文末。
+
+---
+
+## 1　只启动核心，先不填第三方账号
+
+从仓库解压或克隆到**独立的新目录**，进入含 `docker-compose.yml` 的根目录。第一次启动需要能下载依赖与基础镜像。以下命令在运行 Docker 的宿主机执行，不要在容器终端或其他项目目录执行。
+
+```sh
+docker version
+docker compose version
+python3 --version
+ls -a
+```
+
+确认目录中有 `.env.example`、`config/rules.example.yaml`、`app/`、`Dockerfile`。下面的初始化脚本仅适用于新安装，遇到已有 `.env` 会拒绝覆盖。它会生成随机 Webhook 密钥并保存在本机，保留干跑与每日 10 次模型额度，关闭图片、自动月报与实时推送。
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+import os, secrets
+src = Path(".env.example").read_text(encoding="utf-8-sig")
+values = {
+    "WEBHOOK_TOKEN": secrets.token_urlsafe(32),
+    "DRY_RUN": "true", "DAILY_LLM_CAP": "10",
+    "ENABLE_PHOTO_CARDS": "false", "ENABLE_MONTHLY_REPORT": "false",
+    "DEEPSEEK_MODEL": "deepseek-flash",
+    "DEEPSEEK_API_KEY": "", "TG_BOT_TOKEN": "", "TG_ALLOWED_CHAT_ID": "",
+    "TG_PROXY": "", "XB_CLIENTS": "",
+}
+lines = [s for s in src.splitlines() if s.partition("=")[0].strip() not in values]
+lines.extend(f"{k}={v}" for k, v in values.items())
+os.umask(0o077)
+with Path(".env").open("x", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+print("初始化完成。请勿分享 .env。")
+PY
+```
+
+两个镜像均以 `1000:1000` 运行。先建好核心数据、托管状态与日志目录再启动；`docker compose` 自动创建缺失的绑定目录时通常属主为 root，容器用户可能无法写入 SQLite。若 `id -u` 不是 1000，在普通 Linux 上仅对这三个新建空目录授权；NAS 使用共享文件夹 ACL 或用户映射时，在管理面板授予对应容器用户读写权限。不要对已有数据目录递归改权，也不要设为全员可写。
+
+```sh
+mkdir -p data/core data/xianbao logs
+id -u
+ls -ldn data data/core data/xianbao logs config
+```
+
+仅在新建的原生 Linux 目录属主不匹配且已确认路径时执行 `sudo chown 1000:1000 data/core data/xianbao logs`。确保容器能读取 `config/` 与规则文件；宿主机 `config/` 会遮住镜像内同路径文件，请保留示例规则。[Docker 挂载说明](https://docs.docker.com/engine/storage/bind-mounts/)
+
+```sh
+docker compose config -q
+docker compose up -d --build deal-monitor
+docker compose ps
+curl -fsS http://127.0.0.1:18080/healthz
+```
+
+首次构建后等服务就绪。预期 `status` 为 `ok`，`db.ok` 和 `dry_run` 为真，`webhook_token_configured` 为真，`telegram.configured` 与 `llm.configured` 为假；托管容器不启动是正常的。[Compose 可选服务](https://docs.docker.com/compose/how-tos/profiles/)
+
+**发一条合成线报。** 在模型和 Telegram 均留空时运行下面的命令。它从核心容器内部调用自身，不显示密钥，会写入一条本地入站记录。
+
+```sh
+docker compose exec -T deal-monitor python - <<'PY'
+import json, os, urllib.request
+data = {"title":"验收样例 大米 5kg","summary":"模拟一件","price_raw":"29.90"}
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/webhook/xianbao",
+    data=json.dumps(data).encode(),
+    headers={"Content-Type":"application/json","X-Webhook-Token":os.environ["WEBHOOK_TOKEN"]},
+)
+with urllib.request.urlopen(req, timeout=5) as r:
+    result = json.load(r)
+print({k: result.get(k) for k in ("ok","event_id","deduped")})
+PY
+```
+
+首次应有 `ok=true`、`event_id` 和 `deduped=false`。短时间重复发同一条可能被去重。只做这一步不会生成实买记录。**宿主机用 18080，容器内用 8000。** 无需开放公网端口或为服务配置域名。
+
+---
+
+## 2　让自己的 Telegram 私聊能用
+
+1. 用 Telegram 官方 [@BotFather](https://t.me/BotFather) 的 `/newbot` 创建专用机器人，只把 Token 保存在自己设备上。私聊该机器人，发送 `/start`。[官方创建说明](https://core.telegram.org/bots/tutorial)
+2. 如果已知道自己的数字私聊 ID，可直接到下一步。否则在能直连 Telegram 的可信本机终端运行下段脚本，用不回显的输入框粘贴新 Bot 的 Token。**只对尚未启动轮询、未设置 Telegram Webhook 的个人新 Bot 使用**，并确保只有自己给它发过私聊。脚本只输出匹配的私聊 ID，不显示消息正文。无法直连时换到能访问 Telegram 的可信电脑完成。[接收更新说明](https://core.telegram.org/bots/api#getupdates)
+
+```sh
+python3 -c '
+import getpass, json, urllib.request
+token = getpass.getpass("Bot Token（不回显） ").strip()
+try:
+    with urllib.request.urlopen("https://api.telegram.org/bot"+token+"/getUpdates?timeout=0", timeout=10) as r:
+        updates = json.load(r).get("result", [])
+    chats = [x.get("message", {}).get("chat", {}) for x in updates]
+    ids = {x["id"] for x in chats if x.get("type") == "private" and "id" in x}
+    print(next(iter(ids)) if len(ids) == 1 else "未找到唯一私聊，请检查专用 Bot 和 /start。")
+except Exception:
+    print("查询失败，请核对网络、Token 及是否已有轮询或 Webhook。")
+'
+```
+
+3. 用本地编辑器修改 `.env` 已有行：`TG_BOT_TOKEN` 填 Bot Token，`TG_ALLOWED_CHAT_ID` 填自己的数字私聊 ID（不是用户名或群号）。能直连或透明代理已覆盖容器时 `TG_PROXY` 留空；否则填容器可达的可信代理 URL，形如 `http://代理主机:端口` 或 `socks5://代理主机:端口`。容器内 `127.0.0.1` 代表容器自身。不要把代理账号和地址发进群聊。
+4. 重新创建核心容器加载环境变量，再在私聊发送 `ping`、`状态`、`帮助`。只有 Telegram 客户端使用项目的 `TG_PROXY` 设置；模型与公开数据接口分别直连，需要分别验证连通性。
+
+```sh
+docker compose up -d --force-recreate deal-monitor
+```
+
+---
+
+## 3　小额度验证模型
+
+- 在 [DeepSeek 官方文档](https://api-docs.deepseek.com/zh-cn/) 确认当前账号可用模型与计费。编辑 `.env` 的 `DEEPSEEK_API_KEY`，保持直连地址 `https://api.deepseek.com`。模板与初始化脚本使用当前推荐模型 `deepseek-flash`；如官方文档调整模型名称或计费，请以官方文档为准并相应修改 `DEEPSEEK_MODEL`。
+- 保留 `DRY_RUN=true`、`DAILY_LLM_CAP=10`。重新创建核心容器，发送 `状态` 检查配置。需要试解析时，发送 `记账 五常大米 5kg 39.90元`，用 `已买` 核对，最后在确认面板撤销这条测试记录；已撤销的记录再点同一张卡的「我买了」会进入恢复确认，不会重复入账。
+- **干跑仍会写数据库，填入模型密钥后可能收费。** 每日上限按请求次数计算，重试、手动记账以及「原帖步骤回补算价」都会占用次数。只想看本地入站时保持 Key 为空。测试记录不要带入正式账本。
+- 模型会接收标题、摘要、分类、原始价格、历史低价标记与来源等字段，手动记账内容也会送去解析。不要输入地址、手机号、订单号、支付凭据或完整购物小票。
+
+---
+
+## 4　按需接入线报酷
+
+先确认账号具有设备托管和自定义 Webhook 功能。具体入口、权益、频率及模板变量以自己的后台为准。[线报酷开放接口](https://new.xianbao.fun/docs/api)
+
+**配置渠道。** 在设备托管下新建自定义 Webhook：方法选 `POST`，目标填 `http://deal-monitor:8000/webhook/xianbao`，请求头 `Content-Type` 填 `application/json`，`X-Webhook-Token` 的值与本机 `.env` 内随机生成的 `WEBHOOK_TOKEN` 一致。密钥只交给受信任的渠道配置端，不放在 URL 中。这个服务名只在同一 Compose 网络内生效，云端测试可能无法解析它。`WEBHOOK_TOKEN` 为空或仍是占位值时，核心会直接返回 HTTP 503。
+
+请求体示例可按后台实际变量调整。使用平台提供的 JSON 变量转义方式，避免标题中的引号或换行破坏请求体。
+
+```json
+{
+  "title": "{标题}",
+  "content": "{纯文字含链接}",
+  "summary": "{内容摘要}",
+  "category_raw": "{分类名}",
+  "price_raw": "{价格}",
+  "history_low": "{历史低价}",
+  "url": "{链接}",
+  "date": "{日期}",
+  "time": "{时间}"
+}
+```
+
+如后台不提供某变量，去掉对应字段，别把花括号原文当作实际值。先选一个渠道、一条简单关键词规则，例如「大米」。规则要绑定刚建的自定义渠道并启用。多关键词按界面示例分隔，若界面要求 `#` 就用 `大米#花生油`。可选的「成功返回含」先留空，避免空格差异导致误判。
+
+**配置托管账号。** 在设备托管中取得自己生成的 UID 和推送密钥。只在本地编辑 `.env` 已有的 `XB_CLIENTS` 行；下面是虚构结构，数字和密钥均须替换。最外层单引号属于 Compose 文件语法，内部为合法 JSON 双引号。[Compose 引号规则](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)
+
+```dotenv
+XB_CLIENTS='[{"uid":123,"key":"替换为本人推送密钥","name":"个人"}]'
+```
+
+核心服务只接收 `docker-compose.yml` 中显式列出的环境变量，**不会读取 `XB_CLIENTS`**；只有 `xianbao-pusher` 容器读取它。核心数据在 `./data/core`，托管状态在 `./data/xianbao`，互不覆盖。不要把完整 `docker compose config`、容器环境、管理界面或完整日志贴到外部。
+
+```sh
+docker compose --profile pusher config -q
+docker compose --profile pusher up -d --build
+docker compose --profile pusher ps
+```
+
+确认核心健康、托管服务在运行，观察下一条符合规则的新事件。用 `最近 3` 和 `状态` 看入站与过滤。确认正确后才把 `DRY_RUN` 改成 `false`，再执行 `docker compose --profile pusher up -d`。需停托管时执行 `docker compose --profile pusher stop xianbao-pusher`，核心仍可用于查价与记账。
+
+---
+
+## 5　每天怎么用
+
+| 分组 | 私聊输入 | 菜单命令 | 作用 |
+|---|---|---|---|
+| 逛好价 | 帮助 / 菜单 | `/help` | 查看说明，`/start` 也可用 |
+| 逛好价 | 热榜 今日 | `/hot` | 默认一小时榜，可选今日、3 小时 |
+| 逛好价 | 搜 咖啡豆 | `/search` | 搜索公开线报（前 10 条） |
+| 逛好价 | 关注 咖啡豆 50 | `/watch` | 新增/更新随手关注（可选上限价，元） |
+| 逛好价 | 关注列表 | `/watches` | 查看关注词、上限价与累计提醒次数 |
+| 逛好价 | 取消关注 咖啡豆 | `/unwatch` | 按关键词或列表编号移除关注 |
+| 逛好价 | 红包 / 外卖券 | `/coupon` | 查看可用活动入口 |
+| 逛好价 | 最近 3 | `/recent` | 最近入站，默认 5 条、最多 10 条 |
+| 逛好价 | 今天 | `/today` | 查看当日有效好价 |
+| 逛好价 | 查价 五常大米 | `/price` | 本地行情、个人实买与外部参考 |
+| 账本 | 记账 五常大米 5kg 39.90元 | `/buy` | 解析并写入个人记录，需模型 |
+| 账本 | 已买 大米 | `/bought` | 查看实买历史 |
+| 账本 | 月报 2026-11 | `/report` | 不填月份查当月 |
+| 偏好 | 缺货 油-压榨花生油 | `/low` | 放宽该品类提醒 |
+| 偏好 | 静音 纸品 30 | `/mute` | 常规提醒静音 30 天，破底仍可提醒 |
+| 偏好 | 恢复 纸品 | `/normal` | 恢复档位，也支持恢复同款 |
+| 偏好 | 拉黑 示例词 | `/block` | 动态屏蔽 |
+| 偏好 | 黑名单 | `/blocks` | 查看已屏蔽词 |
+| 偏好 | 解封 示例词 | `/unblock` | 移除屏蔽 |
+| 系统 | 状态 | `/status` | 查看入站、解析、用量与运行状态 |
+| 系统 | ping | `/ping` | 检查连通性和北京时间 |
+
+**卡片按钮。** 卡片固定为清爽 2 排：上排有可识别购买地址时显示「直达购买 ↗ / 看原文 ↗」，否则保留来源入口；下排是「🛒 我买了 / 🚫 买不到 / ❌ 算错了」。「买不到」用于反馈可买性，「算错了」用于纠正关联行情。
+
+- **修改金额/数量**：实际金额不同点「改实付价」，规格数量不同点「改数量」，在 5 分钟内**直接回复最新提示**。一次只修改一笔；只有不引用消息直接发送纯数字时才会匹配最新有效会话。若明确引用了旧提示或已过期的提示，会收到「该修改提示已过期，未改动任何记录」，不会误改其他订单；完成后用「已买」核对。
+- **撤销与恢复**：撤销后记录会从有效账本移除；再点同一张卡片的「我买了」会先展示原实付、数量、购买日期，并出现 `[✅ 确认恢复这笔]` 与 `[取消]`。确认后原子恢复同一笔并递增版本号，最多保留一笔有效记录；旧版撤销按钮会因版本校验失效，不会误伤恢复后的记录。测试或误记时，按此流程核对后再清理。
+- **防误改与防重**：修改提示发送失败不会创建无归属会话；重复点击「我买了」不会重复生成有效购买记录。
+- **同款降价提醒**：卡片可能出现 `🟢 降价提醒`，并在正文显示 `📌 同款上次见过 ¥9.80（X小时/天前）→ 本次 ¥8.80（少花 ¥1.00）`；若本次缺少克重/规格，还会提示 `缺克重请确认同包装`，此时不显示「破底漏价」或「创近90天新低」。这条同款记忆独立于严格单价账本：缺克重报价只记入 `product_price_memory`，不会写进 `price_history`，也不会改变月报口径；完整有效报价仍按原规则正常入账。
+- **原帖步骤回补算价**：公开原帖已抓取到「怎么买」步骤且包含规格/实付（如 `450g×1到手9.8元`）时，核心会补算一次并重新走确定性算价与入账；补算会占用当日模型额度。未补算成功时仍显示原提示并保留已抓取的步骤。
+
+---
+
+## 6　偏好、地区、图片与月报
+
+- **关键词和品牌**：需要自定义时，先复制 `config/rules.example.yaml` 为 `config/rules.yaml`，已有文件勿覆盖。修改 `whitelist`、`hard_blacklist`、`gate_blocklist`、`paper_allowed_brands` 等相应列表并保持 YAML 缩进。品类提示不等于放行规则。修改后运行 `docker compose restart deal-monitor`，查看本机启动日志确认实际加载文件。缺少 `config/rules.yaml` 时会自动回退示例规则；如果自定义 `rules.yaml` 存在但解析失败，启动日志、`/healthz` 的 `rules_warning` 与 Telegram `状态` 面板会显示「规则告警：已回退示例规则」，不要把回退后的示例配置误当成自定义配置已生效。
+- **补货周期**：可在 `repurchase_days` 下调整 `oil`、`rice`、`paper`、`frozen`、`imported` 的正整数天数。自动月报由 `ENABLE_MONTHLY_REPORT` 控制，开启后每月 1 日北京时间 10 点起发送上月报告，空月跳过。
+- **冷启动参考线**：`config/rules.example.yaml` 的 `cold_start_baselines` 按受控细分品类给出米面粮油/调味/面点烘焙/纸品/进口洗护牙膏的保守常识阈值（单位与算价器标准单位一致；进口洗衣液按 `元/L` 配置，`元/斤` 自动折半匹配）。仅在精确同款与同品类头部参考均不足 3 个有效日时参与第三层兜底，本地满 3 天自动退场；只用于 `🟢 常规好价` 提醒，不宣称新低/破底，也不把参考线数值写入行情账本。可按自己的地区和消费习惯调整或删除该配置段，修改后重启核心生效。
+- **地区**：默认留空 `USER_REGION_PROVINCE` / `USER_REGION_CITY`，此时仅展示原文提取到的限区提示（纯「全国/不限」不提示）。填写你所在省/市后，规则会对「某省/某市除外」等排除语句给出提醒，并且明确排除优先于「全国」；本地正向提及不告警。`REGION_HARD_FILTER=true` 时，明确排除已配置省/市的报价不推送（仍正常入账）；默认 `false` 仅提示。修改 `.env` 后运行 `docker compose up -d --force-recreate deal-monitor` 生效。
+- **月报口径**：月报按北京时间自然月统计有效实买现金支出，预计返卡/返利单独展示，不混入现金支出。节省估算使用**购买时点冻结的参考基准**：取购买前 90 天 `[购买时间-90天, 购买时间)`（排除触发该笔购买的报价），仅匹配同品牌、同品类、同系列、同标准单位，按北京时间每日最低有效单价取中位数，要求至少 3 个有效日；不满足则显示样本不足、不计入可比交易，且不会跨品牌放宽。基准、样本日数与算法版本随交易保存，之后改实付价或市场新增报价都不会改写历史结论（150 天后重查结果仍稳定）。月报始终分列「低于参考价合计」与「高于参考价合计（如有）」，不把高于参考价的部分净额虚报成节省。同款产品价格记忆尺是独立表，不参与月报统计，也不会把缺克重报价塞进严格单价历史。
+- **同款价格记忆与补算口径**：记忆表按归一化 `brand + category + series_or_product + spec_hint` 聚合，规格提示会把重量归一到克、容量归一到毫升并带上包装数量；缺克重归入独立的未知规格桶并标注提醒。每次通过门禁且有明确标价/实付价的报价都会更新最近价与历史最低价（无论之前是否推送）；只有本次明确价格低于上次见过价 ≥5% 才触发降价提醒并允许突破 12 小时冷却。原帖步骤补算仅在初判规格不全、且已抓取步骤包含规格/价格线索时尝试一次，结果仍需通过确定性算价、证据和置信门禁才入账。
+- **商品图片**：默认 `ENABLE_PHOTO_CARDS=false`，不抓取外部图文，使用文字卡片。确认内容与授权允许后再设为 `true`；开启后会先解析公开页面并保留「怎么买」步骤与静态直达链接，再在统一剩余时间预算内按「价格明细图 → 商品主图」下载校验，超时或失败仍保留步骤/链接并降级文字。旧参数 `CARD_ACTION_LAYOUT` 不再改变两排布局。
+- **纯净好价群广播**：默认关闭。「`/chatid` 查群 ID」与「填入 `TG_BROADCAST_CHAT_IDS` 启用广播」是两步，未启用广播时也可以先用 `/chatid` 查询：
+  1. 先把 Bot 拉进目标群/频道并确保其能发言；
+  2. 仅用于查询群 ID：由 `TG_ALLOWED_CHAT_ID` 对应本人在群内发送 `/chatid`（或 `/chatid@本机器人用户名`）。Bot 不会在群里回复，而是私聊一条回执，包含群标题、数字 `chat_id`（如 `-1001234567890`）和 `.env` 填写提示。这一步不会启用任何群广播；
+  3. 确认要把哪些群的商品卡同步到群后，再在本机 `.env` 添加或修改 `TG_BROADCAST_CHAT_IDS=`，多个群用英文逗号分隔（如 `-1001234567890,-1009876543210`）；
+  4. 先运行 `docker compose config -q` 检查 Compose 语法；需要核对广播目标数量时只打印计数（如 `docker compose config | grep -c 'TG_BROADCAST_CHAT_IDS'`），不要把完整配置贴到外部（可能包含密钥）。再运行 `docker compose up -d --force-recreate deal-monitor` 生效。
+  群广播只用独立队列项发送脱敏商品卡：不显示个人实买对比 / 个人史低，按钮仅第 1 排链接按钮，群内只读；可按需设置 `BROADCAST_PREFER_PRODUCT_PHOTO=true` 让群只尝试复用公开商品主图（默认 `false` 沿用主卡首图复用）。已移除的群会在启动/发送前取消旧待发任务；被踢、找不到群或群迁移会终止旧目标重试（迁移只私聊提示本人，不自动转发），不影响你的私聊送达、12h 冷却和账本记录。未配置该变量时完全不启用。
+- **随手关注盯货**：私聊发送 `关注 <关键词> [上限价]`（如 `关注 咖啡豆 50`、`关注 牛奶 35元`；也可用 `/watch`）即可新增关注；同关键词再次发送会更新上限价，最多 20 个词。首次建词会静默记录当前搜索结果，不推旧帖，并回复最新 1 条参考。后台默认每 300 秒检查（`WATCH_POLL_INTERVAL_SECONDS`，最小 60 秒，无关注词时零请求），同时 Webhook 入站里未进入常规目标主流程但有明确标题/关键词命中的条目会走关注直通车；若该条目已作为常规商品卡推送，则只记已见、不重复双发。设了上限价但条目提取不到明确价格时不会乱推；黑名单/动态屏蔽/明确失效共识同样过滤。发送 `关注列表`（`/watches`）查看上限价与累计提醒次数，发送 `取消关注 关键词` 或 `取消关注 列表编号`（`/unwatch`）移除。关注提醒不会写入行情账本、个人实买或月报。默认只发本人私聊（带 `[🔕 取消关注]` 按钮，仅本人可点）；只有显式设置 `WATCH_BROADCAST_ENABLED=true` 且配置 `TG_BROADCAST_CHAT_IDS` 时，关注提醒才会同步一条独立公开群正文（不含关注词、上限价或取消关注按钮，仅第 1 排只读链接按钮），其他群成员仍无法通过群操作机器人。
+- **会员与权益**：模板保留面向家庭快消的进口洗护/牙膏、返卡/京豆等既有口径，YAML 不提供地区、会员、返利总开关；先读原文与结算页确认适用性，不要盲信卡片估算。
+
+---
+
+## 7　常见故障
+
+| 现象 | 先检查 |
+|---|---|
+| 核心反复重启或 SQLite 只读 | `data/core/`、`logs/` 的属主、ACL、磁盘空间与容器用户映射；SQLite 还需在同目录写 WAL 文件。 |
+| 规则加载失败或偏好没生效 | 宿主机 `config/` 是否保留示例文件，YAML 是否有制表符或缩进错误；查看 `/healthz.rules_warning`、启动日志和 Telegram `状态` 是否提示已回退示例规则。 |
+| 18080 被占用 | 只改映射左侧宿主端口，保留 `127.0.0.1` 和容器 8000。不要在生产目录内再启动一份相同容器名的实例。 |
+| Docker 拉镜像或找不到配置 | 检查当前账号能否运行 `docker version`、访问镜像源并读取自己的 Docker 配置；`DOCKER_CONFIG` 无需照搬他人设置。 |
+| 机器人没有回复 | 核对自己的私聊 ID、`/start`、代理地址和 Bot 是否被另一服务轮询。Telegram Webhook 与本项目的线报酷入站 Webhook 是两件事。 |
+| Webhook 401 / 503 | 401 先核对请求头密钥；503 表示核心未配置有效 `WEBHOOK_TOKEN`（为空或仍是占位值）。手工修改 `.env` 后重新创建容器。 |
+| 有入站、没商品卡 | `DRY_RUN`、模型密钥与额度、门禁、静音、去重和判价都会影响推送。入站成功不保证触发通知。 |
+| 托管配置报错或构建失败 | 先检查 JSON 外单内双引号、账号权限、目录可写性。官方脚本校验值变化时暂停托管并复核版本，勿跳过校验。 |
+| 公开接口返回 429 | 按 `Retry-After` 等待，暂停重复查询，不用多个实例同时刷取；行情与公开接口客户端已内置限流/冷却。 |
+| 修改规则或模型后疑似没生效 | 区分 `restart`（只重读规则/重启进程）与 `up -d --force-recreate`（重新加载 `.env`）；解析缓存键包含完整模型输入、模型名、提示词与算力版本，输入变化会自动重算。换一条新样本验证。 |
+| 群广播没收到 / 群里发 `/chatid` 没反应 | 确认 `TG_BROADCAST_CHAT_IDS` 已写入 `.env` 并重新创建过核心容器；`/chatid` 只接受 `TG_ALLOWED_CHAT_ID` 本人在 `group/supergroup` 发送，回执发在私聊而不是群里；检查 Bot 是否仍在群内且有发言权限；群内其他人的命令与按钮回调按设计静默忽略。 |
+
+---
+
+## 8　备份、恢复与使用边界
+
+升级或大改规则前，用 SQLite 备份接口做一致性副本，另行安全保管 `.env`、私有规则与托管状态。下面仅备份本地账本数据库，需核心运行正常且磁盘空间充足；它会在 `data/core/` 生成新文件，验证后应转移到受保护的独立位置。
+
+```sh
+docker compose exec -T deal-monitor python - <<'PY'
+import os, sqlite3, time
+from pathlib import Path
+from contextlib import closing
+src = Path(os.environ.get("DB_PATH") or "/app/data/deal_monitor.db")
+target = src.with_name("backup-" + str(time.time_ns()) + ".sqlite3")
+with closing(sqlite3.connect(src.as_uri()+"?mode=ro", uri=True)) as a, closing(sqlite3.connect(target)) as b:
+    a.backup(b)
+    if b.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise SystemExit("备份校验失败，请检查存储情况。")
+print("备份已校验", target.name)
+PY
+```
+
+恢复必须按「一致性备份 → 独立目录校验 → 停写整目录切换并保留旧 WAL/SHM 回退目录 → 失败即停」执行，任一步失败都不要继续下一步。
+
+1. **一致性备份**：使用上面的备份脚本生成 `data/core/backup-<时间>.sqlite3`，记下文件名。
+2. **在独立临时目录校验副本**（不要直接在 `data/core` 里试开，也不要覆盖现有库）：
+
+```sh
+set -euo pipefail
+BACKUP="data/core/backup-替换为实际文件名.sqlite3"
+TMP="$(mktemp -d)"
+cp "$BACKUP" "$TMP/deal_monitor.db"
+python3 - "$TMP/deal_monitor.db" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+try:
+    assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok", "quick_check failed"
+    tables = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    )]
+    print("校验通过：业务表数量", len(tables))
+    print("事件记录数", conn.execute("SELECT COUNT(*) FROM event_log").fetchone()[0])
+finally:
+    conn.close()
+PY
+rm -rf "$TMP"
+```
+
+3. **停写后整目录切换，保留旧目录（含旧 `-wal`/`-shm`）作为回退**：
+
+```sh
+set -euo pipefail
+cd /替换为项目根目录
+docker compose stop deal-monitor
+BACKUP="$PWD/data/core/backup-替换为实际文件名.sqlite3"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+mv data/core "data/core.rollback-$STAMP"   # 旧库+WAL/SHM 原样保留，绝不混用
+mkdir -p data/core
+cp "$BACKUP" data/core/deal_monitor.db
+chmod 644 data/core/deal_monitor.db
+docker compose up -d --no-deps deal-monitor
+```
+
+4. **健康校验；失败即停并回退**：
+
+```sh
+curl -fsS http://127.0.0.1:18080/healthz
+```
+
+健康检查失败时不要继续清理回退目录；先停核心、把旧目录换回来再启动：
+
+```sh
+docker compose stop deal-monitor
+rm -rf data/core
+mv "data/core.rollback-替换为上面的时间戳" data/core
+docker compose up -d --no-deps deal-monitor
+```
+
+确认新库数据正确并稳定运行前，始终保留 `data/core.rollback-*` 目录；确认无误后再自行选择持久位置归档并清理。
+
+不要把账本、令牌、截图、备份或个人日志上传到仓库。若从较旧版本升级，本版本核心数据目录为 `./data/core`；停核心并完成备份后，将旧 `data/deal_monitor.db`（连同 `-wal`/`-shm`）成套保留或原样移入 `data/core/`，再启动新 Compose。
+
+### 环境变量与测试速查
+
+- 常用变量：`TZ`、`DRY_RUN`、`WEBHOOK_TOKEN`、`TG_BOT_TOKEN`、`TG_ALLOWED_CHAT_ID`、`TG_PROXY`、`TG_BROADCAST_CHAT_IDS`、`BROADCAST_PREFER_PRODUCT_PHOTO`、`WATCH_BROADCAST_ENABLED`、`DAIRY_IMPORT_ONLY`、`WATCH_POLL_INTERVAL_SECONDS`、`DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`、`DAILY_LLM_CAP`、`ENABLE_PHOTO_CARDS`、`ENABLE_MONTHLY_REPORT`、`USER_REGION_PROVINCE`、`USER_REGION_CITY`、`REGION_HARD_FILTER`。托管服务另有 `XB_HOST`、`XB_INTERVAL`、`XB_CLIENTS`（仅 pusher 读取）。
+- 本地测试（Python 3.11，先 `pip install -r requirements.txt`）：
+
+```sh
+python -m unittest discover -s tests
+```
+
+- 当前版本 `1.1.8`；`/healthz` 返回 `status/version/db/telegram/llm/webhook_token_configured/rules_warning` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播复用 `notify_queue`。当前全量测试 290 项（含 v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
+
+### 第三方使用说明
+
+本项目用于个人价格参考与记账，与第三方平台无隶属关系。活动、地域、会员和赠金条件以结算页为准。托管脚本由线报酷提供，`xianbao-pusher` 镜像在构建时从[官方来源](https://new.xianbao.fun/zb_users/plugin/xbpush/client/xianbao_push.py)下载并按 SHA-256 校验，仓库不包含其源码；本项目也不发布内含该脚本的预构建镜像。第三方代码、图文及商标的权利不随本项目许可转移；调用公开接口要遵循平台规则和限流要求，勿批量抓取、公开转发订单信息或擅自再分发图片和托管镜像。[线报酷接口说明](https://new.xianbao.fun/docs/api) · [什么值得买站点声明](https://www.smzdm.com/)
+
+### 许可
+
+本项目自有代码与文档采用 **MIT License**（见 [`LICENSE`](LICENSE)）。第三方脚本、站点图文、商标与活动内容的权利归各自权利人所有，不随本项目 MIT 许可转移；开启图片卡片或对外分发前请自行确认授权与平台规则。

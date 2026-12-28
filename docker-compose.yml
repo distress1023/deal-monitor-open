@@ -1,0 +1,120 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Core service: Webhook -> gates/dedup -> DeepSeek -> pricing/ledger -> Telegram.
+  # Every environment variable is listed explicitly; XB_CLIENTS is NEVER exposed to core.
+  # ---------------------------------------------------------------------------
+  deal-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.8}
+    container_name: ${DEAL_MONITOR_CONTAINER_NAME:-deal-monitor}
+    restart: unless-stopped
+    init: true
+    mem_limit: 256m
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DRY_RUN: ${DRY_RUN:-true}
+      DB_PATH: ${DB_PATH:-/app/data/deal_monitor.db}
+      LOG_DIR: ${LOG_DIR:-/app/logs}
+      RULES_PATH: ${RULES_PATH:-}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
+      TG_BOT_TOKEN: ${TG_BOT_TOKEN:-}
+      TG_ALLOWED_CHAT_ID: ${TG_ALLOWED_CHAT_ID:-}
+      TG_PROXY: ${TG_PROXY:-}
+      TG_BROADCAST_CHAT_IDS: ${TG_BROADCAST_CHAT_IDS:-}
+      BROADCAST_PREFER_PRODUCT_PHOTO: ${BROADCAST_PREFER_PRODUCT_PHOTO:-false}
+      WATCH_BROADCAST_ENABLED: ${WATCH_BROADCAST_ENABLED:-false}
+      DAIRY_IMPORT_ONLY: ${DAIRY_IMPORT_ONLY:-}
+      WATCH_POLL_INTERVAL_SECONDS: ${WATCH_POLL_INTERVAL_SECONDS:-300}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DAILY_LLM_CAP: ${DAILY_LLM_CAP:-10}
+      ENABLE_PHOTO_CARDS: ${ENABLE_PHOTO_CARDS:-false}
+      CARD_ACTION_LAYOUT: ${CARD_ACTION_LAYOUT:-compact_3row}
+      ENABLE_MONTHLY_REPORT: ${ENABLE_MONTHLY_REPORT:-false}
+      USER_REGION_PROVINCE: ${USER_REGION_PROVINCE:-}
+      USER_REGION_CITY: ${USER_REGION_CITY:-}
+      REGION_HARD_FILTER: ${REGION_HARD_FILTER:-false}
+      DEDUP_WINDOW_MINUTES: ${DEDUP_WINDOW_MINUTES:-20}
+      EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-14}
+      DEDUP_RETENTION_DAYS: ${DEDUP_RETENTION_DAYS:-7}
+    # Loopback ONLY. Never bind 0.0.0.0 for this service.
+    ports:
+      - "127.0.0.1:18080:8000"
+    volumes:
+      - ./data/core:/app/data
+      - ./logs:/app/logs
+      - ./config:/app/config:ro
+    networks:
+      - deal-net
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Optional official 线报酷 hosted push script (downloaded at build, unmodified).
+  # State lives in ./data/xianbao, completely separate from core ./data/core.
+  # Enable only with: docker compose --profile pusher up -d
+  # ---------------------------------------------------------------------------
+  xianbao-pusher:
+    build:
+      context: ./pusher
+      dockerfile: Dockerfile
+      args:
+        XB_PUSH_SHA256: "7340d53fb3d4360e36d06853eb59a87f5d0b4a644ed656a56e697feef78b573f"
+    image: ${XIANBAO_PUSHER_IMAGE:-deal-monitor-xianbao-pusher:1.1.8}
+    container_name: ${XIANBAO_PUSHER_CONTAINER_NAME:-xianbao-pusher}
+    restart: unless-stopped
+    init: true
+    mem_limit: 128m
+    profiles:
+      - pusher
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      XB_HOST: ${XB_HOST:-new.xianbao.fun}
+      XB_INTERVAL: ${XB_INTERVAL:-5}
+      XB_CLIENTS: ${XB_CLIENTS:-}
+    working_dir: /app/data
+    volumes:
+      - ./data/xianbao:/app/data
+    networks:
+      - deal-net
+    depends_on:
+      deal-monitor:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *default-logging
+
+networks:
+  deal-net:
+    name: ${DEAL_MONITOR_NETWORK:-deal-monitor-net}
+    driver: bridge

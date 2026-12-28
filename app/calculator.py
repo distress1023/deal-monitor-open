@@ -1,0 +1,1103 @@
+"""Deterministic Python price calculator for Phase 2.1.
+
+Guarantees:
+  * LLM only extracts atomic facts + original evidence; ALL math is Decimal here.
+  * Normalize cash price / rebate / quantity to ORDER level first, then subtract
+    rebate (unless the quote is already after rebate), then divide by standard units.
+  * Strict quantity validation: packs_per_item & buy_quantity are finite positive
+    integers (None / 0 / negative / 1.5 / NaN / Inf rejected; never silently default to 1).
+  * Observable evidence, high confidence and no uncertainties are required for
+    ledger eligibility/display-only pricing.
+  * Missing order quantity (buy_quantity) may still yield a display-only per-unit price
+    (no order total, no savings, no ledger, no one-tap purchase amount).
+  * Imported laundry/capsules/toothpaste: finished-product import verification runs
+    BEFORE every other branch (including spec-incomplete reminders).
+"""
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+
+from app.prefilter import normalize_field_text
+
+CALC_VERSION = "p2.1-calc-3"
+IMPORT_CATEGORY_PREFIX = "进口-"
+MAX_PLAUSIBLE_QTY = 1_000_000
+
+CONTROLLED_CATEGORIES: tuple[str, ...] = (
+    "面点-虾仁牛肉水饺馄饨",
+    "面点-常规猪肉水饺馄饨",
+    "面点-广式茶点包点",
+    "面点-常规包子馒头花卷",
+    "面点-手抓饼葱油饼烧麦",
+    "面点-汤圆年糕",
+    "烘焙-短保吐司面包",
+    "米-五常稻花香",
+    "米-常规东北米",
+    "米-南方丝苗油粘米",
+    "面粉-家用面粉",
+    "油-压榨花生油",
+    "油-玉米葵花籽油",
+    "油-大豆菜籽油",
+    "油-特级初榨橄榄油",
+    "调味-零添加特级酱油",
+    "调味-常规生抽老抽",
+    "调味-陈醋香醋",
+    "调味-蚝油",
+    "纸品-抽纸常规3层",
+    "纸品-抽纸加厚4层乳霜",
+    "纸品-卷纸",
+    "纸品-湿厕纸",
+    "纸品-棉柔巾洗脸巾",
+    "纸品-厨房用纸",
+    "进口-洗衣液",
+    "进口-洗衣凝珠",
+    "进口-牙膏",
+    "冻肉-鸡翅中鸡爪",
+    "冻肉-鸡腿鸡胸翅根",
+    "半成品-炸鸡翅鸡块鸡米花",
+    "半成品-烤肠培根肉制品",
+    "冻肉-牛肉卷肥牛牛腩",
+    "冻肉-牛腱子",
+    "冻肉-羊肉卷羊排",
+    "乳品-常规纯牛奶",
+    "乳品-高端纯奶低温奶",
+    "乳品-酸奶",
+)
+
+_GROUP_BY_PREFIX: tuple[tuple[str, str], ...] = (
+    ("面点-", "面点"),
+    ("烘焙-", "面点"),
+    ("米-", "米"),
+    ("面粉-", "面粉"),
+    ("油-", "油"),
+    ("调味-", "调味"),
+    ("冻肉-", "冻肉"),
+    ("半成品-", "半成品"),
+    ("乳品-酸奶", "乳品酸奶"),
+    ("乳品-", "乳品纯奶"),
+    ("纸品-抽纸常规3层", "抽纸"),
+    ("纸品-抽纸加厚4层乳霜", "抽纸"),
+    ("纸品-湿厕纸", "抽纸"),
+    ("纸品-棉柔巾洗脸巾", "抽纸"),
+    ("纸品-厨房用纸", "抽纸"),
+    ("纸品-卷纸", "卷纸"),
+    ("进口-洗衣液", "进口洗衣液"),
+    ("进口-洗衣凝珠", "进口凝珠"),
+    ("进口-牙膏", "进口牙膏"),
+)
+
+# Sanity bounds for effective unit price (catches decimal/unit conversion blunders).
+_UNIT_PRICE_RANGES: dict[str, tuple[float, float]] = {
+    "面点": (0.3, 300.0),
+    "米": (0.3, 100.0),
+    "面粉": (0.3, 100.0),
+    "油": (2.0, 500.0),
+    "调味": (0.2, 300.0),
+    "抽纸": (0.05, 120.0),
+    "卷纸_斤": (0.3, 100.0),
+    "卷纸_卷": (0.05, 30.0),
+    "进口洗衣液_L": (1.0, 800.0),
+    "进口洗衣液_斤": (0.5, 500.0),
+    "进口凝珠": (0.05, 30.0),
+    "进口牙膏": (0.2, 600.0),
+    "冻肉": (3.0, 160.0),
+    "半成品": (4.0, 100.0),
+    "乳品纯奶": (2.5, 45.0),
+    "乳品酸奶": (2.0, 35.0),
+    # v1.1.6 category-specific physical sanity bounds
+    "冻肉-鸡翅中鸡爪": (4.0, 80.0),
+    "冻肉-鸡腿鸡胸翅根": (3.0, 50.0),
+    "半成品-炸鸡翅鸡块鸡米花": (4.0, 80.0),
+    "半成品-烤肠培根肉制品": (5.0, 100.0),
+    "冻肉-牛肉卷肥牛牛腩": (10.0, 150.0),
+    "冻肉-牛腱子": (12.0, 150.0),
+    "冻肉-羊肉卷羊排": (12.0, 160.0),
+    "乳品-常规纯牛奶": (2.5, 30.0),
+    "乳品-高端纯奶低温奶": (4.0, 45.0),
+    "乳品-酸奶": (2.0, 35.0),
+}
+
+PROCESSED_MEAT_RISK_FLAG = "调理拼接肉"
+PROCESSED_MEAT_MARKER = "|调理拼接肉"
+PROCESSED_MEAT_CATEGORIES = frozenset(
+    {"冻肉-牛肉卷肥牛牛腩", "冻肉-牛腱子", "冻肉-羊肉卷羊排"}
+)
+_PROCESSED_MEAT_TEXT_MARKERS = ("调理", "拼接", "合成", "重组")
+_PROCESSED_MEAT_NEG_PREFIXES = (
+    "不是", "并非", "没有", "不含", "非", "无", "不", "未", "拒绝", "杜绝", "绝非", "绝不", "零",
+)
+_PROCESSED_MEAT_PREFIX_JUNK = " \t\r\n\u3000，,。.、；;：:！!？?\"'“”‘’（）()[]【】《》<>"
+_ZERO_NEG_RE = re.compile(r"(?<![\d.])0$")
+
+
+def _positive_meat_marker(text: Any, marker: str) -> bool:
+    hay = str(text or "").casefold()
+    needle = marker.casefold()
+    if not hay or not needle:
+        return False
+    neg = [p.casefold() for p in _PROCESSED_MEAT_NEG_PREFIXES]
+    for match in re.finditer(re.escape(needle), hay):
+        prefix = hay[max(0, match.start() - 8):match.start()]
+        if "\n" in prefix:
+            prefix = prefix.rsplit("\n", 1)[-1]
+        prefix = prefix.rstrip(_PROCESSED_MEAT_PREFIX_JUNK)
+        if any(prefix.endswith(token) for token in neg if token):
+            continue
+        if _ZERO_NEG_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def detect_processed_meat_risk(
+    category: Any, analysis: Any, *, title: str = "", summary: str = ""
+) -> bool:
+    """True when a red-meat cut is explicitly labelled 调理/拼接/合成/重组."""
+    cat = str(category or "").strip()
+    if cat not in PROCESSED_MEAT_CATEGORIES:
+        return False
+    flags_raw = _get(analysis, "risk_flags", []) or []
+    if isinstance(flags_raw, str):
+        flags_raw = [flags_raw]
+    if isinstance(flags_raw, (list, tuple)):
+        for flag in flags_raw:
+            text = str(flag or "").strip()
+            if not text:
+                continue
+            if PROCESSED_MEAT_RISK_FLAG in text:
+                return True
+            if any(_positive_meat_marker(text, marker) for marker in _PROCESSED_MEAT_TEXT_MARKERS):
+                return True
+    combined = "\n".join(
+        part for part in (
+            title,
+            summary,
+            str(_get(analysis, "series_or_product", "") or ""),
+        ) if str(part or "").strip()
+    )
+    return any(_positive_meat_marker(combined, marker) for marker in _PROCESSED_MEAT_TEXT_MARKERS)
+
+_UNIT_ALIASES: dict[str, str] = {
+    "g": "g",
+    "克": "g",
+    "kg": "kg",
+    "千克": "kg",
+    "公斤": "kg",
+    "ml": "ml",
+    "毫升": "ml",
+    "l": "L",
+    "升": "L",
+    "斤": "斤",
+    "抽": "抽",
+    "颗": "颗",
+    "粒": "颗",
+    "卷": "卷",
+}
+
+_UNIT_DISPLAY = {
+    "g": "g",
+    "kg": "kg",
+    "ml": "ml",
+    "L": "L",
+    "斤": "斤",
+    "抽": "抽",
+    "颗": "颗",
+    "卷": "卷",
+}
+
+# Finished-product origin phrases only. Weak marketing terms are stripped first.
+_STRONG_ORIGIN_PHRASES: tuple[str, ...] = (
+    "原装进口",
+    "原瓶进口",
+    "原罐进口",
+    "原盒进口",
+    "原袋进口",
+    "整箱进口",
+    "官方进口",
+    "一般贸易进口",
+    "跨境直邮",
+    "海外直邮",
+    "保税直发",
+    "保税仓直发",
+    "原装原产",
+)
+_COUNTRY_NAMES = (
+    r"日本|德国|美国|韩国|法国|英国|意大利|澳大利亚|澳洲|新西兰|荷兰|瑞士|"
+    r"泰国|马来西亚|越南|西班牙|加拿大|瑞典|丹麦|挪威|芬兰|比利时|奥地利|"
+    r"爱尔兰|新加坡|印尼|印度|土耳其|希腊|葡萄牙|波兰|捷克|匈牙利|墨西哥|巴西|阿根廷|以色列|阿联酋|沙特"
+)
+# country + finished-product origin word (e.g. 日本原装进口 / 德国进口 / 日本制造 / 澳洲版)
+_COUNTRY_ORIGIN_RE = re.compile(
+    rf"(?:{_COUNTRY_NAMES})(?:原装|原产|原瓶|原罐|原盒|生产|制造|进口|直邮|直发|版)"
+)
+# 原产地/原产国 (with optional punctuation) + country
+_ORIGIN_LABEL_RE = re.compile(
+    rf"原产(?:地|国)(?:为|是|:|：|\s)*(?:{_COUNTRY_NAMES})"
+)
+_WEAK_ORIGIN_PATTERNS: tuple[str, ...] = (
+    "进口原料",
+    "进口原材料",
+    "进口配方",
+    "日本技术",
+    "德国技术",
+    "韩国技术",
+    "日本工艺",
+    "德系工艺",
+    "日系工艺",
+    "日系品牌",
+    "德国品牌",
+    "日本品牌",
+    "美系品牌",
+    "海外同款",
+    "同款配方",
+    "技术合作",
+    "原料进口",
+    "配方进口",
+    "进口设备",
+    "进口生产线",
+    "进口奶源",
+    "澳洲奶源",
+    "新西兰奶源",
+    "欧洲奶源",
+    "荷兰奶源",
+    "国外奶源",
+    "海外奶源",
+    "进口菌种",
+)
+_NEGATED_IMPORT_PHRASES: tuple[str, ...] = (
+    "非进口",
+    "不是进口",
+    "并非进口",
+    "非原装进口",
+    "不是原装进口",
+    "并非原装进口",
+    "非官方进口",
+    "非跨境",
+    "非海外版",
+    "非日版",
+    "非德版",
+    "非美版",
+)
+_DOMESTIC_ORIGIN_PHRASES: tuple[str, ...] = (
+    "原产地中国",
+    "原产国中国",
+    "原产地为中国",
+    "原产中国",
+    "原产国为中国",
+    "中国制造",
+    "中国生产",
+    "中国产",
+    "国内代工",
+    "国内生产",
+    "国内分装",
+    "madeinchina",
+    "made in china",
+    "国产",
+)
+_NEGATED_DOMESTIC_PHRASES: tuple[str, ...] = (
+    "非国产",
+    "不是国产",
+    "并非国产",
+    "非中国制造",
+    "不是中国制造",
+    "非国内生产",
+    "非国内代工",
+    "非中国产",
+)
+
+SPEC_WARNING_REASONS = frozenset(
+    {
+        "missing_spec",
+        "unit_incompatible",
+        "price_meaning_conditional",
+        "missing_price",
+        "missing_brand",
+        "missing_product",
+        "invalid_quantity",
+        "missing_quantity",
+        "missing_evidence",
+        "uncertain_parse",
+        "confidence_not_high",
+        "low_confidence",
+    }
+)
+
+_TWO_PLACES = Decimal("0.01")
+_CENT = Decimal("1")
+_HUNDRED = Decimal("100")
+
+
+@dataclass
+class CalcResult:
+    ok: bool = False
+    invalid_reason: str = ""
+    detail: str = ""
+    category: str = ""
+    group: str = ""
+    price_scope: str = ""
+    rebate_scope: str = "none"
+    price_already_after_rebate: bool = False
+    standard_unit_label: str = ""
+    standard_unit_suffix: str = ""
+    total_standard_units: float = 0.0
+    cash_unit_price: float = 0.0
+    effective_unit_price: float = 0.0
+    # Order-level money (quantized to cents; cents ints stored alongside floats).
+    cash_total: float = 0.0
+    rebate_value: float = 0.0          # applied order-level rebate (0 if already after / none)
+    declared_rebate_cash: float = 0.0  # declared cash rebate before scope/already-after handling
+    effective_total: float = 0.0
+    cash_total_cents: int = 0
+    rebate_cents: int = 0
+    effective_total_cents: int = 0
+    points_text: str = ""
+    spec_text: str = ""
+    order_total_known: bool = True
+    ledger_eligible: bool = False
+    display_only: bool = False
+    tissue_size: str | None = None
+    tissue_layers: int | None = None
+    range_key: str = ""
+    brand: str = ""
+    series_or_product: str = ""
+    product_key: str = ""
+    buy_quantity: int | None = None
+    packs_per_item: int | None = None
+    unit_spec_value: float | None = None
+    unit_spec_unit: str | None = None
+    evidence_quotes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    risk_flags: list[str] = field(default_factory=list)
+    # Display-only fields for missing buy_quantity / missing-size / roll-only display.
+    partial_unit_price: float | None = None
+    partial_unit_label: str = ""
+    partial_unit_suffix: str = ""
+    partial_rebate_excluded: bool = False
+    partial_spec_text: str = ""
+    partial_units_per_item: float = 0.0
+
+
+def _get(analysis: Any, key: str, default: Any = None) -> Any:
+    if isinstance(analysis, dict):
+        return analysis.get(key, default)
+    return getattr(analysis, key, default)
+
+
+def _dec(value: Any) -> Decimal | None:
+    """Parse a finite Decimal; reject bool/None/NaN/Inf/garbage."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        d = value
+    else:
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, (int, float)):
+            try:
+                d = Decimal(str(value))
+            except (InvalidOperation, ValueError):
+                return None
+        else:
+            text = str(value).strip().replace(",", "")
+            if not text:
+                return None
+            try:
+                d = Decimal(text)
+            except (InvalidOperation, ValueError):
+                return None
+    if not d.is_finite():
+        return None
+    return d
+
+
+def _safe_q2(value: Decimal) -> Decimal | None:
+    try:
+        quantized = value.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    if not quantized.is_finite():
+        return None
+    return quantized
+
+
+def _cents(value: Decimal) -> int | None:
+    try:
+        return int((value * _HUNDRED).to_integral_value(rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+
+
+def _positive_int(value: Any) -> int | None:
+    d = _dec(value)
+    if d is None or d <= 0 or d != d.to_integral_value():
+        return None
+    if d > Decimal(MAX_PLAUSIBLE_QTY):
+        return None
+    try:
+        return int(d)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _fmt_num(value: float | Decimal) -> str:
+    f = float(value)
+    if abs(f - round(f)) < 1e-9:
+        return str(int(round(f)))
+    return f"{f:.4f}".rstrip("0").rstrip(".")
+
+
+def _fmt_money(value: float | Decimal) -> str:
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "0.00"
+
+
+def normalize_tissue_size(value: Any) -> str | None:
+    """Canonicalize tissue sizes to millimetres or standard size codes.
+
+    * Dimensions -> millimetres: ``133×195mm`` / ``133*195 mm`` / ``13.3cm×19.5cm``
+      / ``133x195`` all become ``133x195mm`` (ascending, lowercase x).
+    * Standard codes: 小码/小号/S -> ``S``; 中码/中号/M -> ``M``; 大码/大号/L -> ``L``;
+      加大码/XL -> ``XL``; 特大码/XXL/2XL -> ``XXL``.
+    * Unknown/empty -> None (independent "unknown size" bucket, never merged with S/L).
+    """
+    if value is None:
+        return None
+    text = unicodedata.normalize("NFKC", str(value)).strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower in {"null", "none", "n/a", "na", "无", "未知", "unknown", "空"}:
+        return None
+    m = re.search(
+        r"(\d+(?:\.\d+)?)\s*(mm|cm|毫米|厘米)?\s*[×xX*✕]\s*(\d+(?:\.\d+)?)\s*(mm|cm|毫米|厘米)?",
+        lower,
+    )
+    if m:
+        unit_a = m.group(2) or m.group(4) or "mm"
+        unit_b = m.group(4) or m.group(2) or "mm"
+        try:
+            a = float(m.group(1)) * (10.0 if unit_a in {"cm", "厘米"} else 1.0)
+            b = float(m.group(3)) * (10.0 if unit_b in {"cm", "厘米"} else 1.0)
+        except ValueError:
+            return None
+        if not (math.isfinite(a) and math.isfinite(b)) or a <= 0 or b <= 0:
+            return None
+        lo, hi = sorted((a, b))
+        return f"{int(round(lo))}x{int(round(hi))}mm"
+
+    compact = re.sub(r"[\s码号（）()]", "", lower)
+    size_map = {
+        "s": "S",
+        "小": "S",
+        "小号": "S",
+        "m": "M",
+        "中": "M",
+        "中号": "M",
+        "l": "L",
+        "大": "L",
+        "大号": "L",
+        "xl": "XL",
+        "加大": "XL",
+        "加大号": "XL",
+        "加长": "XL",
+        "xxl": "XXL",
+        "2xl": "XXL",
+        "特大": "XXL",
+        "特大号": "XXL",
+    }
+    return size_map.get(compact) or size_map.get(re.sub(r"^(?:规格|尺寸|尺码)[:：]?", "", compact))
+
+
+def normalize_product_key(series_or_product: Any) -> str:
+    return normalize_field_text(series_or_product)
+
+
+# Backward-compatible alias (Phase 2 used this name).
+normalize_product = normalize_product_key
+
+
+def _norm_loose(text: Any) -> str:
+    s = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    s = re.sub(r"https?://\S+", " ", s)
+    return re.sub(r"[\s，,。.、；;：:！!？?\"'“”‘’（）()【】\[\]《》<>~\-_/|]+", "", s)
+
+
+def _compact_origin_text(text: str) -> str:
+    """Casefold + NFKC + drop whitespace/punctuation so 原产地：中国 matches 原产地中国."""
+    cf = unicodedata.normalize("NFKC", text or "").casefold()
+    return re.sub(r"[\s:：,，、;；·\-—()（）\[\]【】]+", "", cf)
+
+
+def _text_has_domestic_or_negated(text_raw: str) -> bool:
+    cf = unicodedata.normalize("NFKC", text_raw or "").casefold()
+    compact = _compact_origin_text(text_raw)
+    for phrase in _NEGATED_IMPORT_PHRASES:
+        p = phrase.casefold()
+        if p in cf or p.replace(" ", "") in compact:
+            return True
+    # Remove explicit "not domestic" phrases before checking affirmative domestic tokens.
+    cleaned = cf
+    for phrase in _NEGATED_DOMESTIC_PHRASES:
+        cleaned = cleaned.replace(phrase.casefold(), " ")
+    cleaned_compact = _compact_origin_text(cleaned)
+    for phrase in _DOMESTIC_ORIGIN_PHRASES:
+        p = phrase.casefold()
+        if p in cleaned or p.replace(" ", "") in cleaned_compact:
+            return True
+    # 原产地/原产国 label followed by 中国/中国制造 etc. with arbitrary punctuation
+    if re.search(r"原产(?:地|国)(?:为|是)?中国", compact):
+        return True
+    return False
+
+
+def _strip_weak_origin_terms(text: str) -> str:
+    cleaned = unicodedata.normalize("NFKC", text or "").casefold()
+    for weak in _WEAK_ORIGIN_PATTERNS:
+        cleaned = cleaned.replace(weak.casefold(), " ")
+    return cleaned
+
+
+def _has_strong_origin(evidence_cf: str) -> bool:
+    cleaned = _strip_weak_origin_terms(evidence_cf)
+    if any(term.casefold() in cleaned for term in _STRONG_ORIGIN_PHRASES):
+        return True
+    if _COUNTRY_ORIGIN_RE.search(cleaned):
+        return True
+    return bool(_ORIGIN_LABEL_RE.search(cleaned))
+
+
+def validate_import_evidence(analysis: Any, title: str, summary: str) -> tuple[bool, str]:
+    """Strict finished-product import verification.
+
+    Domestic origin or negated-import evidence anywhere is an absolute veto.
+    Weak-only terms (进口原料/日本技术/日系品牌/德系工艺/...) never pass.
+    """
+    genuine = _get(analysis, "is_genuine_import", False)
+    if genuine is not True:
+        return False, "not_genuine_import"
+    evidence = str(_get(analysis, "import_origin_evidence", "") or "").strip()
+    if not evidence:
+        return False, "missing_origin_evidence"
+    source_text = f"{title or ''}\n{summary or ''}"
+    # Absolute veto: domestic proof or explicit negation of import anywhere in source/evidence.
+    if _text_has_domestic_or_negated(source_text) or _text_has_domestic_or_negated(evidence):
+        return False, "negated_or_domestic_origin"
+    if not _has_strong_origin(evidence):
+        return False, "weak_origin_evidence"
+    # Verify the quoted evidence against source with weak marketing terms stripped, so
+    # "日本进口原料" cannot masquerade as evidence "日本进口".
+    evidence_clean = _strip_weak_origin_terms(evidence)
+    source_clean = _strip_weak_origin_terms(source_text)
+    if _norm_loose(evidence_clean) not in _norm_loose(source_clean):
+        return False, "evidence_not_in_source"
+    return True, ""
+
+
+# Backward-compatible alias.
+validate_import = validate_import_evidence
+
+
+def _category_group(category: str) -> str:
+    for prefix, group in _GROUP_BY_PREFIX:
+        if category == prefix or (prefix.endswith("-") and category.startswith(prefix)):
+            return group
+    if category.startswith("纸品-抽纸"):
+        return "抽纸"
+    return ""
+
+
+def is_tissue_size_sensitive(category: Any, standard_unit_label: Any) -> bool:
+    """Whether paper comparisons must be isolated by canonical tissue_size + layers."""
+    cat = str(category or "").strip()
+    label = str(standard_unit_label or "").strip()
+    return bool(cat.startswith("纸品-") and _category_group(cat) == "抽纸" and label == "元/100抽")
+
+
+def _unit_key(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return _UNIT_ALIASES.get(text) or _UNIT_ALIASES.get(text.casefold())
+
+
+def _standard_conversion(
+    group: str, unit: str, base_qty: Decimal
+) -> tuple[str, str, Decimal, str, str, bool] | None:
+    """Return (label, suffix, std_units, range_key, total_display, display_only) or None."""
+    if group in {"面点", "米", "面粉", "冻肉", "半成品"}:
+        if unit == "g":
+            std = base_qty / Decimal("500")
+        elif unit == "kg":
+            std = base_qty * Decimal("2")
+        elif unit == "斤":
+            std = base_qty
+        else:
+            return None
+        return "元/斤", "斤", std, group, f"共 {_fmt_num(std)} 斤", False
+    if group == "乳品纯奶":
+        if unit == "L":
+            std = base_qty
+            ml = base_qty * Decimal("1000")
+        elif unit == "ml":
+            std = base_qty / Decimal("1000")
+            ml = base_qty
+        else:
+            return None
+        return "元/L", "L", std, "乳品纯奶", f"共 {_fmt_num(ml)} ml", False
+    if group == "乳品酸奶":
+        if unit in {"g", "kg", "斤"}:
+            if unit == "g":
+                std = base_qty / Decimal("500")
+            elif unit == "kg":
+                std = base_qty * Decimal("2")
+            else:
+                std = base_qty
+            return "元/斤", "斤", std, "乳品酸奶", f"共 {_fmt_num(std)} 斤", False
+        if unit in {"ml", "L"}:
+            if unit == "ml":
+                std = base_qty / Decimal("500")
+                ml = base_qty
+            else:
+                std = base_qty * Decimal("2")
+                ml = base_qty * Decimal("1000")
+            return "元/500ml", "500ml", std, "乳品酸奶", f"共 {_fmt_num(ml)} ml", False
+        return None
+    if group == "油":
+        if unit == "L":
+            std = base_qty
+        elif unit == "ml":
+            std = base_qty / Decimal("1000")
+        else:
+            return None
+        return "元/L", "L", std, "油", f"共 {_fmt_num(std)} L", False
+    if group == "调味":
+        if unit == "ml":
+            std = base_qty / Decimal("500")
+            ml = base_qty
+        elif unit == "L":
+            std = base_qty * Decimal("2")
+            ml = base_qty * Decimal("1000")
+        else:
+            return None
+        return "元/500ml", "500ml", std, "调味", f"共 {_fmt_num(ml)} ml", False
+    if group == "抽纸":
+        if unit != "抽":
+            return None
+        std = base_qty / Decimal("100")
+        return "元/100抽", "100抽", std, "抽纸", f"共 {_fmt_num(base_qty)} 抽", False
+    if group == "卷纸":
+        if unit in {"g", "kg", "斤"}:
+            if unit == "g":
+                std = base_qty / Decimal("500")
+            elif unit == "kg":
+                std = base_qty * Decimal("2")
+            else:
+                std = base_qty
+            return "元/斤", "斤", std, "卷纸_斤", f"共 {_fmt_num(std)} 斤", False
+        if unit == "卷":
+            return "元/卷", "卷", base_qty, "卷纸_卷", f"共 {_fmt_num(base_qty)} 卷", True
+        return None
+    if group == "进口洗衣液":
+        if unit in {"g", "kg", "斤"}:
+            if unit == "g":
+                std = base_qty / Decimal("500")
+            elif unit == "kg":
+                std = base_qty * Decimal("2")
+            else:
+                std = base_qty
+            return "元/斤", "斤", std, "进口洗衣液_斤", f"共 {_fmt_num(std)} 斤", False
+        if unit in {"L", "ml"}:
+            std = base_qty if unit == "L" else base_qty / Decimal("1000")
+            return "元/L", "L", std, "进口洗衣液_L", f"共 {_fmt_num(std)} L", False
+        return None
+    if group == "进口凝珠":
+        if unit != "颗":
+            return None
+        return "元/颗", "颗", base_qty, "进口凝珠", f"共 {_fmt_num(base_qty)} 颗", False
+    if group == "进口牙膏":
+        if unit == "g":
+            std = base_qty / Decimal("100")
+            return "元/100g", "100g", std, "进口牙膏", f"共 {_fmt_num(base_qty)} g", False
+        if unit == "ml":
+            std = base_qty / Decimal("100")
+            return "元/100ml", "100ml", std, "进口牙膏", f"共 {_fmt_num(base_qty)} ml", False
+        return None
+    return None
+
+
+def _in_range(value: float, range_key: str) -> bool:
+    low, high = _UNIT_PRICE_RANGES[range_key]
+    return math.isfinite(value) and low <= value <= high
+
+
+def _normalize_price_scope(analysis: Any) -> str:
+    raw = str(_get(analysis, "price_scope", "") or "").strip().lower()
+    if raw:
+        if raw in {"total_cash", "order", "order_level"}:
+            return "order_total"
+        if raw in {"unit", "per_unit", "unit_implied"}:
+            return "per_item"
+        return raw
+    legacy = str(_get(analysis, "price_meaning", "") or "").strip().lower()
+    if legacy == "total_cash":
+        return "order_total"
+    if legacy == "unit_implied":
+        return "per_item"
+    if legacy == "conditional_unclear":
+        return "conditional_unclear"
+    return ""
+
+
+def _normalize_rebate_scope(analysis: Any, *, has_cash: bool) -> str:
+    raw = _get(analysis, "rebate_scope", None)
+    if raw is not None and str(raw).strip():
+        return str(raw).strip().lower()
+    if has_cash:
+        return "order_total"
+    legacy = _get(analysis, "rebate_value", None)
+    if legacy is not None:
+        try:
+            if float(legacy) > 0:
+                return "order_total"
+        except (TypeError, ValueError):
+            pass
+    return "none"
+
+
+def _raw_rebate_cash(analysis: Any) -> Any:
+    value = _get(analysis, "rebate_cash_value", None)
+    if value is not None:
+        return value
+    return _get(analysis, "rebate_value", 0)
+
+
+def compute_price(
+    analysis: Any, *, title: str, summary: str, dairy_import_only: bool = False
+) -> CalcResult:
+    """Deterministically convert LLM atomic extraction into order-level + standard unit prices."""
+    category = str(_get(analysis, "category", "") or "").strip()
+    if category not in CONTROLLED_CATEGORIES:
+        return CalcResult(False, "category_invalid", category=category)
+    group = _category_group(category)
+    if not group:
+        return CalcResult(False, "category_invalid", category=category)
+
+    # (1) Import verification MUST run before every other branch (confidence/price/quantity).
+    if category.startswith(IMPORT_CATEGORY_PREFIX) or (
+        dairy_import_only and category.startswith("乳品-")
+    ):
+        ok_import, why = validate_import_evidence(analysis, title, summary)
+        if not ok_import:
+            return CalcResult(False, "non_import", detail=why, category=category, group=group)
+
+    brand = str(_get(analysis, "brand", "") or "").strip()
+    series = str(_get(analysis, "series_or_product", "") or "").strip()
+    product_key = normalize_product_key(series)
+    raw_risk_flags = _get(analysis, "risk_flags", []) or []
+    if isinstance(raw_risk_flags, str):
+        raw_risk_flags = [raw_risk_flags]
+    risk_flags: list[str] = []
+    if isinstance(raw_risk_flags, (list, tuple)):
+        for flag in raw_risk_flags:
+            text = str(flag or "").strip()
+            if text and text not in risk_flags:
+                risk_flags.append(text)
+    processed_meat = detect_processed_meat_risk(category, analysis, title=title, summary=summary)
+    if processed_meat:
+        if PROCESSED_MEAT_RISK_FLAG not in risk_flags:
+            risk_flags.append(PROCESSED_MEAT_RISK_FLAG)
+        if product_key:
+            product_key = f"{product_key}{PROCESSED_MEAT_MARKER}"
+    tissue_size = normalize_tissue_size(_get(analysis, "tissue_size"))
+    layers_raw = _get(analysis, "tissue_layers")
+    tissue_layers: int | None = None
+    if layers_raw not in (None, ""):
+        layer_dec = _dec(layers_raw)
+        if layer_dec is not None and layer_dec == layer_dec.to_integral_value() and layer_dec > 0:
+            tissue_layers = int(layer_dec)
+    price_scope = _normalize_price_scope(analysis)
+    declared_rebate_raw = _raw_rebate_cash(analysis)
+    declared_rebate = _dec(declared_rebate_raw)
+    has_cash_rebate = declared_rebate is not None and declared_rebate > 0
+    rebate_scope = _normalize_rebate_scope(analysis, has_cash=has_cash_rebate)
+    already_after = bool(_get(analysis, "price_already_after_rebate", False))
+    points_text = str(_get(analysis, "rebate_points_text", "") or "").strip()
+
+    evidence_raw = _get(analysis, "evidence_quotes", []) or []
+    if isinstance(evidence_raw, str):
+        evidence_raw = [evidence_raw]
+    evidence_list = (
+        [str(x).strip() for x in evidence_raw if str(x).strip()]
+        if isinstance(evidence_raw, (list, tuple))
+        else []
+    )
+    uncertainties_raw = _get(analysis, "uncertainties", []) or []
+    if isinstance(uncertainties_raw, str):
+        uncertainties_raw = [uncertainties_raw]
+    uncertainty_list = (
+        [str(x).strip() for x in uncertainties_raw if str(x).strip()]
+        if isinstance(uncertainties_raw, (list, tuple))
+        else (["uncertainties_invalid"] if uncertainties_raw else [])
+    )
+
+    base = CalcResult(
+        False,
+        category=category,
+        group=group,
+        price_scope=price_scope,
+        rebate_scope=rebate_scope,
+        price_already_after_rebate=already_after,
+        brand=brand,
+        series_or_product=series,
+        product_key=product_key,
+        tissue_size=tissue_size,
+        tissue_layers=tissue_layers,
+        evidence_quotes=evidence_list,
+        points_text=points_text,
+        warnings=[PROCESSED_MEAT_RISK_FLAG] if processed_meat else [],
+        risk_flags=risk_flags,
+    )
+
+    # (2) Evidence / confidence gates (ledger + display both require trustworthy parse).
+    confidence = str(_get(analysis, "parse_confidence", "") or "").strip().lower()
+    if confidence != "high":
+        base.invalid_reason = "confidence_not_high"
+        base.detail = f"parse_confidence={confidence or 'missing'}"
+        return base
+    if not evidence_list:
+        base.invalid_reason = "missing_evidence"
+        return base
+    if uncertainty_list:
+        base.invalid_reason = "uncertain_parse"
+        base.detail = "|".join(uncertainty_list)[:200]
+        return base
+
+    if price_scope not in {"order_total", "per_item", "per_pack"}:
+        base.invalid_reason = "price_meaning_conditional"
+        base.detail = f"price_scope={price_scope or 'missing'}"
+        return base
+    if rebate_scope not in {"order_total", "per_item", "none"}:
+        base.invalid_reason = "price_meaning_conditional"
+        base.detail = f"rebate_scope={rebate_scope}"
+        return base
+    if not brand:
+        base.invalid_reason = "missing_brand"
+        return base
+    if not series or not product_key:
+        base.invalid_reason = "missing_product"
+        return base
+
+    # (3) Strict numeric validation (no silent defaults to 1; reject NaN/Inf/non-integers).
+    packs = _positive_int(_get(analysis, "packs_per_item"))
+    if packs is None:
+        base.invalid_reason = "invalid_quantity"
+        base.detail = f"packs_per_item={_get(analysis, 'packs_per_item')!r}"
+        return base
+    base.packs_per_item = packs
+    raw_buy = _get(analysis, "buy_quantity", None)
+    buy: int | None
+    if raw_buy is None:
+        buy = None
+    else:
+        buy = _positive_int(raw_buy)
+        if buy is None:
+            base.invalid_reason = "invalid_quantity"
+            base.detail = f"buy_quantity={raw_buy!r}"
+            return base
+    base.buy_quantity = buy
+    if buy is None and price_scope == "order_total":
+        base.invalid_reason = "invalid_quantity"
+        base.detail = "buy_quantity missing for order_total"
+        return base
+
+    price = _dec(_get(analysis, "final_cash_price"))
+    if price is None or price <= 0:
+        base.invalid_reason = "missing_price"
+        base.detail = f"final_cash_price={_get(analysis, 'final_cash_price')!r}"
+        return base
+
+    if declared_rebate is None or declared_rebate < 0:
+        base.invalid_reason = "missing_price"
+        base.detail = f"rebate_cash_value={declared_rebate_raw!r}"
+        return base
+    raw_already = _get(analysis, "price_already_after_rebate", False)
+    if not isinstance(raw_already, bool):
+        base.invalid_reason = "price_meaning_conditional"
+        base.detail = "price_already_after_rebate_not_bool"
+        return base
+    base.declared_rebate_cash = float(declared_rebate)
+
+    unit_value = _dec(_get(analysis, "unit_spec_value"))
+    unit_raw = _get(analysis, "unit_spec_unit", "")
+    unit = _unit_key(unit_raw)
+    if unit_value is None or unit_value <= 0 or not unit:
+        base.invalid_reason = "missing_spec"
+        base.detail = f"unit_spec_value={_get(analysis, 'unit_spec_value')!r}, unit={unit_raw!r}"
+        return base
+    base.unit_spec_value = float(unit_value)
+    base.unit_spec_unit = unit
+
+    # (4) Partial display-only unit price when buy_quantity is unknown (per_item / per_pack only).
+    if buy is None:
+        if price_scope == "per_item":
+            base_qty = unit_value * Decimal(packs)
+            label_unit_basis = f"{_fmt_num(unit_value)}{_UNIT_DISPLAY[unit]} × {packs}"
+        else:  # per_pack
+            base_qty = unit_value
+            label_unit_basis = f"{_fmt_num(unit_value)}{_UNIT_DISPLAY[unit]}"
+        conv = _standard_conversion(group, unit, base_qty)
+        if conv is None:
+            base.invalid_reason = "unit_incompatible"
+            base.detail = f"group={group}, unit={unit}"
+            return base
+        label, suffix, std_units, range_key, _total, display_only_unit = conv
+        if category in _UNIT_PRICE_RANGES:
+            range_key = category
+        if std_units <= 0:
+            base.invalid_reason = "invalid_quantity"
+            return base
+        if display_only_unit:
+            # e.g. rolls-only: still only display, never ledger.
+            pass
+        # Rebate allocation without order quantity:
+        partial_rebate_excluded = False
+        applied_unit_rebate = Decimal("0")
+        if already_after or rebate_scope == "none":
+            applied_unit_rebate = Decimal("0")
+            if rebate_scope == "order_total" and declared_rebate > 0:
+                partial_rebate_excluded = True
+        elif rebate_scope == "order_total":
+            # Cannot allocate an order-level rebate to a single item without order quantity.
+            partial_rebate_excluded = True
+        elif rebate_scope == "per_item":
+            if price_scope == "per_item":
+                applied_unit_rebate = declared_rebate
+            else:  # price is per small pack; one item = packs packs
+                applied_unit_rebate = declared_rebate / Decimal(packs)
+        partial_net = price - applied_unit_rebate
+        if partial_net <= 0:
+            base.invalid_reason = "missing_price"
+            base.detail = "rebate_exceeds_item_price"
+            return base
+        partial_unit = float(partial_net / std_units)
+        if not _in_range(partial_unit, range_key):
+            base.invalid_reason = "out_of_range"
+            base.detail = f"partial {partial_unit:.4f} {label} not in range"
+            return base
+        base.ok = True
+        base.invalid_reason = "missing_quantity"
+        base.detail = "buy_quantity missing; display-only unit price"
+        base.partial_unit_price = partial_unit
+        base.partial_unit_label = label
+        base.partial_unit_suffix = suffix
+        base.partial_rebate_excluded = partial_rebate_excluded
+        base.partial_spec_text = label_unit_basis
+        try:
+            units_per_item = float(std_units) if price_scope == "per_item" else float(std_units) * float(packs)
+            base.partial_units_per_item = units_per_item
+        except (TypeError, ValueError, OverflowError):
+            base.partial_units_per_item = 0.0
+        base.standard_unit_label = label
+        base.standard_unit_suffix = suffix
+        base.range_key = range_key
+        base.effective_unit_price = partial_unit
+        base.cash_unit_price = float(price / std_units)
+        base.order_total_known = False
+        base.ledger_eligible = False
+        base.display_only = True
+        return base
+
+    # (5) Order-level normalization: cash × scope -> order cash; rebate × scope -> order rebate.
+    assert buy is not None
+    pairs = packs * buy
+    if price_scope == "order_total":
+        order_cash_raw = price
+    elif price_scope == "per_item":
+        order_cash_raw = price * Decimal(buy)
+    else:  # per_pack
+        order_cash_raw = price * Decimal(pairs)
+    order_cash = _safe_q2(order_cash_raw)
+    if order_cash is None or order_cash <= 0:
+        base.invalid_reason = "missing_price"
+        base.detail = "order_cash_invalid"
+        return base
+
+    if already_after or rebate_scope == "none":
+        order_rebate_raw = Decimal("0")
+    elif rebate_scope == "order_total":
+        order_rebate_raw = declared_rebate
+    else:  # per_item
+        order_rebate_raw = declared_rebate * Decimal(buy)
+    order_rebate = _safe_q2(order_rebate_raw)
+    if order_rebate is None or order_rebate < 0:
+        base.invalid_reason = "missing_price"
+        base.detail = "order_rebate_invalid"
+        return base
+    order_effective = _safe_q2(order_cash - order_rebate)
+    if order_effective is None or order_effective <= 0:
+        base.invalid_reason = "missing_price"
+        base.detail = "rebate_exceeds_order_cash"
+        return base
+
+    total_base_qty = unit_value * Decimal(pairs)
+    conv = _standard_conversion(group, unit, total_base_qty)
+    if conv is None:
+        base.invalid_reason = "unit_incompatible"
+        base.detail = f"group={group}, unit={unit}"
+        return base
+    label, suffix, std_units, range_key, total_display, display_only_unit = conv
+    if category in _UNIT_PRICE_RANGES:
+        range_key = category
+    if std_units <= 0:
+        base.invalid_reason = "invalid_quantity"
+        return base
+    eff_unit = order_effective / std_units
+    cash_unit = order_cash / std_units
+    eff_float = float(eff_unit)
+    if not _in_range(eff_float, range_key):
+        base.invalid_reason = "out_of_range"
+        base.detail = (
+            f"{eff_float:.4f} {label} not in "
+            f"[{_UNIT_PRICE_RANGES[range_key][0]}, {_UNIT_PRICE_RANGES[range_key][1]}]"
+        )
+        return base
+    cash_cents = _cents(order_cash)
+    rebate_cents = _cents(order_rebate)
+    eff_cents = _cents(order_effective)
+    if cash_cents is None or rebate_cents is None or eff_cents is None:
+        base.invalid_reason = "out_of_range"
+        base.detail = "cents_overflow"
+        return base
+
+    spec_text = f"{_fmt_num(unit_value)}{_UNIT_DISPLAY[unit]}"
+    if pairs != 1:
+        spec_text += f" × {pairs}"
+    spec_text += f"，{total_display}"
+
+    base.ok = True
+    base.standard_unit_label = label
+    base.standard_unit_suffix = suffix
+    base.total_standard_units = float(std_units)
+    base.cash_unit_price = float(cash_unit)
+    base.effective_unit_price = eff_float
+    base.cash_total = float(order_cash)
+    base.rebate_value = float(order_rebate)
+    base.effective_total = float(order_effective)
+    base.cash_total_cents = cash_cents
+    base.rebate_cents = rebate_cents
+    base.effective_total_cents = eff_cents
+    base.spec_text = spec_text
+    base.order_total_known = True
+    base.ledger_eligible = not display_only_unit
+    base.display_only = display_only_unit
+    base.range_key = range_key
+    return base

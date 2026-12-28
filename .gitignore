@@ -1,0 +1,37 @@
+# ===== Secrets (NEVER commit) =====
+.env
+.env.*
+!.env.example
+xb_config.json
+pusher/xb_config.json
+**/xb_config.json
+
+# Runtime rules override (only rules.example.yaml is tracked)
+config/rules.yaml
+
+# ===== Runtime data / databases / logs =====
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+*.sqlite
+*.sqlite3
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ===== OS / editors =====
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

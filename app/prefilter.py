@@ -1,0 +1,457 @@
+"""Local prefilter + precision gates for Phase 2.
+
+Design (validated against 470 real samples):
+  * Fingerprint: exact-repost SHA-256 over per-field normalized
+    title / content / summary / price_raw (preserves decimals, multiplication, units).
+  * Whitelist / category hint / brand alias: scan **title only** (no more false
+    tags from category_raw like 食品饮料 -> 酒水酒饮 or summary paths like 纸品湿巾 -> 湿巾).
+  * Hard blacklist: scan **title + summary** with per-occurrence negation prefixes.
+  * Dynamic global blocklist (SQLite dynamic_blocklist): checked before everything
+    else on title + summary, takes effect immediately without restart.
+  * Precision gates before DeepSeek: no-price chat posts, non-target/small-spec
+    blocklist, paper reliable-brand gate, wash/toothpaste import-only gate.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+
+from app.config import RuleSet
+from app.models import RawDeal
+
+DEDUP_PREFIX = "raw:"
+
+# http(s) URLs (including short links such as https://u.jd.com/xxxx, https://m.tb.cn/xxxx)
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？、）】]+", re.IGNORECASE)
+# Bare short-link tokens that occasionally appear without a scheme.
+_BARE_SHORTLINK_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z0-9-]+\.)*(?:tb\.cn|t\.cn|jd\.com|u\.jd\.com|pinduoduo\.com|yangkeduo\.com)"
+    r"/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+",
+    re.IGNORECASE,
+)
+# Quantity multiplication: 500gx2 / 500g x 2 / 500克×2 / 250ml*24 / 2x500g -> '<prefix>*<digits>'
+_MULT_X_RE = re.compile(r"(\d(?:\s*[a-z]{0,6}|[\u4e00-\u9fff]{0,4})?)\s*[x*]\s*(?=\d)")
+_MULT_SYMBOL_TRANSLATION = str.maketrans({"×": "*", "✕": "*", "✖": "*", "╳": "*"})
+
+# Characters that carry numeric meaning and must survive fingerprint normalization.
+_FINGERPRINT_KEEP_SYMBOLS = frozenset(".*/+-%~")
+# Punctuation/whitespace stripped from the immediate prefix before a blacklist hit.
+_PREFIX_TRAILING_JUNK = " \t\r\n\u3000，,。.、；;：:！!？?\"'“”‘’（）()[]【】《》<>"
+_DAIRY_WEAK_ORIGINS = (
+    "进口奶源", "澳洲奶源", "新西兰奶源", "欧洲奶源", "荷兰奶源", "国外奶源", "海外奶源", "进口菌种",
+)
+_DAIRY_BREAD_TERMS = (
+    "面包", "吐司", "餐包", "欧包", "可颂", "牛角包", "手撕包", "贝果",
+    "馒头", "花卷", "包子", "手抓饼", "汤圆",
+)
+_AIR_FRYER_FOOD_WORDS = (
+    "鸡", "肉", "肠", "排", "块", "米花", "翅", "爪", "腿", "胸", "牛", "羊", "虾",
+    "饺", "包", "饼", "半成品", "食材", "速冻", "冷冻",
+)
+
+# Explicit price signal when price_raw is empty (e.g. "9.9元", "3块", "¥19.9").
+_PRICE_SIGNAL_RE = re.compile(r"[¥￥]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:元|块钱|块)")
+# Multi-item price expressions with empty price_raw: "3件29", "拍3件29.9", "任选3袋29", "29.9/3件".
+# The trailing lookahead avoids reading unit/spec numbers (e.g. 3件5折 / 3包100抽) as money.
+_MULTI_PRICE_RE = re.compile(
+    r"(?:拍|任选|任挑|任买|买|选|挑)?\s*\d{1,3}\s*(?:件|包|袋|盒|瓶|罐|提|箱|组|个|支|桶)"
+    r"\s*(?:只要|仅需|仅|共|到手|折合|一起|打包)?\s*[¥￥]?\s*\d+(?:\.\d+)?"
+    r"(?!\s*(?:折|层|抽|克|g\b|ml\b|kg\b|斤|升|L\b|%|片|卷|颗|粒|厘米|cm\b|mm\b|包(?!邮)|袋|盒|瓶|罐|提|箱|件))"
+    r"|(?<![\d.])\d+(?:\.\d+)?\s*/\s*\d{1,3}\s*(?:件|包|袋|盒|瓶|罐|提|箱|组|个)"
+)
+# Paper-bucket fingerprint in titles even when the word 抽纸/卷纸 is absent (e.g. "100抽×16包").
+_PAPER_SPEC_RE = re.compile(r"\d+\s*(?:抽|卷)")
+# Small-spec words only apply inside paper/wipes/wash buckets (never to food tubs like 迷你小馒头).
+_SCOPED_SMALL_SPEC_WORDS = frozenset({"便携", "迷你", "旅行装", "随身装"})
+_SMALL_SPEC_BUCKET_EXTRA: tuple[str, ...] = (
+    "湿巾",
+    "棉柔巾",
+    "洗脸巾",
+    "湿厕纸",
+    "厨房纸",
+    "纸巾",
+    "卷纸",
+    "抽纸",
+    "卫生纸",
+    "乳霜纸",
+    "云柔巾",
+    "洗衣",
+    "洗发",
+    "沐浴",
+    "护发",
+    "洗手液",
+    "洗洁精",
+    "柔顺剂",
+    "香皂",
+    "牙膏",
+    "凝珠",
+)
+
+
+def normalize_field_text(text: object) -> str:
+    """Normalize one text field while preserving decimals, multiplication and units."""
+    if not text:
+        return ""
+    normalized = unicodedata.normalize("NFKC", str(text)).lower()
+    normalized = _URL_RE.sub(" ", normalized)
+    normalized = _BARE_SHORTLINK_RE.sub(" ", normalized)
+    normalized = normalized.translate(_MULT_SYMBOL_TRANSLATION)
+    normalized = _MULT_X_RE.sub(r"\1*", normalized)
+    return "".join(
+        ch for ch in normalized if ch.isalnum() or ch in _FINGERPRINT_KEEP_SYMBOLS
+    )
+
+
+def normalize_price_raw(price_raw: object) -> str:
+    """Canonicalize a plain numeric price (29.90 / ￥29.9 / 29.9元 -> '29.9')."""
+    raw = unicodedata.normalize("NFKC", str(price_raw or "")).strip().lower()
+    if not raw:
+        return ""
+    candidate = raw.replace("￥", "").replace("¥", "")
+    candidate = re.sub(r"[\s元块钱]+$", "", candidate)
+    candidate = candidate.replace(",", "")
+    try:
+        dec = Decimal(candidate)
+        if dec.is_finite():
+            text = format(dec.normalize(), "f")
+            return "0" if text == "-0" else text
+    except (InvalidOperation, ValueError):
+        pass
+    return normalize_field_text(raw)
+
+
+def clean_text_for_fingerprint(text: str) -> str:
+    """Backward-compatible alias for normalize_field_text()."""
+    return normalize_field_text(text)
+
+
+def build_fingerprint_key(
+    title: str,
+    content: str,
+    summary: str = "",
+    price_raw: str = "",
+    fallback_url: str = "",
+) -> str:
+    """Return exact-repost dedup key ``raw:<sha256>`` over four separate fields."""
+    fields = {
+        "title": normalize_field_text(title),
+        "content": normalize_field_text(content),
+        "summary": normalize_field_text(summary),
+        "price": normalize_price_raw(price_raw),
+    }
+    if not any(fields.values()):
+        fields["fallback_url"] = normalize_field_text(fallback_url) or "empty"
+    material = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"{DEDUP_PREFIX}{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
+
+
+@dataclass
+class PrefilterResult:
+    blacklist_hits: list[str] = field(default_factory=list)
+    negated_hits: list[str] = field(default_factory=list)
+    deferred_hits: list[str] = field(default_factory=list)
+    whitelist_hits: list[str] = field(default_factory=list)
+    brand_hits: list[str] = field(default_factory=list)
+    category_hint: str = ""
+    category_keyword: str = ""
+    tag_summary: str = "none"
+
+    @property
+    def is_blacklisted(self) -> bool:
+        return bool(self.blacklist_hits)
+
+
+def _dedupe_keep_order(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _drop_subsumed(terms: list[str]) -> list[str]:
+    """If both '新客' and '需新客' hit, keep only the longer specific term."""
+    out: list[str] = []
+    for term in terms:
+        low = term.casefold()
+        if any(term != other and low in other.casefold() for other in terms):
+            continue
+        out.append(term)
+    return out
+
+
+def _is_negated(text: str, start: int, negation_prefixes: list[str]) -> bool:
+    """Check the immediate prefix of a single match (same field/line only)."""
+    prefix = text[max(0, start - 8) : start]
+    if "\n" in prefix:
+        prefix = prefix.rsplit("\n", 1)[-1]
+    prefix = prefix.rstrip(_PREFIX_TRAILING_JUNK)
+    if not prefix:
+        return False
+    return any(prefix.endswith(token) for token in negation_prefixes if token)
+
+
+def evaluate_blacklist(
+    haystack: str, rules: RuleSet
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (affirmative_hits, negated_hits, deferred_hits) per occurrence."""
+    negation_prefixes = [p.casefold() for p in rules.negation_prefixes if p]
+    affirmative_hits: list[str] = []
+    negated_hits: list[str] = []
+    deferred_hits: list[str] = []
+    for term in rules.hard_blacklist:
+        needle = term.casefold()
+        if not needle:
+            continue
+        has_affirmative = False
+        has_negated = False
+        for match in re.finditer(re.escape(needle), haystack):
+            if _is_negated(haystack, match.start(), negation_prefixes):
+                has_negated = True
+            else:
+                has_affirmative = True
+            if has_affirmative and has_negated:
+                break
+        if has_affirmative and has_negated:
+            deferred_hits.append(term)
+        elif has_affirmative:
+            affirmative_hits.append(term)
+        elif has_negated:
+            negated_hits.append(term)
+    # '新客' inside '需新客' should not produce duplicate hits
+    affirmative_hits = _drop_subsumed(_dedupe_keep_order(affirmative_hits))
+    negated_hits = _drop_subsumed(_dedupe_keep_order(negated_hits))
+    deferred_hits = _dedupe_keep_order(deferred_hits)
+    return affirmative_hits, negated_hits, deferred_hits
+
+
+def _format_tag_summary(result: PrefilterResult) -> str:
+    parts: list[str] = []
+    if result.category_hint:
+        cat = result.category_hint
+        if result.category_keyword:
+            cat = f"{cat}({result.category_keyword})"
+        parts.append(f"cat={cat}")
+    if result.brand_hits:
+        parts.append("brand=" + ",".join(result.brand_hits[:4]))
+    if result.whitelist_hits:
+        parts.append("white=" + ",".join(result.whitelist_hits[:6]))
+    if result.negated_hits:
+        parts.append("negated=" + ",".join(result.negated_hits[:4]))
+    if result.deferred_hits:
+        parts.append("defer=" + ",".join(result.deferred_hits[:4]))
+    return ";".join(parts) if parts else "none"
+
+
+def evaluate(deal: RawDeal, rules: RuleSet) -> PrefilterResult:
+    """Lightweight tagging: title-only for positive tags; title+summary for blacklist."""
+    title_hay = (deal.title or "").casefold()
+    blacklist_hay = "\n".join(part for part in (deal.title, deal.summary) if part).casefold()
+
+    blacklist_hits: list[str] = []
+    negated_hits: list[str] = []
+    deferred_hits: list[str] = []
+    if blacklist_hay:
+        blacklist_hits, negated_hits, deferred_hits = evaluate_blacklist(blacklist_hay, rules)
+
+    if not title_hay:
+        result = PrefilterResult(
+            blacklist_hits=blacklist_hits,
+            negated_hits=negated_hits,
+            deferred_hits=deferred_hits,
+        )
+        result.tag_summary = "none"
+        return result
+
+    whitelist_hits = _dedupe_keep_order(
+        [term for term in rules.whitelist if term.casefold() in title_hay]
+    )
+
+    brand_hits: list[str] = []
+    for canonical, aliases in rules.brand_aliases.items():
+        candidates = [canonical, *aliases]
+        if any(alias.casefold() in title_hay for alias in candidates if alias):
+            brand_hits.append(canonical)
+    brand_hits = _dedupe_keep_order(brand_hits)
+
+    category_hint = ""
+    category_keyword = ""
+    for category, keywords in rules.category_hints.items():
+        matched = next((kw for kw in keywords if kw and kw.casefold() in title_hay), "")
+        if matched:
+            category_hint = category
+            category_keyword = matched
+            break
+
+    result = PrefilterResult(
+        blacklist_hits=blacklist_hits,
+        negated_hits=negated_hits,
+        deferred_hits=deferred_hits,
+        whitelist_hits=whitelist_hits,
+        brand_hits=brand_hits,
+        category_hint=category_hint,
+        category_keyword=category_keyword,
+    )
+    result.tag_summary = _format_tag_summary(result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Local precision gates (run before DeepSeek; results recorded as dropped_gate)
+# ---------------------------------------------------------------------------
+def find_dynamic_block(title: str, summary: str, keywords: list[str]) -> str:
+    """Return the first dynamic blocklist keyword found in title+summary."""
+    hay = f"{title or ''}\n{summary or ''}".casefold()
+    if not hay.strip():
+        return ""
+    for keyword in keywords:
+        needle = (keyword or "").strip().casefold()
+        if needle and needle in hay:
+            return keyword.strip()
+    return ""
+
+
+def has_explicit_price(deal: RawDeal) -> bool:
+    if str(deal.price_raw or "").strip():
+        return True
+    text = f"{deal.title or ''}\n{deal.summary or ''}"
+    if _PRICE_SIGNAL_RE.search(text):
+        return True
+    # Empty price_raw but explicit multi-item price expression: 3件29 / 拍3件29.9 ...
+    return bool(_MULTI_PRICE_RE.search(text))
+
+
+def _is_small_spec_bucket(title_cf: str, rules: RuleSet) -> bool:
+    """Paper / wet-wipes / wash buckets for scoped small-spec gate words."""
+    buckets = [
+        *rules.paper_keywords,
+        *rules.wash_keywords,
+        *_SMALL_SPEC_BUCKET_EXTRA,
+    ]
+    return any(kw and kw.casefold() in title_cf for kw in buckets)
+
+
+def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
+    """Return a gate-failure reason (without ``gate:`` prefix) or None to pass.
+
+    Title-only checks keep the gates precise and reproducible.
+    """
+    if not has_explicit_price(deal):
+        return "no_price"
+
+    title_cf = (deal.title or "").casefold()
+    negation_prefixes = [p.casefold() for p in rules.negation_prefixes if p]
+
+    gate_matches: list[tuple[str, int, int, bool]] = []
+    for keyword in rules.gate_blocklist:
+        needle = (keyword or "").strip().casefold()
+        if not needle or needle not in title_cf:
+            continue
+        for match in re.finditer(re.escape(needle), title_cf):
+            negated = _is_negated(title_cf, match.start(), negation_prefixes)
+            gate_matches.append((keyword.strip(), match.start(), match.end(), negated))
+    if gate_matches:
+        for keyword, start, end, negated in gate_matches:
+            if negated:
+                continue
+            # A short term (e.g. 配方奶粉/奶粉) inside an explicitly negated longer term
+            # (e.g. 非婴幼儿配方奶粉) is also part of the negation.
+            if any(
+                other_negated
+                and (o_end - o_start) > (end - start)
+                and o_start <= start
+                and end <= o_end
+                for _k, o_start, o_end, other_negated in gate_matches
+            ):
+                continue
+            if keyword == "奶酪" and "奶酪棒" not in title_cf and any(
+                bread in title_cf
+                for bread in ("面包", "吐司", "餐包", "欧包", "可颂", "牛角包", "手撕包", "贝果")
+            ):
+                # 奶酪面包/奶酪吐司等烘焙主商品不是非目标奶酪零食；奶酪棒仍由专属词拦截。
+                continue
+            if keyword == "空气炸锅" and any(word in title_cf for word in _AIR_FRYER_FOOD_WORDS):
+                # 只拦空气炸锅家电；空气炸锅鸡块/烤肠等食材标题放行。
+                continue
+            if keyword in _SCOPED_SMALL_SPEC_WORDS and not _is_small_spec_bucket(title_cf, rules):
+                # 迷你/便携/旅行装/随身装 only restrict paper/wipes/wash buckets;
+                # food items like「迷你小馒头 1kg 9.9元」must pass.
+                continue
+            return f"blocklist:{keyword}"
+
+    # v1.1.8 pure milk / yogurt strict original-import gate (only when rules enable it).
+    if bool(getattr(rules, "dairy_import_only", False)):
+        dairy_keywords = [k for k in (getattr(rules, "dairy_keywords", []) or []) if k]
+        if any(str(k).strip().casefold() in title_cf for k in dairy_keywords):
+            if not any(term in title_cf for term in _DAIRY_BREAD_TERMS):
+                domestic = next(
+                    (
+                        b for b in (getattr(rules, "dairy_domestic_brands", []) or [])
+                        if b and str(b).strip().casefold() in title_cf
+                    ),
+                    None,
+                )
+                if domestic:
+                    return f"dairy_domestic_brand:{domestic}"
+                cleaned = title_cf
+                for weak in _DAIRY_WEAK_ORIGINS:
+                    cleaned = cleaned.replace(weak.casefold(), " ")
+                import_brand = next(
+                    (
+                        b for b in (getattr(rules, "dairy_import_brands", []) or [])
+                        if b and str(b).strip().casefold() in cleaned
+                    ),
+                    None,
+                )
+                import_clue = next(
+                    (
+                        c for c in (getattr(rules, "dairy_import_clues", []) or [])
+                        if c and str(c).strip().casefold() in cleaned
+                    ),
+                    None,
+                )
+                if not (import_brand or import_clue):
+                    return "dairy_import_required"
+
+    # Paper gate: reliable brand required for paper buckets.
+    paper_hit = next(
+        (kw for kw in rules.paper_keywords if kw and kw.casefold() in title_cf), None
+    )
+    if paper_hit is None:
+        spec_match = _PAPER_SPEC_RE.search(title_cf)
+        if spec_match:
+            paper_hit = spec_match.group(0).replace(" ", "")
+    if paper_hit:
+        allowed = any(
+            brand and brand.casefold() in title_cf for brand in rules.paper_allowed_brands
+        )
+        if not allowed:
+            return f"paper_untrusted_brand:{paper_hit}"
+
+    # Import-only gate for laundry detergent / capsules / toothpaste.
+    wash_hit = next(
+        (kw for kw in rules.wash_keywords if kw and kw.casefold() in title_cf), None
+    )
+    if wash_hit:
+        domestic = next(
+            (b for b in rules.wash_domestic_brands if b and b.casefold() in title_cf), None
+        )
+        if domestic:
+            return f"wash_domestic_brand:{domestic}"
+        full_cf = f"{deal.title or ''}\n{deal.summary or ''}".casefold()
+        import_brand = next(
+            (b for b in rules.wash_import_brands if b and b.casefold() in full_cf), None
+        )
+        import_clue = next(
+            (c for c in rules.wash_import_clues if c and c.casefold() in full_cf), None
+        )
+        if not (import_brand or import_clue):
+            return "wash_import_required"
+
+    return None

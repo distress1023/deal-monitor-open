@@ -1,0 +1,760 @@
+"""Phase 2.1 post-LLM pipeline: deterministic pricing → benchmark → ledger → alert decision.
+
+Synchronous except the optional cold-start Xianbao reference lookup. Performs no Telegram
+I/O: it returns a NotificationPayload for the worker to enqueue atomically together with
+the event update. Delivery cooldown is written only when the dispatcher confirms delivery.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from app.benchmark import (
+    AlertClassification,
+    BenchmarkSnapshot,
+    LocalStats,
+    XianbaoPriceClient,
+    append_price_history_quote,
+    build_benchmark_snapshot,
+    check_deal_cooldown,
+    classify_alert,
+    deal_alert_key,
+    fetch_xianbao_market,
+    query_cohort_local_stats,
+    query_local_stats,
+    spec_warning_key,
+)
+from app.calculator import (
+    CALC_VERSION,
+    CONTROLLED_CATEGORIES,
+    SPEC_WARNING_REASONS,
+    CalcResult,
+    compute_price,
+)
+from app.cards import (
+    build_card_snapshot_data,
+    build_item_match_key,
+    build_personal_compare,
+)
+from app.db import (
+    DECISION_ANALYZED,
+    DECISION_DROPPED_NON_IMPORT,
+    DECISION_DROPPED_NON_TARGET,
+    DECISION_DROPPED_UNPRICEABLE,
+    get_effective_category_state,
+    is_item_muted,
+)
+from app.llm_parser import LLMAnalysis, PROMPT_VERSION
+from app.models import RawDeal
+from app.price_memory import (
+    memory_alert_key,
+    preview_price_memory_drop,
+    record_price_memory_observation,
+)
+from app.notifications import (
+    build_deal_card,
+    build_partial_price_card,
+    build_spec_warning_card,
+    is_region_excluded,
+)
+
+logger = logging.getLogger("deal_monitor.pipeline")
+
+_DROP_AMOUNT_RE = re.compile(r"较上次降\s*([0-9]+(?:\.[0-9]+)?)\s*元")
+_STRONG_SIGNAL_WORDS = ("历史低价", "史低", "神价", "漏洞", "绝对值", "新低", "bug", "Bug")
+
+
+@dataclass
+class NotificationPayload:
+    chat_id: int
+    html_text: str
+    reply_markup_json: str | None
+    kind: str  # hot | normal | spec_warning | price_reference
+    dedup_key: str | None = None
+    unit_price: float | None = None
+    snapshot_data: dict[str, Any] | None = None  # Phase 3.1 immutable card snapshot payload
+
+
+@dataclass
+class AnalysisOutcome:
+    decision: str
+    reason: str
+    llm_json: str | None
+    llm_model: str | None
+    prompt_version: str | None
+    calc_version: str | None
+    calc: CalcResult | None = None
+    analysis: LLMAnalysis | None = None
+    benchmark: BenchmarkSnapshot | None = None
+    classification: Any = None
+    ledger_action: str | None = None
+    price_history_id: int | None = None
+    item_match_key: str | None = None
+    personal_compare: dict[str, Any] | None = None
+    notification: NotificationPayload | None = None
+    deal_key: str | None = None
+    category_mode: str = "normal"
+
+
+def _strong_signal(deal: RawDeal) -> bool:
+    low = str(deal.history_low or "")
+    if "新低" in low:
+        return True
+    match = _DROP_AMOUNT_RE.search(low)
+    if match:
+        try:
+            if float(match.group(1)) >= 3.0:
+                return True
+        except ValueError:
+            pass
+    text = f"{deal.title} {deal.history_low} {deal.summary}"
+    return any(word in text for word in _STRONG_SIGNAL_WORDS)
+
+
+def _memory_price_yuan(compare: dict[str, Any] | None) -> float:
+    try:
+        return int((compare or {}).get("current_price_cents") or 0) / 100.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _record_memory_compare(
+    db_path: str,
+    *,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    calc: CalcResult,
+    now: int,
+    event_id: int | None = None,
+) -> dict[str, Any] | None:
+    try:
+        result = record_price_memory_observation(
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id
+        )
+    except Exception:
+        logger.debug("同款价格记忆记录失败（已忽略）", exc_info=True)
+        return None
+    if result and result.get("is_price_drop") and result.get("compare"):
+        return dict(result["compare"])
+    return None
+
+
+def _preview_memory_compare(
+    db_path: str, *, deal: RawDeal, analysis: LLMAnalysis, calc: CalcResult, now: int
+) -> dict[str, Any] | None:
+    try:
+        return preview_price_memory_drop(
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now
+        )
+    except Exception:
+        logger.debug("同款价格记忆预览失败（已忽略）", exc_info=True)
+        return None
+
+
+def persist_analysis_side_effects(
+    db_path: str,
+    *,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    outcome: AnalysisOutcome,
+    now: int,
+    event_id: int | None = None,
+    card_id: str | None = None,
+    conn: Any = None,
+    raise_on_error: bool = False,
+) -> AnalysisOutcome:
+    """Persist memory observation + strict price_history ONCE for the final chosen version.
+
+    Used with evaluate_analysis(persist=False): initial/rejected reprice candidates never
+    touch product_price_memory / price_history / price_memory_observations. When called
+    from ``commit_event_outcome`` with a shared ``conn`` and ``raise_on_error=True``,
+    any failure propagates so the whole event transaction rolls back and stays retryable.
+    """
+    calc = outcome.calc
+    if calc is None:
+        return outcome
+    try:
+        record_price_memory_observation(
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now,
+            event_id=event_id, card_id=card_id, conn=conn,
+        )
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.debug("同款价格记忆落盘失败（已忽略）", exc_info=True)
+    if (
+        calc.ok
+        and calc.order_total_known
+        and calc.ledger_eligible
+        and not calc.display_only
+    ):
+        try:
+            action, price_id = append_price_history_quote(
+                db_path, calc=calc, analysis=analysis, deal=deal, now=now,
+                event_id=event_id, conn=conn,
+            )
+            outcome.ledger_action = action
+            outcome.price_history_id = price_id
+            if outcome.notification is not None and outcome.notification.snapshot_data:
+                outcome.notification.snapshot_data["price_history_id"] = price_id
+        except Exception:
+            if raise_on_error:
+                raise
+            logger.debug("严格行情落盘失败（已忽略）", exc_info=True)
+    return outcome
+
+
+def _memory_classification(strict: AlertClassification | None = None) -> AlertClassification:
+    return AlertClassification(
+        tier="price_drop",
+        reasons=["memory_price_drop"],
+        new_low=False,
+        prior_min_unit=getattr(strict, "prior_min_unit", None) if strict else None,
+        median_unit=getattr(strict, "median_unit", None) if strict else None,
+    )
+
+
+def _cold_benchmark() -> BenchmarkSnapshot:
+    return BenchmarkSnapshot(
+        local_days=0, local_count=0, local_min_unit=None, local_avg_unit=None, cold_start=True
+    )
+
+
+def _build_deal_notification(
+    *,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    calc: CalcResult,
+    benchmark: BenchmarkSnapshot,
+    classification: AlertClassification,
+    memory_compare: dict[str, Any] | None,
+    chat_id: int,
+    now: int,
+    region_province: str,
+    region_city: str,
+    region_hard_filter: bool,
+    personal_compare: dict[str, Any] | None = None,
+    price_history_id: int | None = None,
+) -> NotificationPayload:
+    snapshot_data = build_card_snapshot_data(
+        card_id="", event_id=None, chat_id=int(chat_id), deal=deal, analysis=analysis,
+        calc=calc, benchmark=benchmark, classification=classification, tier=classification.tier,
+        card_kind="deal", price_history_id=price_history_id, personal_compare=personal_compare,
+        memory_compare=memory_compare, now=now, region_province=region_province,
+        region_city=region_city, region_hard_filter=region_hard_filter,
+    )
+    html_text, markup_json = build_deal_card(
+        tier=classification.tier, calc=calc, analysis=analysis, benchmark=benchmark,
+        deal=deal, history_low=deal.history_low, classification=classification,
+        region_province=region_province, region_city=region_city,
+        region_hard_filter=region_hard_filter, memory_compare=memory_compare,
+    )
+    if memory_compare:
+        dedup_key = memory_alert_key(str(memory_compare.get("memory_key") or ""))
+        unit_price = _memory_price_yuan(memory_compare)
+    else:
+        dedup_key = deal_alert_key(calc)
+        unit_price = float(calc.effective_unit_price)
+    return NotificationPayload(
+        chat_id=int(chat_id),
+        html_text=html_text,
+        reply_markup_json=markup_json,
+        kind=classification.tier,
+        dedup_key=dedup_key,
+        unit_price=unit_price,
+        snapshot_data=snapshot_data,
+    )
+
+
+def _prepare_memory_drop_push(
+    db_path: str,
+    *,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    calc: CalcResult,
+    memory_compare: dict[str, Any],
+    now: int,
+    dry_run: bool,
+    chat_id: int | None,
+    region_blocked: bool,
+    region_province: str,
+    region_city: str,
+    region_hard_filter: bool,
+    benchmark: BenchmarkSnapshot | None = None,
+    personal_compare: dict[str, Any] | None = None,
+    price_history_id: int | None = None,
+    category_mode: str | None = None,
+    allow_muted_hot: bool = False,
+) -> tuple[NotificationPayload | None, str, AlertClassification]:
+    """Gate a memory price-drop push; returns (payload, reason_suffix, classification)."""
+    classification = _memory_classification()
+    if dry_run:
+        return None, "dry_run", classification
+    if chat_id is None:
+        return None, "no_tg", classification
+    if region_blocked:
+        return None, "region_hard_blocked", classification
+    match_key = build_item_match_key(analysis, calc, deal)
+    if is_item_muted(db_path, match_key, now):
+        return None, "item_muted", classification
+    mode = category_mode
+    if mode is None:
+        try:
+            state = get_effective_category_state(db_path, calc.category, now)
+            mode = str(state["stock_mode"]) if state else "normal"
+        except Exception:
+            mode = "normal"
+    if str(mode or "normal").strip().lower() == "muted" and not allow_muted_hot:
+        return None, "category_muted", classification
+    dedup_key = memory_alert_key(str(memory_compare.get("memory_key") or ""))
+    price_yuan = _memory_price_yuan(memory_compare)
+    if not check_deal_cooldown(db_path, dedup_key, price_yuan, now):
+        return None, "price_drop_cooldown", classification
+    payload = _build_deal_notification(
+        deal=deal,
+        analysis=analysis,
+        calc=calc,
+        benchmark=benchmark or _cold_benchmark(),
+        classification=classification,
+        memory_compare=memory_compare,
+        chat_id=int(chat_id),
+        now=now,
+        region_province=region_province,
+        region_city=region_city,
+        region_hard_filter=region_hard_filter,
+        personal_compare=personal_compare,
+        price_history_id=price_history_id,
+    )
+    return payload, "price_drop_queued", classification
+
+
+async def evaluate_analysis(
+    *,
+    db_path: str,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    now: int,
+    dry_run: bool,
+    chat_id: int | None,
+    xianbao_client: XianbaoPriceClient | None = None,
+    llm_model: str | None = "deepseek-chat",
+    region_province: str = "",
+    region_city: str = "",
+    region_hard_filter: bool = False,
+    persist: bool = True,
+    event_id: int | None = None,
+    cold_start_baselines: dict[str, float] | None = None,
+    dairy_import_only: bool = False,
+) -> AnalysisOutcome:
+    llm_json = analysis.model_dump_json()
+    meta = dict(
+        llm_json=llm_json,
+        llm_model=llm_model,
+        prompt_version=PROMPT_VERSION,
+        calc_version=CALC_VERSION,
+        analysis=analysis,
+    )
+    region_text = str(getattr(analysis, "region_restriction", "") or "").strip()
+    region_blocked = bool(
+        region_hard_filter and is_region_excluded(region_text, region_province, region_city)
+    )
+
+    if not analysis.is_target_deal:
+        return AnalysisOutcome(decision=DECISION_DROPPED_NON_TARGET, reason="non_target", **meta)
+
+    category = (analysis.category or "").strip()
+    if category not in CONTROLLED_CATEGORIES:
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_NON_TARGET,
+            reason=f"category_invalid:{category or 'empty'}",
+            **meta,
+        )
+
+    calc = compute_price(
+        analysis, title=deal.title, summary=deal.summary, dairy_import_only=dairy_import_only
+    )
+    if calc.invalid_reason == "non_import":
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_NON_IMPORT,
+            reason=f"non_import:{calc.detail}",
+            calc=calc,
+            **meta,
+        )
+
+    # Independent same-product price memory (never writes price_history / reports).
+    # persist=False is a pure evaluation (read-only preview) used before the final
+    # reprice version is chosen; only the selected final version writes once.
+    if persist:
+        memory_compare = _record_memory_compare(
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id
+        )
+    else:
+        memory_compare = _preview_memory_compare(
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now
+        )
+
+    if not calc.ok:
+        reason = f"unpriceable:{calc.invalid_reason}"
+        if calc.detail:
+            reason += f":{calc.detail}"
+        notification: NotificationPayload | None = None
+        classification: AlertClassification | None = None
+        if memory_compare is not None:
+            # Same product >=5% cheaper than last seen: allow 🟢 降价提醒 even when weight/spec
+            # is missing and even inside the 12h delivery cooldown; never claims a new low.
+            notification, drop_reason, classification = _prepare_memory_drop_push(
+                db_path, deal=deal, analysis=analysis, calc=calc, memory_compare=memory_compare,
+                now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
+                region_province=region_province, region_city=region_city,
+                region_hard_filter=region_hard_filter,
+            )
+            reason += f";memory_price_drop;{drop_reason}"
+            return AnalysisOutcome(
+                decision=DECISION_DROPPED_UNPRICEABLE,
+                reason=reason,
+                calc=calc,
+                classification=classification,
+                notification=notification,
+                **meta,
+            )
+        # Low-noise "⚠️ 规格不全" hint: ONLY head brand + strong signal, never claims new low,
+        # never enters ledger, and now goes through the same delivery-cooldown mechanism.
+        if (
+            calc.invalid_reason in SPEC_WARNING_REASONS
+            and str(analysis.brand_tier or "").lower() == "head"
+            and _strong_signal(deal)
+            and not region_blocked
+        ):
+            if not dry_run and chat_id is not None and calc.brand and calc.series_or_product:
+                warn_key = spec_warning_key(calc, deal)
+                if check_deal_cooldown(db_path, warn_key, 0.0, now):
+                    html_text, markup_json = build_spec_warning_card(
+                        analysis=analysis, deal=deal, detail=calc.detail,
+                        region_province=region_province, region_city=region_city,
+                        region_hard_filter=region_hard_filter,
+                    )
+                    warn_snapshot = build_card_snapshot_data(
+                        card_id="", event_id=None, chat_id=int(chat_id), deal=deal,
+                        analysis=analysis, calc=calc, tier="spec", card_kind="spec_warning",
+                        price_history_id=None, personal_compare=None, now=now,
+                        region_province=region_province, region_city=region_city,
+                        region_hard_filter=region_hard_filter,
+                    )
+                    notification = NotificationPayload(
+                        chat_id=int(chat_id),
+                        html_text=html_text,
+                        reply_markup_json=markup_json,
+                        kind="spec_warning",
+                        dedup_key=warn_key,
+                        unit_price=None,
+                        snapshot_data=warn_snapshot,
+                    )
+                    reason += ";low_noise_warning_queued"
+                else:
+                    reason += ";spec_warning_cooldown"
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_UNPRICEABLE,
+            reason=reason,
+            calc=calc,
+            notification=notification,
+            **meta,
+        )
+
+    # Display-only partial unit price (buy_quantity unknown): no order total / savings / ledger.
+    if not calc.order_total_known:
+        reason = f"display_only_price:{calc.invalid_reason or 'missing_quantity'};no_ledger"
+        notification = None
+        classification = None
+        if memory_compare is not None:
+            notification, drop_reason, classification = _prepare_memory_drop_push(
+                db_path, deal=deal, analysis=analysis, calc=calc, memory_compare=memory_compare,
+                now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
+                region_province=region_province, region_city=region_city,
+                region_hard_filter=region_hard_filter,
+            )
+            reason = f"{reason};memory_price_drop;{drop_reason}"
+            return AnalysisOutcome(
+                decision=DECISION_ANALYZED,
+                reason=reason,
+                calc=calc,
+                classification=classification,
+                notification=notification,
+                **meta,
+            )
+        if dry_run:
+            reason = f"dry_run;{reason}"
+        elif chat_id is None:
+            reason = f"no_tg;{reason}"
+        elif region_blocked:
+            reason = f"region_hard_blocked;{reason}"
+        elif calc.brand and calc.series_or_product:
+            ref_key = spec_warning_key(calc, deal)
+            if check_deal_cooldown(db_path, ref_key, 0.0, now):
+                html_text, markup_json = build_partial_price_card(
+                    calc=calc, analysis=analysis, deal=deal,
+                    region_province=region_province, region_city=region_city,
+                    region_hard_filter=region_hard_filter,
+                )
+                partial_snapshot = build_card_snapshot_data(
+                    card_id="", event_id=None, chat_id=int(chat_id), deal=deal,
+                    analysis=analysis, calc=calc, tier="normal", card_kind="price_reference",
+                    price_history_id=None, personal_compare=None, now=now,
+                    region_province=region_province, region_city=region_city,
+                    region_hard_filter=region_hard_filter,
+                )
+                notification = NotificationPayload(
+                    chat_id=int(chat_id),
+                    html_text=html_text,
+                    reply_markup_json=markup_json,
+                    kind="price_reference",
+                    dedup_key=ref_key,
+                    unit_price=None,
+                    snapshot_data=partial_snapshot,
+                )
+                reason += ";price_reference_queued"
+            else:
+                reason += ";reference_cooldown"
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=reason,
+            calc=calc,
+            notification=notification,
+            **meta,
+        )
+
+    # Display-only roll price (卷纸 only has rolls, no weight): never enters ledger/benchmark.
+    if not calc.ledger_eligible:
+        reason = f"display_only_roll;label={calc.standard_unit_label}"
+        if memory_compare is not None:
+            notification, drop_reason, classification = _prepare_memory_drop_push(
+                db_path, deal=deal, analysis=analysis, calc=calc, memory_compare=memory_compare,
+                now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
+                region_province=region_province, region_city=region_city,
+                region_hard_filter=region_hard_filter,
+            )
+            return AnalysisOutcome(
+                decision=DECISION_ANALYZED,
+                reason=f"{reason};memory_price_drop;{drop_reason}",
+                calc=calc,
+                classification=classification,
+                notification=notification,
+                **meta,
+            )
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=reason,
+            calc=calc,
+            **meta,
+        )
+
+    # Compare-before-write: local stats come only from COMPLETED Beijing days before today.
+    local_stats = query_local_stats(db_path, calc=calc, now=now)
+    # Layer 2 only applies to head brands when exact same-product local days <3.
+    cohort_stats = LocalStats()
+    if local_stats.days < 3 and str(analysis.brand_tier or "").strip().lower() == "head":
+        try:
+            cohort_stats = query_cohort_local_stats(db_path, calc=calc, now=now)
+        except Exception:
+            logger.debug("同品类头部参考查询失败（已忽略）", exc_info=True)
+            cohort_stats = LocalStats()
+    xianbao_market = None
+    if local_stats.days < 3 and cohort_stats.days < 3 and xianbao_client is not None:
+        try:
+            xianbao_market = await fetch_xianbao_market(
+                xianbao_client, deal=deal, analysis=analysis
+            )
+        except Exception as exc:  # never break pipeline for optional reference
+            logger.debug("线报酷冷启动参考获取异常（已忽略）：%s", type(exc).__name__)
+            xianbao_market = None
+
+    benchmark = build_benchmark_snapshot(
+        local_stats, calc=calc, xianbao=xianbao_market, cohort_stats=cohort_stats
+    )
+    category_state = None
+    try:
+        category_state = get_effective_category_state(db_path, calc.category, now)
+    except Exception:
+        category_state = None
+    category_mode = str(category_state["stock_mode"]) if category_state else "normal"
+    classification = classify_alert(
+        calc=calc, benchmark=benchmark, analysis=analysis, history_low=deal.history_low,
+        category_mode=category_mode, cold_start_baselines=cold_start_baselines,
+    )
+    # Append immutable snapshot only in immediate-persist mode; deferred mode writes once
+    # after the final candidate is chosen (persist_analysis_side_effects).
+    if persist:
+        ledger_action, price_history_id = append_price_history_quote(
+            db_path, calc=calc, analysis=analysis, deal=deal, now=now, event_id=event_id
+        )
+    else:
+        # Deferred: commit_event_outcome writes inside its transaction and rewrites the reason.
+        ledger_action, price_history_id = "deferred", None
+    match_key = build_item_match_key(analysis, calc, deal)
+
+    base_reason = (
+        f"tier={classification.tier or 'none'};ledger={ledger_action};"
+        f"reasons={','.join(classification.reasons) or 'none'}"
+    )
+    if memory_compare is not None:
+        personal_compare_mem = build_personal_compare(db_path, analysis, calc, now=now, deal=deal)
+        notification, drop_reason, drop_classification = _prepare_memory_drop_push(
+            db_path, deal=deal, analysis=analysis, calc=calc, memory_compare=memory_compare,
+            now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
+            region_province=region_province, region_city=region_city,
+            region_hard_filter=region_hard_filter, benchmark=benchmark,
+            personal_compare=personal_compare_mem, price_history_id=price_history_id,
+            category_mode=category_mode,
+            # Genuine strict hot still breaks through a muted category; it is surfaced
+            # as 🟢 降价提醒 (never falsely as 破底) while the memory drop is what triggered.
+            allow_muted_hot=(classification.tier == "hot"),
+        )
+        mem_reason = (
+            f"push_queued:price_drop;{base_reason};memory_price_drop"
+            if notification is not None
+            else f"{drop_reason};{base_reason};memory_price_drop"
+        )
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=mem_reason,
+            calc=calc,
+            benchmark=benchmark,
+            classification=drop_classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            personal_compare=personal_compare_mem if notification is not None else None,
+            category_mode=category_mode,
+            notification=notification,
+            deal_key=memory_alert_key(str(memory_compare.get("memory_key") or "")),
+            **meta,
+        )
+    if classification.tier is None:
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=base_reason,
+            calc=calc,
+            benchmark=benchmark,
+            classification=classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            category_mode=category_mode,
+            **meta,
+        )
+
+    if is_item_muted(db_path, match_key, now):
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=f"item_muted;{base_reason}",
+            calc=calc,
+            benchmark=benchmark,
+            classification=classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            category_mode=category_mode,
+            **meta,
+        )
+
+    if dry_run:
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=f"dry_run;{base_reason}",
+            calc=calc,
+            benchmark=benchmark,
+            classification=classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            category_mode=category_mode,
+            **meta,
+        )
+    if chat_id is None:
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=f"no_tg;{base_reason}",
+            calc=calc,
+            benchmark=benchmark,
+            classification=classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            category_mode=category_mode,
+            **meta,
+        )
+    if region_blocked:
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=f"region_hard_blocked;{base_reason}",
+            calc=calc,
+            benchmark=benchmark,
+            classification=classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            category_mode=category_mode,
+            **meta,
+        )
+
+    deal_key = deal_alert_key(calc)
+    if not check_deal_cooldown(db_path, deal_key, calc.effective_unit_price, now):
+        return AnalysisOutcome(
+            decision=DECISION_ANALYZED,
+            reason=f"cooldown_suppressed;{base_reason}",
+            calc=calc,
+            benchmark=benchmark,
+            classification=classification,
+            ledger_action=ledger_action,
+            price_history_id=price_history_id,
+            item_match_key=match_key,
+            category_mode=category_mode,
+            deal_key=deal_key,
+            **meta,
+        )
+
+    personal_compare = build_personal_compare(db_path, analysis, calc, now=now, deal=deal)
+    snapshot_data = build_card_snapshot_data(
+        card_id="", event_id=None, chat_id=int(chat_id), deal=deal, analysis=analysis,
+        calc=calc, benchmark=benchmark, classification=classification, tier=classification.tier,
+        card_kind="deal", price_history_id=price_history_id, personal_compare=personal_compare,
+        now=now, region_province=region_province, region_city=region_city,
+        region_hard_filter=region_hard_filter,
+    )
+    html_text, markup_json = build_deal_card(
+        tier=classification.tier,
+        calc=calc,
+        analysis=analysis,
+        benchmark=benchmark,
+        deal=deal,
+        history_low=deal.history_low,
+        classification=classification,
+        region_province=region_province,
+        region_city=region_city,
+        region_hard_filter=region_hard_filter,
+    )
+    # NOTE: delivery cooldown is written by mark_notification_sent() only after confirmed send.
+    return AnalysisOutcome(
+        decision=DECISION_ANALYZED,
+        reason=f"push_queued:{classification.tier};{base_reason}",
+        calc=calc,
+        benchmark=benchmark,
+        classification=classification,
+        ledger_action=ledger_action,
+        price_history_id=price_history_id,
+        item_match_key=match_key,
+        personal_compare=personal_compare,
+        category_mode=category_mode,
+        notification=NotificationPayload(
+            chat_id=int(chat_id),
+            html_text=html_text,
+            reply_markup_json=markup_json,
+            kind=classification.tier,
+            dedup_key=deal_key,
+            unit_price=float(calc.effective_unit_price),
+            snapshot_data=snapshot_data,
+        ),
+        deal_key=deal_key,
+        **meta,
+    )
