@@ -13,7 +13,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.8}
+    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.9}
     container_name: ${DEAL_MONITOR_CONTAINER_NAME:-deal-monitor}
     restart: unless-stopped
     init: true
@@ -32,6 +32,11 @@ services:
       BROADCAST_PREFER_PRODUCT_PHOTO: ${BROADCAST_PREFER_PRODUCT_PHOTO:-false}
       WATCH_BROADCAST_ENABLED: ${WATCH_BROADCAST_ENABLED:-false}
       DAIRY_IMPORT_ONLY: ${DAIRY_IMPORT_ONLY:-}
+      WECOM_CORP_ID: ${WECOM_CORP_ID:-}
+      WECOM_AGENT_ID: ${WECOM_AGENT_ID:-}
+      WECOM_SECRET: ${WECOM_SECRET:-}
+      WECOM_TO_USERS: ${WECOM_TO_USERS:-}
+      WECOM_PROXY_URL: ${WECOM_PROXY_URL:-}
       WATCH_POLL_INTERVAL_SECONDS: ${WATCH_POLL_INTERVAL_SECONDS:-300}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
@@ -85,7 +90,7 @@ services:
       dockerfile: Dockerfile
       args:
         XB_PUSH_SHA256: "7340d53fb3d4360e36d06853eb59a87f5d0b4a644ed656a56e697feef78b573f"
-    image: ${XIANBAO_PUSHER_IMAGE:-deal-monitor-xianbao-pusher:1.1.8}
+    image: ${XIANBAO_PUSHER_IMAGE:-deal-monitor-xianbao-pusher:1.1.9}
     container_name: ${XIANBAO_PUSHER_CONTAINER_NAME:-xianbao-pusher}
     restart: unless-stopped
     init: true

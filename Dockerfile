@@ -1,7 +1,7 @@
 FROM python:3.11-slim
 
 LABEL org.opencontainers.image.title="deal-monitor" \
-      org.opencontainers.image.version="1.1.8" \
+      org.opencontainers.image.version="1.1.9" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

@@ -33,6 +33,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from app.config import RuleSet
 from app.db import connect, list_dynamic_blocklist
 from app.media_fetcher import extract_buy_url_from_text, validate_buy_url
+from app.wecom import build_wecom_watch_notification
 from app.prefilter import evaluate_blacklist, find_dynamic_block
 from app.xianbao_public import (
     XianbaoPublicError,
@@ -50,7 +51,8 @@ WATCH_POLL_INTERVAL_MIN = 60
 WATCH_MIN_WORD_INTERVAL_SECONDS = 1.5
 WATCH_ALERT_KIND = "watch_alert"
 WATCH_BROADCAST_KIND = "broadcast:watch_alert"
-WATCH_ALERT_KINDS = frozenset({WATCH_ALERT_KIND, WATCH_BROADCAST_KIND})
+WECOM_WATCH_KIND = "wecom:watch_alert"
+WATCH_ALERT_KINDS = frozenset({WATCH_ALERT_KIND, WATCH_BROADCAST_KIND, WECOM_WATCH_KIND})
 WATCH_ALERT_TTL_SECONDS = 7200
 WATCH_BASELINE_PENDING = "pending"
 WATCH_BASELINE_READY = "ready"
@@ -577,7 +579,7 @@ def delete_watch(
             rows = conn.execute(
                 """
                 SELECT id FROM notify_queue
-                WHERE watch_id = ? AND kind IN ('watch_alert', 'broadcast:watch_alert')
+                WHERE watch_id = ? AND kind IN ('watch_alert', 'broadcast:watch_alert', 'wecom:watch_alert')
                   AND status IN ('pending', 'sending')
                 """,
                 (wid,),
@@ -988,17 +990,17 @@ def _enqueue_watch_alert_conn(
     timestamp: int,
     event_id: int | None,
     seen_identity: str | None,
+    wecom_context: dict[str, Any] | None = None,
+    watch_broadcast_enabled: bool = False,
 ) -> dict[str, Any]:
     try:
         watch_id = int(watch.get("id"))
     except (TypeError, ValueError):
-        return {"enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": []}
-    private_chat, target_groups = _watch_recipients(owner_chat_id, broadcast_chat_ids)
-    if private_chat is None and not target_groups:
         return {
             "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
-            "watch_id": watch_id, "skipped": "no_recipient", "claimed_new": False,
+            "wecom_queue_id": None,
         }
+    private_chat, target_groups = _watch_recipients(owner_chat_id, broadcast_chat_ids)
     fresh = conn.execute(
         "SELECT id, keyword, max_price_cents, hit_count, version, baseline_status "
         "FROM custom_watches WHERE id = ?",
@@ -1007,12 +1009,14 @@ def _enqueue_watch_alert_conn(
     if fresh is None:
         return {
             "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
-            "watch_id": watch_id, "skipped": "watch_removed", "claimed_new": False,
+            "wecom_queue_id": None, "watch_id": watch_id,
+            "skipped": "watch_removed", "claimed_new": False,
         }
     if str(fresh["baseline_status"] or WATCH_BASELINE_READY) != WATCH_BASELINE_READY:
         return {
             "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
-            "watch_id": watch_id, "skipped": "baseline_pending", "claimed_new": False,
+            "wecom_queue_id": None, "watch_id": watch_id,
+            "skipped": "baseline_pending", "claimed_new": False,
         }
     fresh_version = int(fresh["version"] or 1)
     expected_version = watch.get("version")
@@ -1021,7 +1025,8 @@ def _enqueue_watch_alert_conn(
             if int(expected_version) != fresh_version:
                 return {
                     "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
-                    "watch_id": watch_id, "skipped": "watch_changed", "claimed_new": False,
+                    "wecom_queue_id": None, "watch_id": watch_id,
+                    "skipped": "watch_changed", "claimed_new": False,
                 }
         except (TypeError, ValueError):
             pass
@@ -1029,7 +1034,35 @@ def _enqueue_watch_alert_conn(
     if not price_ok:
         return {
             "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
-            "watch_id": watch_id, "skipped": "over_max_price", "claimed_new": False,
+            "wecom_queue_id": None, "watch_id": watch_id,
+            "skipped": "over_max_price", "claimed_new": False,
+        }
+    effective_wecom_ctx = (
+        wecom_context
+        if watch_broadcast_enabled and isinstance(wecom_context, dict)
+        else None
+    )
+    wecom_payload: dict[str, Any] | None = None
+    if effective_wecom_ctx:
+        try:
+            item_source = watch_item_source(item)
+            wecom_payload = build_wecom_watch_notification(
+                title=_get(item, "title"),
+                price_cents=price_cents,
+                source_text=_SOURCE_CN.get(item_source, "线报"),
+                url=_get(item, "url") or _get(item, "source_url") or "",
+                to_users=effective_wecom_ctx.get("to_users") or (),
+                binding=str(effective_wecom_ctx.get("binding") or ""),
+                source_article_id=watch_source_article_id(item),
+            )
+        except Exception:
+            logger.warning("企业微信关注公开卡构建失败（已跳过，不影响 TG）")
+            wecom_payload = None
+    if private_chat is None and not target_groups and wecom_payload is None:
+        return {
+            "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
+            "wecom_queue_id": None, "watch_id": watch_id,
+            "skipped": "no_recipient", "claimed_new": False,
         }
     claimed_new = False
     identity = str(seen_identity or "").strip()
@@ -1099,6 +1132,7 @@ def _enqueue_watch_alert_conn(
     source_article_id = watch_source_article_id(item)
     primary_id: int | None = None
     broadcast_ids: list[int] = []
+    wecom_queue_id: int | None = None
     if private_chat is not None:
         cur = conn.execute(
             """
@@ -1133,14 +1167,44 @@ def _enqueue_watch_alert_conn(
             ),
         )
         broadcast_ids.append(int(cur.lastrowid))
+    if wecom_payload is not None:
+        cur = conn.execute(
+            """
+            INSERT INTO notify_queue (
+                event_id, chat_id, html_text, reply_markup_json, status,
+                retry_count, next_retry_at, expires_at, created_at,
+                kind, dedup_key, unit_price, card_id, version, parent_queue_id,
+                watch_id, watch_version, source, source_article_id
+            ) VALUES (?, 0, ?, ?, 'pending', 0, NULL, ?, ?, ?, NULL, ?, NULL, 1, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_value,
+                str(wecom_payload.get("html_text") or ""),
+                str(wecom_payload.get("reply_markup_json") or ""),
+                expiry,
+                timestamp,
+                WECOM_WATCH_KIND,
+                wecom_payload.get("unit_price", unit_price),
+                primary_id,
+                watch_id,
+                fresh_version,
+                source_value,
+                wecom_payload.get("source_article_id") or source_article_id,
+            ),
+        )
+        wecom_queue_id = int(cur.lastrowid)
     conn.execute(
         "UPDATE custom_watches SET hit_count = hit_count + 1, updated_at = ? WHERE id = ?",
         (timestamp, watch_id),
     )
     return {
-        "enqueued": (1 if primary_id is not None else 0) + len(broadcast_ids),
+        "enqueued": (
+            (1 if primary_id is not None else 0) + len(broadcast_ids)
+            + (1 if wecom_queue_id is not None else 0)
+        ),
         "private_queue_id": primary_id,
         "broadcast_queue_ids": broadcast_ids,
+        "wecom_queue_id": wecom_queue_id,
         "watch_id": watch_id,
         "watch_version": fresh_version,
         "claimed_new": claimed_new,
@@ -1158,8 +1222,10 @@ def enqueue_watch_alert(
     event_id: int | None = None,
     seen_identity: str | None = None,
     conn: sqlite3.Connection | None = None,
+    wecom_context: dict[str, Any] | None = None,
+    watch_broadcast_enabled: bool = False,
 ) -> dict[str, Any]:
-    """Queue private watch_alert + independent public broadcast rows (2h TTL).
+    """Queue private watch_alert + independent public broadcast/WeCom rows (2h TTL).
 
     When ``seen_identity`` is supplied, the watch/version/limit recheck, dedup claim,
     queue inserts and hit_count increment happen in one transaction. Never touches
@@ -1172,6 +1238,8 @@ def enqueue_watch_alert(
         timestamp=timestamp,
         event_id=event_id,
         seen_identity=seen_identity,
+        wecom_context=wecom_context,
+        watch_broadcast_enabled=watch_broadcast_enabled,
     )
     if conn is not None:
         return _enqueue_watch_alert_conn(conn, watch, item, **kwargs)
@@ -1249,6 +1317,7 @@ def handle_webhook_watch_alerts(
     owner_chat_id: int | None = None,
     broadcast_chat_ids: Any = None,
     watch_broadcast_enabled: bool = False,
+    wecom_context: dict[str, Any] | None = None,
     now: int | None = None,
     conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
@@ -1305,6 +1374,8 @@ def handle_webhook_watch_alerts(
                         db_path, watch, item, owner_chat_id=owner_chat_id,
                         broadcast_chat_ids=effective_groups, now=timestamp, event_id=event_id,
                         seen_identity=identity, conn=conn,
+                        wecom_context=wecom_context if watch_broadcast_enabled else None,
+                        watch_broadcast_enabled=watch_broadcast_enabled,
                     )
                     if result.get("claimed_new"):
                         new_count += 1
@@ -1332,6 +1403,8 @@ def handle_webhook_watch_alerts(
             db_path, watch, item, owner_chat_id=owner_chat_id,
             broadcast_chat_ids=effective_groups, now=timestamp, event_id=event_id,
             seen_identity=identity, conn=conn,
+            wecom_context=wecom_context if watch_broadcast_enabled else None,
+            watch_broadcast_enabled=watch_broadcast_enabled,
         )
         if result.get("claimed_new"):
             new_count += 1
@@ -1482,6 +1555,7 @@ async def patrol_watches_once(
     owner_chat_id: int | None = None,
     broadcast_chat_ids: Any = None,
     watch_broadcast_enabled: bool = False,
+    wecom_context: dict[str, Any] | None = None,
     min_word_interval: float = WATCH_MIN_WORD_INTERVAL_SECONDS,
     sleep_fn: Any = None,
 ) -> dict[str, Any]:
@@ -1606,6 +1680,8 @@ async def patrol_watches_once(
                                 db_path, watch, item, owner_chat_id=owner_chat_id,
                                 broadcast_chat_ids=effective_groups, now=timestamp,
                                 seen_identity=identity,
+                                wecom_context=wecom_context if watch_broadcast_enabled else None,
+                                watch_broadcast_enabled=watch_broadcast_enabled,
                             )
                             if enqueued.get("claimed_new"):
                                 result["new"] += 1
@@ -1648,6 +1724,8 @@ async def patrol_watches_once(
                 db_path, watch, item, owner_chat_id=owner_chat_id,
                 broadcast_chat_ids=effective_groups, now=timestamp,
                 seen_identity=identity,
+                wecom_context=wecom_context if watch_broadcast_enabled else None,
+                watch_broadcast_enabled=watch_broadcast_enabled,
             )
             if enqueued.get("claimed_new"):
                 result["new"] += 1
@@ -1671,6 +1749,7 @@ async def watch_poll_loop(
     owner_chat_id: int | None = None,
     broadcast_chat_ids: Any = None,
     watch_broadcast_enabled: bool = False,
+    wecom_context: dict[str, Any] | None = None,
     interval_seconds: int = WATCH_POLL_INTERVAL_DEFAULT,
     dispatcher: Any = None,
 ) -> None:
@@ -1682,6 +1761,7 @@ async def watch_poll_loop(
                 db_path, xianbao_public, rules=rules, dry_run=dry_run,
                 owner_chat_id=owner_chat_id, broadcast_chat_ids=broadcast_chat_ids,
                 watch_broadcast_enabled=watch_broadcast_enabled,
+                wecom_context=wecom_context,
             )
             if result.get("queued") and dispatcher is not None:
                 try:

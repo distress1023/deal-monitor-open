@@ -1,0 +1,1292 @@
+"""v1.1.9 Enterprise WeChat (WeCom) self-built app outbound notifications.
+
+This module is intentionally independent from Telegram rendering:
+  * Public cards are rebuilt from public snapshot fields only (never TG HTML,
+    keyboards, personal comparisons, history-low labels, callbacks or hints).
+  * Only HTTPS public links/images, 128/512 UTF-8 byte limits, plain text only.
+  * Outbound only: GET /cgi-bin/gettoken + POST /cgi-bin/message/send.
+  * Secrets/tokens are never logged, rendered in repr, or written to queue rows.
+  * Error strings contain only fixed reasons, numeric codes, counts and task ids.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html as html_lib
+import ipaddress
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Awaitable, Callable, Iterable
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
+
+import httpx
+
+from app.config import (
+    DEFAULT_WECOM_PROXY_URL,
+    Settings,
+    WECOM_MAX_USERS,
+    WECOM_USER_RE,
+    parse_wecom_to_users,
+)
+from app.media_fetcher import validate_buy_url
+
+logger = logging.getLogger("deal_monitor.wecom")
+
+WECOM_FORMAT_VERSION = "1"
+WECOM_PRODUCT_KINDS = frozenset({"hot", "normal", "price_drop", "spec_warning"})
+WECOM_PRODUCT_QUEUE_KINDS = frozenset(f"wecom:{k}" for k in WECOM_PRODUCT_KINDS)
+WECOM_WATCH_KIND = "wecom:watch_alert"
+WECOM_QUEUE_KINDS = frozenset(WECOM_PRODUCT_QUEUE_KINDS | {WECOM_WATCH_KIND})
+WECOM_TITLE_MAX_BYTES = 128
+WECOM_DESC_MAX_BYTES = 512
+WECOM_URL_MAX_BYTES = 2048
+WECOM_RETRY_DELAYS: tuple[int, ...] = (60, 180, 300)
+WECOM_MAX_QUEUE_TTL = 7200
+WECOM_DUPLICATE_CHECK_INTERVAL = 7200
+WECOM_MAX_UNKNOWN_RETRIES = 3
+WECOM_TOKEN_REFRESH_LEAD_MAX = 300.0
+WECOM_PERMANENT_CODES = frozenset(
+    {
+        40001, 40003, 40013, 40031, 40035, 40056, 40058, 45002, 45008,
+        48001, 48002, 60011, 60020, 60021, 60111, 81013, 82001, 82004,
+        301002,
+    }
+)
+WECOM_RETRY_CODES = frozenset({-1, 45009, 45033})
+WECOM_TOKEN_EXPIRED_CODES = frozenset({40014, 42001})
+WECOM_SECRET_INVALID_CODE = 40001
+WECOM_INVALID_USER_SPLIT_RE = re.compile(r"[|,;]+")
+WECOM_BAD_QUERY_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:token|secret|signature|sign|sig|auth|authorization|credential|"
+    r"credentials|password|passwd|pwd|session|sessionid|ticket|apikey|api_key|"
+    r"accesskey|access_key|key|openid|unionid|userid|user_id)(?:$|[_-])",
+    re.IGNORECASE,
+)
+WECOM_REDIRECT_KEYS = frozenset(
+    {
+        "url", "u", "to", "target", "redirect", "redirect_uri", "redirect_url",
+        "next", "return", "returnurl", "return_url", "goto", "jump", "link",
+        "href", "continue", "callback",
+    }
+)
+_WECOM_PRIVATE_SUFFIXES = (
+    "localhost", "local", "internal", "lan", "home", "home.arpa",
+    "localdomain", "intranet", "corp", "private",
+)
+_HOST_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_REGISTERED_SECRETS: set[str] = set()
+_SENSITIVE_QUERY_RE = re.compile(
+    r"(?i)\b(secret|corpsecret|access_token|token|password|passwd)=([^&\s\"'<>]+)"
+)
+_SENSITIVE_JSON_RE = re.compile(
+    r'(?i)("(?:secret|corpsecret|access_token|token|password|passwd)"\s*:\s*")([^"]*)(")'
+)
+_SENSITIVE_JSON_SINGLE_RE = re.compile(
+    r"(?i)('(?:secret|corpsecret|access_token|token|password|passwd)'\s*:\s*')([^']*)(')"
+)
+
+
+# ---------------------------------------------------------------------------
+# Secret registration + log redaction (formatter fallback for tracebacks)
+# ---------------------------------------------------------------------------
+def register_wecom_secret(value: Any) -> None:
+    """Register a secret/token value for redaction in formatted logs."""
+    if isinstance(value, str) and value and len(value) >= 4:
+        _REGISTERED_SECRETS.add(value)
+
+
+def _iter_secret_values(secrets: Any) -> list[str]:
+    values: list[str] = []
+    if secrets is None:
+        return values
+    if isinstance(secrets, str):
+        secrets = [secrets]
+    elif isinstance(secrets, dict):
+        secrets = list(secrets.values())
+    try:
+        for item in secrets:
+            if isinstance(item, str) and item:
+                values.append(item)
+    except TypeError:
+        pass
+    return values
+
+
+def redact_wecom_secrets(text: Any, secrets: Any = None, *, secret: Any = None) -> str:
+    """Redact raw/encoded secret variants and credential query params from a string."""
+    result = str(text)
+    candidates = set(_iter_secret_values(secrets))
+    if secret is not None:
+        candidates.update(_iter_secret_values(secret))
+    candidates.update(_REGISTERED_SECRETS)
+    variants: set[str] = set()
+    for item in candidates:
+        if not item:
+            continue
+        variants.add(item)
+        try:
+            quoted = quote(item, safe="")
+            variants.add(quoted)
+            variants.add(re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), quoted))
+            variants.add(quote_plus(item))
+            variants.add(json.dumps(item, ensure_ascii=False)[1:-1])
+        except Exception:
+            pass
+    for variant in sorted((v for v in variants if v), key=len, reverse=True):
+        result = result.replace(variant, "***")
+    result = _SENSITIVE_QUERY_RE.sub(lambda m: f"{m.group(1)}=***", result)
+    result = _SENSITIVE_JSON_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", result)
+    result = _SENSITIVE_JSON_SINGLE_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", result)
+    return result
+
+
+class RedactingFormatter(logging.Formatter):
+    """Formatter that redacts WeCom secrets from message + traceback output."""
+
+    def format(self, record: logging.LogRecord) -> str:  # pragma: no cover - trivial
+        return redact_wecom_secrets(super().format(record))
+
+
+# ---------------------------------------------------------------------------
+# Config summary / binding / outlet gates
+# ---------------------------------------------------------------------------
+def wecom_binding_fingerprint(corp_id: Any, agent_id: Any) -> str:
+    """Non-sensitive binding fingerprint from normalized CorpID + AgentID."""
+    corp = str(corp_id or "").strip().casefold()
+    try:
+        agent = int(agent_id)
+    except (TypeError, ValueError):
+        agent = 0
+    digest = hashlib.sha256(f"{corp}|{agent}".encode("utf-8")).hexdigest()[:32]
+    return f"v1:{digest}"
+
+
+def wecom_status(settings: Any, *, client_available: bool | None = None) -> dict[str, Any]:
+    """Sanitized health/status summary (no corp id, agent id, proxy URL, secret)."""
+    configured = bool(getattr(settings, "wecom_configured", False))
+    partially = bool(getattr(settings, "wecom_partially_configured", False))
+    dry_run = bool(getattr(settings, "dry_run", True))
+    ready = bool(configured and client_available)
+    allowed = bool(ready and not dry_run)
+    users = getattr(settings, "wecom_to_users", ()) or ()
+    try:
+        recipients = len(users) if isinstance(users, (tuple, list)) else 0
+    except TypeError:
+        recipients = 0
+    custom_proxy = bool(getattr(settings, "wecom_proxy_custom", False))
+    if not configured:
+        reason = (
+            str(getattr(settings, "wecom_config_error", "") or "config_incomplete")
+            if partially
+            else "not_configured"
+        )
+    elif not ready:
+        reason = "client_unavailable"
+    elif dry_run:
+        reason = "dry_run"
+    else:
+        reason = "ok"
+    return {
+        "configured": configured,
+        "partially_configured": partially,
+        "ready": ready,
+        "allowed": allowed,
+        "recipients": int(recipients),
+        "custom_proxy": custom_proxy,
+        "reason": reason,
+    }
+
+
+def wecom_allowed_to_send(settings: Any, client: Any = None) -> bool:
+    return bool(wecom_status(settings, client_available=client is not None)["allowed"])
+
+
+def watch_outlet_context(settings: Any, client: Any = None) -> dict[str, Any] | None:
+    """Return frozen outlet context only when WB flag + complete live config are on."""
+    if not bool(getattr(settings, "watch_broadcast_enabled", False)):
+        return None
+    if not bool(getattr(settings, "tg_enabled", False)):
+        return None
+    if not wecom_allowed_to_send(settings, client):
+        return None
+    return {
+        "to_users": list(getattr(settings, "wecom_to_users", ()) or ()),
+        "binding": wecom_binding_fingerprint(
+            getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public URL validation + plain text layout
+# ---------------------------------------------------------------------------
+def validate_wecom_url(url: Any) -> str | None:
+    """Validate a public HTTPS link for WeCom cards (no fetch, no truncation)."""
+    if not isinstance(url, str) or not url:
+        return None
+    if len(url.encode("utf-8")) > WECOM_URL_MAX_BYTES:
+        return None
+    if any(ord(ch) <= 32 or ch.isspace() or ord(ch) == 127 for ch in url):
+        return None
+    if "\\" in url or "#" in url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https":
+        return None
+    if not parts.netloc or "@" in parts.netloc:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host or "%" in host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    if ":" in host:
+        return None
+    if not _HOST_LABEL_RE.fullmatch(host):
+        return None
+    for suffix in _WECOM_PRIVATE_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return None
+    path = parts.path or ""
+    if not path or path == "/":
+        return None
+    if ".." in path.split("/"):
+        return None
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        low_key = str(key).strip().lower()
+        if WECOM_BAD_QUERY_KEY_RE.search(low_key):
+            return None
+        if low_key in WECOM_REDIRECT_KEYS:
+            decoded = unquote(str(value or "")).strip().lower()
+            if decoded.startswith(("http://", "https://", "//")) or "://" in decoded:
+                return None
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    return urlunsplit(("https", netloc, path, parts.query, ""))
+
+
+def select_wecom_link(snapshot: Any) -> str | None:
+    """Prefer validated buy_url, then verified public source_url."""
+    get = (lambda k, d=None: snapshot.get(k, d)) if isinstance(snapshot, dict) else (
+        lambda k, d=None: getattr(snapshot, k, d)
+    )
+    def _raw_clean(value: Any) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        if value.strip() != value or "\\" in value:
+            return False
+        return not any(ord(ch) <= 32 or ch.isspace() or ord(ch) == 127 for ch in value)
+
+    buy_raw = get("buy_url")
+    if buy_raw:
+        if not _raw_clean(buy_raw):
+            buy = None
+        else:
+            buy = validate_buy_url(buy_raw)
+        if buy:
+            public = validate_wecom_url(buy)
+            if public:
+                return public
+    source_raw = get("source_url")
+    if source_raw:
+        if not _raw_clean(source_raw):
+            return None
+        return validate_wecom_url(source_raw)
+    return None
+
+
+def _wecom_plain(value: Any) -> str:
+    text = html_lib.unescape(str(value or ""))
+    text = re.sub(r"<[^>]{0,400}>", "", text)
+    text = text.replace("<", "").replace(">", "")
+    text = "".join(
+        ch if (ord(ch) >= 32 and not ch.isspace()) else " "
+        for ch in text
+    )
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def truncate_utf8(text: Any, max_bytes: int, *, ellipsis: str = "…") -> str:
+    """Truncate plain text to <= max_bytes UTF-8 bytes (ellipsis counted)."""
+    value = str(text or "")
+    limit = max(0, int(max_bytes))
+    if len(value.encode("utf-8")) <= limit:
+        return value
+    ell = ellipsis if len(ellipsis.encode("utf-8")) <= limit else ""
+    budget = limit - len(ell.encode("utf-8"))
+    if budget <= 0:
+        return ell[:limit]
+    out: list[str] = []
+    used = 0
+    for ch in value:
+        size = len(ch.encode("utf-8"))
+        if used + size > budget:
+            break
+        out.append(ch)
+        used += size
+    result = "".join(out).rstrip() + ell
+    # Ensure byte cap even for unusual ellipsis/input.
+    while len(result.encode("utf-8")) > limit and result:
+        result = result[:-1]
+    return result
+
+
+def _format_unit_price(snapshot: Any) -> str:
+    get = (lambda k, d=None: snapshot.get(k, d)) if isinstance(snapshot, dict) else (
+        lambda k, d=None: getattr(snapshot, k, d)
+    )
+    price = get("effective_unit_price")
+    label = str(get("standard_unit_label") or "")
+    if price is None:
+        price = get("partial_unit_price")
+        label = str(get("partial_unit_suffix") or label)
+    try:
+        numeric = float(price) if price is not None else 0.0
+    except (TypeError, ValueError):
+        numeric = 0.0
+    if numeric <= 0:
+        return ""
+    suffix = label.strip()
+    if suffix.startswith("元/"):
+        suffix = suffix[2:]
+    suffix = suffix.lstrip("/")
+    price_text = f"¥{numeric:.2f}"
+    return f"{price_text}/{suffix}" if suffix else price_text
+
+
+def _snapshot_get(snapshot: Any, key: str, default: Any = None) -> Any:
+    if isinstance(snapshot, dict):
+        return snapshot.get(key, default)
+    return getattr(snapshot, key, default)
+
+
+def _risk_flags(snapshot: Any) -> list[str]:
+    raw = _snapshot_get(snapshot, "risk_flags_json")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(raw, (list, tuple)):
+        return [str(x) for x in raw]
+    return []
+
+
+def _describe_product(snapshot: Any) -> str:
+    required: list[str] = []
+    risk = _risk_flags(snapshot)
+    if any("调理" in flag or "拼接" in flag for flag in risk):
+        required.append("⚠️调理拼接肉")
+    if _snapshot_get(snapshot, "size_missing_warning"):
+        required.append("⚠️未标抽纸尺寸")
+    tier = str(_snapshot_get(snapshot, "tier") or "").strip().lower()
+    card_kind = str(_snapshot_get(snapshot, "card_kind") or "").strip().lower()
+    if tier == "spec_warning" or card_kind == "spec_warning":
+        required.append("⚠️规格不全")
+    region_text = _wecom_plain(_snapshot_get(snapshot, "region_text") or "")
+    if _snapshot_get(snapshot, "region_warning") and region_text:
+        required.append(f"限区：{truncate_utf8(region_text, 180)}")
+
+    optional: list[str] = []
+    cash_cents = _snapshot_get(snapshot, "cash_total_cents")
+    if cash_cents is not None:
+        try:
+            optional.append(f"实付¥{int(cash_cents) / 100:.2f}")
+        except (TypeError, ValueError):
+            pass
+    elif _snapshot_get(snapshot, "effective_total_cents") is not None:
+        try:
+            optional.append(f"实付¥{int(_snapshot_get(snapshot, 'effective_total_cents')) / 100:.2f}")
+        except (TypeError, ValueError):
+            pass
+    buy_qty = _snapshot_get(snapshot, "buy_quantity")
+    if buy_qty is not None:
+        try:
+            qty = float(buy_qty)
+            if qty > 0:
+                qty_text = str(int(qty)) if qty.is_integer() else f"{qty:g}"
+                optional.append(f"{qty_text}件")
+        except (TypeError, ValueError):
+            pass
+    packs = _snapshot_get(snapshot, "packs_per_item")
+    if packs is not None and buy_qty is not None:
+        try:
+            if float(packs) > 1:
+                pv = float(packs)
+                pv_text = str(int(pv)) if pv.is_integer() else f"{pv:g}"
+                optional.append(f"每件{pv_text}盒/包")
+        except (TypeError, ValueError):
+            pass
+    spec = _wecom_plain(_snapshot_get(snapshot, "spec_summary") or _snapshot_get(snapshot, "partial_spec_text") or "")
+    if spec:
+        optional.append(spec)
+    rebate_desc = _wecom_plain(_snapshot_get(snapshot, "rebate_desc") or "")
+    rebate_points = _wecom_plain(_snapshot_get(snapshot, "rebate_points_text") or "")
+    rebate_cash = _snapshot_get(snapshot, "rebate_cash_cents")
+    rebate_parts: list[str] = []
+    if rebate_desc and rebate_desc.lower() not in {"无", "none", "0"}:
+        rebate_parts.append(rebate_desc)
+    if rebate_points and rebate_points not in rebate_parts:
+        rebate_parts.append(rebate_points)
+    if not rebate_parts and rebate_cash:
+        try:
+            if int(rebate_cash) > 0:
+                rebate_parts.append(f"返卡¥{int(rebate_cash) / 100:.2f}")
+        except (TypeError, ValueError):
+            pass
+    if rebate_parts:
+        optional.append("｜".join(rebate_parts))
+    platform = _wecom_plain(_snapshot_get(snapshot, "platform") or "")
+    if platform:
+        optional.append(platform)
+    how = _wecom_plain(_snapshot_get(snapshot, "how_to_buy") or "")
+    if not how:
+        steps_raw = _snapshot_get(snapshot, "buy_steps_json")
+        if isinstance(steps_raw, str) and steps_raw.strip():
+            try:
+                steps = json.loads(steps_raw)
+                if isinstance(steps, list) and steps:
+                    how = _wecom_plain(steps[0])
+            except (TypeError, ValueError):
+                pass
+    if how:
+        optional.append(how)
+
+    required_text = "｜".join(p for p in required if p)
+    optional_text = "｜".join(p for p in optional if p)
+    if not required_text:
+        return truncate_utf8(optional_text or "查看商品详情", WECOM_DESC_MAX_BYTES)
+    req = truncate_utf8(required_text, WECOM_DESC_MAX_BYTES)
+    if not optional_text:
+        return req
+    sep = "｜"
+    remaining = WECOM_DESC_MAX_BYTES - len(req.encode("utf-8")) - len(sep.encode("utf-8"))
+    if remaining <= 0:
+        return req
+    opt = truncate_utf8(optional_text, remaining)
+    if not opt or opt == "…":
+        return req
+    return f"{req}{sep}{opt}"
+
+
+def render_wecom_product_card(
+    snapshot: Any,
+    *,
+    url: str | None = None,
+    trusted_product_image: Any = None,
+    photo_enabled: bool = True,
+) -> dict[str, Any] | None:
+    """Build a public product card (news or textcard) from snapshot fields only."""
+    link = url if url is not None else select_wecom_link(snapshot)
+    if link is None:
+        return None
+    link = validate_wecom_url(link)
+    if not link:
+        return None
+    price_text = _format_unit_price(snapshot)
+    name = _wecom_plain(
+        _snapshot_get(snapshot, "product_name")
+        or " ".join(
+            p for p in (
+                _snapshot_get(snapshot, "brand"), _snapshot_get(snapshot, "series_or_product")
+            ) if p
+        )
+    )
+    title_raw = " ".join(p for p in (price_text, name) if p) or name or "好价商品"
+    title = truncate_utf8(title_raw, WECOM_TITLE_MAX_BYTES)
+    description = _describe_product(snapshot)
+
+    picurl: str | None = None
+    if photo_enabled and trusted_product_image is not None:
+        mime = str(getattr(trusted_product_image, "mime", "") or "").strip().lower()
+        img_url = getattr(trusted_product_image, "url", None)
+        img_url = img_url if isinstance(img_url, str) else ""
+        snap_main = _snapshot_get(snapshot, "main_image_url") or ""
+        snap_detail = _snapshot_get(snapshot, "detail_image_url") or ""
+        if (
+            mime in {"image/jpeg", "image/png"}
+            and img_url
+            and isinstance(snap_main, str)
+            and img_url == snap_main
+            and img_url != snap_detail
+            and len(img_url.encode("utf-8")) <= WECOM_URL_MAX_BYTES
+        ):
+            validated = validate_wecom_url(img_url)
+            if validated:
+                picurl = validated
+
+    msgtype = "news" if picurl else "textcard"
+    card: dict[str, Any] = {
+        "version": WECOM_FORMAT_VERSION,
+        "msgtype": msgtype,
+        "title": title,
+        "description": description,
+        "url": link,
+    }
+    if picurl:
+        card["picurl"] = picurl
+    return card
+
+
+def render_wecom_watch_card(
+    *,
+    title: Any,
+    price_cents: int | None,
+    source_text: Any,
+    url: Any,
+) -> dict[str, Any] | None:
+    """Public watch card: only product title, trusted price, public source and link."""
+    link = validate_wecom_url(url if isinstance(url, str) else "")
+    if not link:
+        return None
+    title_plain = _wecom_plain(title)
+    if not title_plain:
+        return None
+    title_text = truncate_utf8(title_plain, WECOM_TITLE_MAX_BYTES)
+    parts: list[str] = []
+    if price_cents is not None:
+        try:
+            cents = int(price_cents)
+            if cents > 0:
+                parts.append(f"可信价 ¥{cents / 100:.2f}")
+        except (TypeError, ValueError):
+            pass
+    source_plain = _wecom_plain(source_text)
+    if source_plain:
+        parts.append(f"来源：{source_plain}")
+    description = truncate_utf8("｜".join(parts) or "查看商品详情", WECOM_DESC_MAX_BYTES)
+    return {
+        "version": WECOM_FORMAT_VERSION,
+        "msgtype": "textcard",
+        "title": title_text,
+        "description": description,
+        "url": link,
+    }
+
+
+def _make_public_meta(
+    card: dict[str, Any],
+    *,
+    to_users: Iterable[str],
+    binding: str,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "version": WECOM_FORMAT_VERSION,
+        "msgtype": card["msgtype"],
+        "title": card["title"],
+        "description": card["description"],
+        "url": card["url"],
+    }
+    if card.get("picurl"):
+        meta["picurl"] = card["picurl"]
+    meta["to_users"] = list(to_users)
+    meta["binding"] = str(binding)
+    return meta
+
+
+def _plain_preview(card: dict[str, Any]) -> str:
+    return f"{card['title']}\n{card['description']}\n{card['url']}"
+
+
+def build_wecom_product_notification(
+    snapshot: Any,
+    settings: Any,
+    *,
+    kind: str | None = None,
+    trusted_product_image: Any = None,
+    source_article_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Build the queue payload for a product WeCom child task (None when skipped)."""
+    if not bool(getattr(settings, "wecom_configured", False)):
+        return None
+    if bool(getattr(settings, "dry_run", True)):
+        return None
+    tier = str(kind or _snapshot_get(snapshot, "tier") or "").strip().lower()
+    if tier not in WECOM_PRODUCT_KINDS:
+        return None
+    card = render_wecom_product_card(
+        snapshot,
+        trusted_product_image=trusted_product_image,
+        photo_enabled=bool(getattr(settings, "enable_photo_cards", False)),
+    )
+    if card is None:
+        return None
+    binding = wecom_binding_fingerprint(
+        getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
+    )
+    meta = _make_public_meta(
+        card, to_users=getattr(settings, "wecom_to_users", ()) or (), binding=binding
+    )
+    price = _snapshot_get(snapshot, "effective_unit_price")
+    try:
+        unit_price = float(price) if price is not None else None
+    except (TypeError, ValueError):
+        unit_price = None
+    return {
+        "kind": f"wecom:{tier}",
+        "html_text": _plain_preview(card),
+        "reply_markup_json": json.dumps({"wecom": meta}, ensure_ascii=False),
+        "unit_price": unit_price,
+        "source_article_id": source_article_id,
+    }
+
+
+def build_wecom_watch_notification(
+    *,
+    title: Any,
+    price_cents: int | None,
+    source_text: Any,
+    url: Any,
+    to_users: Iterable[str],
+    binding: str,
+    source_article_id: str | None = None,
+) -> dict[str, Any] | None:
+    card = render_wecom_watch_card(
+        title=title, price_cents=price_cents, source_text=source_text, url=url
+    )
+    if card is None:
+        return None
+    meta = _make_public_meta(card, to_users=to_users, binding=binding)
+    unit_price = round(int(price_cents) / 100.0, 2) if price_cents else None
+    return {
+        "kind": WECOM_WATCH_KIND,
+        "html_text": _plain_preview(card),
+        "reply_markup_json": json.dumps({"wecom": meta}, ensure_ascii=False),
+        "unit_price": unit_price,
+        "source_article_id": source_article_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Queue payload validation (missing/invalid/unknown format -> stop sending)
+# ---------------------------------------------------------------------------
+def parse_wecom_queue_meta(reply_markup_json: Any) -> dict[str, Any] | None:
+    raw = reply_markup_json
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, dict):
+        return None
+    wecom = raw.get("wecom")
+    if not isinstance(wecom, dict):
+        return None
+    return validate_wecom_meta(wecom)
+
+
+def validate_wecom_meta(meta: Any) -> dict[str, Any] | None:
+    """Validate queue/API public metadata; returns a normalized copy or None."""
+    if not isinstance(meta, dict):
+        return None
+    if str(meta.get("version") or "") != WECOM_FORMAT_VERSION:
+        return None
+    msgtype = meta.get("msgtype")
+    if msgtype not in ("news", "textcard"):
+        return None
+    allowed_keys = {"version", "msgtype", "title", "description", "url", "to_users", "binding"}
+    if msgtype == "news":
+        allowed_keys.add("picurl")
+    if set(meta.keys()) - allowed_keys:
+        return None
+    title = meta.get("title")
+    description = meta.get("description")
+    url = meta.get("url")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    if not isinstance(description, str):
+        return None
+    if not isinstance(url, str):
+        return None
+    if len(title.encode("utf-8")) > WECOM_TITLE_MAX_BYTES:
+        return None
+    if len(description.encode("utf-8")) > WECOM_DESC_MAX_BYTES:
+        return None
+    valid_url = validate_wecom_url(url)
+    if not valid_url:
+        return None
+    picurl = meta.get("picurl")
+    valid_pic = None
+    if msgtype == "news":
+        if not isinstance(picurl, str) or not picurl:
+            return None
+        valid_pic = validate_wecom_url(picurl)
+        if not valid_pic:
+            return None
+        if len(picurl.encode("utf-8")) > WECOM_URL_MAX_BYTES:
+            return None
+    elif picurl not in (None, ""):
+        return None
+    to_users = meta.get("to_users")
+    parsed_users, err = parse_wecom_to_users(
+        list(to_users) if isinstance(to_users, (list, tuple)) else None
+    )
+    if err or not parsed_users:
+        return None
+    binding = meta.get("binding")
+    if not isinstance(binding, str) or not binding.startswith("v1:"):
+        return None
+    normalized: dict[str, Any] = {
+        "version": WECOM_FORMAT_VERSION,
+        "msgtype": msgtype,
+        "title": title,
+        "description": description,
+        "url": valid_url,
+        "to_users": list(parsed_users),
+        "binding": binding,
+    }
+    if msgtype == "news":
+        normalized["picurl"] = valid_pic
+    return normalized
+
+
+def _canonical_recipients(recipients: Any, configured_users: Iterable[str]) -> list[str]:
+    configured: dict[str, str] = {}
+    for user in configured_users or ():
+        if isinstance(user, str) and user:
+            configured.setdefault(user.casefold(), user)
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        values = list(recipients or [])
+    except TypeError:
+        values = []
+    for raw in values:
+        if not isinstance(raw, str) or not raw or raw.strip() != raw:
+            continue
+        if not WECOM_USER_RE.fullmatch(raw) or raw.casefold() == "@all":
+            continue
+        key = raw.casefold()
+        if key in seen or key not in configured:
+            continue
+        seen.add(key)
+        out.append(configured[key])
+    return out
+
+
+def intersect_recipients(stored: Any, current: Any) -> list[str]:
+    """Case-insensitive intersection, preserving stored order (only shrinks)."""
+    current_keys = {
+        str(u).casefold() for u in (current or ()) if isinstance(u, str) and u
+    }
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        values = list(stored or [])
+    except TypeError:
+        values = []
+    for raw in values:
+        if not isinstance(raw, str) or not raw:
+            continue
+        key = raw.casefold()
+        if key in current_keys and key not in seen:
+            seen.add(key)
+            out.append(raw)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# HTTP client (token cache + fixed endpoints + deterministic results)
+# ---------------------------------------------------------------------------
+def _result(category: str, reason: str = "", **extra: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "category": category,
+        "reason": reason,
+        "accepted_count": 0,
+        "rejected_count": 0,
+        "retry_after": None,
+        "unknown_code": None,
+        "code": None,
+    }
+    out.update(extra)
+    return out
+
+
+def _parse_retry_after(value: Any) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return max(0, int(text))
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        seconds = int(dt.timestamp() - time.time())
+        return max(0, seconds)
+    except Exception:
+        return None
+
+
+def _numeric_code(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_rejected_users(value: Any) -> set[str]:
+    out: set[str] = set()
+    if value is None:
+        return out
+    items: list[Any]
+    if isinstance(value, str):
+        items = WECOM_INVALID_USER_SPLIT_RE.split(value)
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return out
+    for item in items:
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                out.add(text.casefold())
+    return out
+
+
+class WeComClient:
+    """Outbound-only WeCom self-built app client (independent httpx AsyncClient)."""
+
+    def __init__(
+        self,
+        *,
+        corp_id: str,
+        agent_id: int,
+        secret: str,
+        to_users: Iterable[str],
+        proxy_url: str = "",
+        transport: Any = None,
+        timeout: float = 10.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._corp_id = str(corp_id or "")
+        self._agent_id = int(agent_id)
+        self._secret = str(secret or "")
+        self._to_users = tuple(str(u) for u in (to_users or ()) if isinstance(u, str) and u)
+        base = str(proxy_url or DEFAULT_WECOM_PROXY_URL).rstrip("/")
+        self._base_url = base
+        self._binding = wecom_binding_fingerprint(self._corp_id, self._agent_id)
+        self._clock = clock or time.monotonic
+        self._client = httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            timeout=float(timeout),
+            transport=transport,
+        )
+        self._token: str | None = None
+        self._token_refresh_at: float = 0.0
+        self._token_lock: asyncio.Lock = asyncio.Lock()
+        self._token_fatal: dict[str, Any] | None = None
+        register_wecom_secret(self._secret)
+
+    def __repr__(self) -> str:
+        return "WeComClient(configured)"
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        transport: Any = None,
+        timeout: float = 10.0,
+        clock: Callable[[], float] | None = None,
+    ) -> "WeComClient | None":
+        if not bool(getattr(settings, "wecom_configured", False)):
+            return None
+        return cls(
+            corp_id=str(settings.wecom_corp_id),
+            agent_id=int(settings.wecom_agent_id),
+            secret=str(settings.wecom_secret),
+            to_users=tuple(settings.wecom_to_users),
+            proxy_url=str(settings.wecom_proxy_url or DEFAULT_WECOM_PROXY_URL),
+            transport=transport,
+            timeout=timeout,
+            clock=clock,
+        )
+
+    @property
+    def binding(self) -> str:
+        return self._binding
+
+    def _endpoint(self, path: str) -> str:
+        return f"{self._base_url}{path}"
+
+    async def aclose(self) -> None:
+        try:
+            await self._client.aclose()
+        except Exception:
+            pass
+
+    def _token_valid(self, now: float) -> bool:
+        return bool(self._token) and now < self._token_refresh_at
+
+    async def _fetch_token_with_expiry(self) -> tuple[str | None, float, dict[str, Any] | None]:
+        # Wrapper preserves the expiry without exposing it on the public client state.
+        url = self._endpoint("/cgi-bin/gettoken")
+        try:
+            resp = await self._client.get(
+                url, params={"corpid": self._corp_id, "corpsecret": self._secret}
+            )
+        except asyncio.CancelledError:
+            raise
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None, 0.0, _result("retry", "wecom_token_retry:connect")
+        except httpx.TimeoutException:
+            return None, 0.0, _result("retry", "wecom_token_retry:timeout")
+        except httpx.HTTPError:
+            return None, 0.0, _result("retry", "wecom_token_retry:transport")
+        except Exception:
+            return None, 0.0, _result("retry", "wecom_token_retry:transport")
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status == 429:
+            return None, 0.0, _result(
+                "rate_limit", "wecom_token_rate_limited:429",
+                retry_after=_parse_retry_after(resp.headers.get("retry-after")),
+            )
+        if 300 <= status < 400:
+            return None, 0.0, _result("permanent", f"wecom_token_permanent:{status}")
+        if 400 <= status < 500:
+            return None, 0.0, _result("permanent", f"wecom_token_permanent:{status}")
+        if status >= 500:
+            return None, 0.0, _result("retry", f"wecom_token_retry:{status}")
+        if status != 200:
+            return None, 0.0, _result("retry", f"wecom_token_retry:{status}")
+        try:
+            data = resp.json()
+        except Exception:
+            return None, 0.0, _result("retry", "wecom_token_retry:invalid_json")
+        if not isinstance(data, dict):
+            return None, 0.0, _result("retry", "wecom_token_retry:invalid_json")
+        code = _numeric_code(data.get("errcode"))
+        if code is None:
+            return None, 0.0, _result("retry", "wecom_token_retry:invalid_response")
+        if code == 0:
+            token = data.get("access_token")
+            expires_raw = data.get("expires_in")
+            try:
+                expires = float(expires_raw)
+            except (TypeError, ValueError):
+                expires = 0.0
+            if not isinstance(token, str) or not token or expires <= 0:
+                return None, 0.0, _result("retry", "wecom_token_retry:invalid_response")
+            return token, expires, None
+        if code == WECOM_SECRET_INVALID_CODE:
+            fatal = _result("permanent", f"wecom_permanent:{code}", code=code)
+            self._token_fatal = dict(fatal)
+            return None, 0.0, fatal
+        if code in WECOM_PERMANENT_CODES:
+            return None, 0.0, _result("permanent", f"wecom_permanent:{code}", code=code)
+        if code in WECOM_RETRY_CODES:
+            return None, 0.0, _result("retry", f"wecom_retry:{code}", code=code)
+        return None, 0.0, _result("retry", f"wecom_code:{code}", code=code, unknown_code=code)
+
+    async def _get_token(self) -> tuple[str | None, dict[str, Any] | None]:
+        if self._token_fatal is not None:
+            return None, dict(self._token_fatal)
+        now = float(self._clock())
+        if self._token_valid(now):
+            return self._token, None
+        async with self._token_lock:
+            now = float(self._clock())
+            if self._token_valid(now):
+                return self._token, None
+            token, expires, error = await self._fetch_token_with_expiry()
+            if error is not None or not token:
+                return None, error or _result("retry", "wecom_token_retry:invalid_response")
+            now = float(self._clock())
+            lead = min(WECOM_TOKEN_REFRESH_LEAD_MAX, max(0.0, expires / 2.0))
+            self._token = token
+            self._token_refresh_at = now + max(0.0, expires - lead)
+            register_wecom_secret(token)
+            return token, None
+
+    async def _invalidate_token_if_same(self, stale: str | None) -> None:
+        async with self._token_lock:
+            if stale and self._token and self._token == stale:
+                self._token = None
+                self._token_refresh_at = 0.0
+
+    def _build_message_payload(
+        self, meta: dict[str, Any], recipients: list[str]
+    ) -> dict[str, Any]:
+        # Fixed key order + content for duplicate-check stability across retries.
+        touser = "|".join(recipients)
+        payload: dict[str, Any] = {
+            "touser": touser,
+            "msgtype": meta["msgtype"],
+            "agentid": self._agent_id,
+        }
+        if meta["msgtype"] == "news":
+            payload["news"] = {
+                "articles": [
+                    {
+                        "title": meta["title"],
+                        "description": meta["description"],
+                        "url": meta["url"],
+                        "picurl": meta["picurl"],
+                    }
+                ]
+            }
+        else:
+            payload["textcard"] = {
+                "title": meta["title"],
+                "description": meta["description"],
+                "url": meta["url"],
+                "btntxt": "查看详情",
+            }
+        payload["enable_duplicate_check"] = 1
+        payload["duplicate_check_interval"] = WECOM_DUPLICATE_CHECK_INTERVAL
+        return payload
+
+    async def _call_pre_post(
+        self, callback: Callable[[], Any] | None
+    ) -> str | None:
+        if callback is None:
+            return None
+        try:
+            value = callback()
+            if isinstance(value, Awaitable):
+                value = await value
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return "wecom_state_invalid"
+        if value:
+            return str(value)
+        return None
+
+    async def _post_message(
+        self, token: str, payload: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """POST one message; returns (response_dict, error_result) without logging details."""
+        url = self._endpoint("/cgi-bin/message/send")
+        try:
+            resp = await self._client.post(
+                url, params={"access_token": token}, json=payload
+            )
+        except asyncio.CancelledError:
+            raise
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None, _result("retry", "wecom_retry:connect")
+        except httpx.ReadTimeout:
+            return None, _result("ambiguous", "wecom_unknown:read_timeout")
+        except httpx.WriteTimeout:
+            return None, _result("ambiguous", "wecom_unknown:write_timeout")
+        except httpx.RemoteProtocolError:
+            return None, _result("ambiguous", "wecom_unknown:truncated")
+        except httpx.HTTPError:
+            return None, _result("ambiguous", "wecom_unknown:transport")
+        except Exception:
+            return None, _result("ambiguous", "wecom_unknown:transport")
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status == 429:
+            return None, _result(
+                "rate_limit", "wecom_rate_limited:429",
+                retry_after=_parse_retry_after(resp.headers.get("retry-after")),
+            )
+        if 300 <= status < 400:
+            return None, _result("permanent", f"wecom_permanent:{status}")
+        if 400 <= status < 500:
+            if status == 408:
+                return None, _result("retry", "wecom_retry:408")
+            return None, _result("permanent", f"wecom_permanent:{status}")
+        if status >= 500:
+            return None, _result("retry", f"wecom_retry:{status}")
+        if status != 200:
+            return None, _result("ambiguous", f"wecom_unknown:http_{status}")
+        body = bytes(getattr(resp, "content", b"") or b"")
+        if not body.strip():
+            return None, _result("ambiguous", "wecom_unknown:truncated")
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            stripped = body.strip()
+            if stripped[:1] in (b"{", b"[") and stripped[-1:] not in (b"}", b"]"):
+                return None, _result("ambiguous", "wecom_unknown:truncated")
+            return None, _result("ambiguous", "wecom_unknown:non_json")
+        if not isinstance(data, dict):
+            return None, _result("ambiguous", "wecom_unknown:not_object")
+        return data, None
+
+    def _classify_message_response(
+        self, data: dict[str, Any], active: list[str]
+    ) -> dict[str, Any]:
+        code = _numeric_code(data.get("errcode"))
+        if code is None:
+            return _result("ambiguous", "wecom_unknown:invalid_response")
+        if code == 0:
+            invalid = _parse_rejected_users(data.get("invaliduser"))
+            unlicensed = _parse_rejected_users(data.get("unlicenseduser"))
+            rejected_lower = invalid | unlicensed
+            rejected = [u for u in active if u.casefold() in rejected_lower]
+            accepted = [u for u in active if u.casefold() not in rejected_lower]
+            total = len(active)
+            if total and not accepted:
+                return _result(
+                    "permanent", f"wecom_rejected_all:{len(rejected)}/{total}",
+                    accepted_count=0, rejected_count=len(rejected), code=code,
+                )
+            if rejected:
+                return _result(
+                    "ok", f"wecom_partial:{len(accepted)}/{total}",
+                    accepted_count=len(accepted), rejected_count=len(rejected), code=code,
+                )
+            return _result(
+                "ok", "", accepted_count=len(accepted), rejected_count=0, code=code
+            )
+        if code == WECOM_SECRET_INVALID_CODE:
+            return _result("permanent", f"wecom_permanent:{code}", code=code)
+        if code in WECOM_TOKEN_EXPIRED_CODES:
+            return _result("token_expired", f"wecom_token_expired:{code}", code=code)
+        if code in WECOM_PERMANENT_CODES:
+            if code == 60020:
+                logger.warning("WeCom 返回 60020：请核对应用可信出口 IP 配置")
+            return _result("permanent", f"wecom_permanent:{code}", code=code)
+        if code in WECOM_RETRY_CODES:
+            return _result("retry", f"wecom_retry:{code}", code=code)
+        return _result(
+            "retry", f"wecom_code:{code}", code=code, unknown_code=code
+        )
+
+    async def send_card(
+        self,
+        meta_raw: Any,
+        *,
+        recipients: Iterable[str] | None = None,
+        pre_post_check: Callable[[], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate + send one public WeCom card; returns fixed structured outcome."""
+        meta = validate_wecom_meta(meta_raw)
+        if meta is None:
+            return _result("permanent", "wecom_invalid_payload")
+        if meta.get("binding") != self._binding:
+            return _result("cancelled", "wecom_binding_changed")
+        requested = meta.get("to_users") if recipients is None else recipients
+        active = _canonical_recipients(requested, self._to_users)
+        if not active:
+            return _result("permanent", "wecom_no_recipients")
+        token, token_err = await self._get_token()
+        if token_err is not None or not token:
+            return token_err or _result("retry", "wecom_token_retry:invalid_response")
+        changed = await self._call_pre_post(pre_post_check)
+        if changed:
+            return _result("cancelled", changed)
+        payload = self._build_message_payload(meta, active)
+        data, post_err = await self._post_message(token, payload)
+        if post_err is not None:
+            return post_err
+        outcome = self._classify_message_response(data or {}, active)
+        if outcome["category"] != "token_expired":
+            return outcome
+        # Only send-side 40014/42001 invalidates the token used by this request.
+        await self._invalidate_token_if_same(token)
+        token2, token_err2 = await self._get_token()
+        if token_err2 is not None or not token2:
+            return token_err2 or _result("permanent", "wecom_token_retry_exhausted")
+        changed = await self._call_pre_post(pre_post_check)
+        if changed:
+            return _result("cancelled", changed)
+        # Re-send the exact same payload content once with the new token.
+        data2, post_err2 = await self._post_message(token2, payload)
+        if post_err2 is not None:
+            return _result("permanent", "wecom_token_retry_exhausted")
+        outcome2 = self._classify_message_response(data2 or {}, active)
+        if outcome2["category"] == "ok":
+            return outcome2
+        return _result("permanent", "wecom_token_retry_exhausted")
+
+
+# ---------------------------------------------------------------------------
+# Synthetic sanitized previews (explicitly marked mock data; not sent)
+# ---------------------------------------------------------------------------
+def mock_preview_cards() -> dict[str, dict[str, Any]]:
+    """Return both card types built from synthetic data, marked as mock previews."""
+    summary = {
+        "tier": "normal",
+        "card_kind": "deal",
+        "effective_unit_price": 3.99,
+        "standard_unit_label": "元/斤",
+        "product_name": "示例牌 东北大米",
+        "cash_total_cents": 3990,
+        "buy_quantity": 1,
+        "packs_per_item": 1,
+        "spec_summary": "5kg，共 10 斤",
+        "rebate_desc": "收货后返卡 ¥5（以页面为准）",
+        "platform": "示例商城",
+        "how_to_buy": "领券后下单 1 件",
+        "region_text": "示例地区除外",
+        "region_warning": 1,
+        "risk_flags_json": None,
+        "size_missing_warning": 0,
+        "main_image_url": "https://img.example.com/mock-main.jpg",
+        "detail_image_url": None,
+        "buy_url": "",
+        "source_url": "https://www.smzdm.com/p/900000001/",
+    }
+    textcard = render_wecom_product_card(summary, photo_enabled=False)
+    mock_image = type(
+        "MockImage", (), {"mime": "image/jpeg", "url": "https://img.example.com/mock-main.jpg"}
+    )()
+    news = render_wecom_product_card(
+        summary, trusted_product_image=mock_image, photo_enabled=True
+    )
+    return {"news": news or {}, "textcard": textcard or {}}
+
+
+# ---------------------------------------------------------------------------
+# Operator stop/rollback helper CLI (isolates/cancels pending+sending wecom:% rows)
+# ---------------------------------------------------------------------------
+def _cli(argv: list[str] | None = None) -> int:
+    import argparse
+    from app.db import cancel_wecom_tasks, count_wecom_pending_sending
+
+    parser = argparse.ArgumentParser(description="deal-monitor WeCom queue safety tool")
+    parser.add_argument("--db", required=True, help="path to core SQLite DB")
+    parser.add_argument(
+        "--cancel-pending", action="store_true",
+        help="cancel all pending/sending wecom:% rows (rollback isolation)",
+    )
+    args = parser.parse_args(argv)
+    if args.cancel_pending:
+        cancelled = cancel_wecom_tasks(args.db, reason="operator_stop")
+    else:
+        cancelled = 0
+    remaining = count_wecom_pending_sending(args.db)
+    print(json.dumps({"cancelled": int(cancelled), "remaining_pending_sending": int(remaining)}))
+    return 0 if remaining == 0 else 1
+
+
+if __name__ == "__main__":  # pragma: no cover - operator CLI
+    raise SystemExit(_cli())

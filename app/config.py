@@ -8,9 +8,11 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -19,6 +21,149 @@ logger = logging.getLogger("deal_monitor.config")
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_RULES_EXAMPLE = BASE_DIR / "config" / "rules.example.yaml"
 PLACEHOLDER_WEBHOOK_TOKEN = "replace-with-random-secret"
+
+DEFAULT_WECOM_PROXY_URL = "https://qyapi.weixin.qq.com"
+WECOM_MAX_USERS = 1000
+WECOM_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
+_WECOM_PLACEHOLDER_MARKERS = (
+    "replace", "placeholder", "changeme", "change-me", "change_me",
+    "your-", "your_", "yourcorp", "example", "dummy", "xxx", "todo",
+    "<", ">",
+)
+
+
+def _looks_like_wecom_placeholder(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return True
+    return any(marker in low for marker in _WECOM_PLACEHOLDER_MARKERS)
+
+
+def parse_wecom_corp_id(value: Any) -> tuple[str, str | None]:
+    """Validate WECOM_CORP_ID (required, non-placeholder, no whitespace)."""
+    if value is None:
+        return "", None
+    if not isinstance(value, str):
+        return "", "corp_invalid"
+    if value == "":
+        return "", None
+    if value.strip() != value or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        return "", "corp_invalid"
+    if _looks_like_wecom_placeholder(value):
+        return "", "corp_invalid"
+    return value, None
+
+
+def parse_wecom_agent_id(value: Any) -> tuple[int | None, str | None]:
+    """Validate WECOM_AGENT_ID: positive int; rejects bool/zero/negative/illegal."""
+    if value is None or value == "":
+        return None, None
+    if isinstance(value, bool):
+        return None, "agent_invalid"
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        if not re.fullmatch(r"[0-9]+", value):
+            return None, "agent_invalid"
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None, "agent_invalid"
+    else:
+        return None, "agent_invalid"
+    if number <= 0 or number > 2147483647:
+        return None, "agent_invalid"
+    return number, None
+
+
+def parse_wecom_secret(value: Any) -> tuple[str, str | None]:
+    """Validate WECOM_SECRET without ever logging or displaying its value."""
+    if value is None:
+        return "", None
+    if not isinstance(value, str):
+        return "", "secret_invalid"
+    if value == "":
+        return "", None
+    if (
+        value.strip() != value
+        or len(value) > 512
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        or _looks_like_wecom_placeholder(value)
+    ):
+        return "", "secret_invalid"
+    return value, None
+
+
+def parse_wecom_to_users(value: Any) -> tuple[tuple[str, ...], str | None]:
+    """Parse WECOM_TO_USERS: comma-separated strict UserIDs, case-insensitive dedupe."""
+    if value is None:
+        return (), None
+    if isinstance(value, str):
+        if value == "":
+            return (), None
+        raw_items: list[Any] = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        return (), "to_users_invalid"
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if not isinstance(raw, str) or not raw or raw.strip() != raw:
+            return (), "to_users_invalid"
+        if raw.casefold() == "@all" or not WECOM_USER_RE.fullmatch(raw):
+            return (), "to_users_invalid"
+        key = raw.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(raw)
+        if len(out) > WECOM_MAX_USERS:
+            return (), "to_users_too_many"
+    return tuple(out), None
+
+
+def parse_wecom_proxy_url(value: Any) -> tuple[str, bool, bool, str | None]:
+    """Validate WECOM_PROXY_URL; return (normalized, valid, custom, error_code)."""
+    if value is None:
+        return DEFAULT_WECOM_PROXY_URL, True, False, None
+    if not isinstance(value, str):
+        return "", False, False, "proxy_invalid"
+    if value == "":
+        return DEFAULT_WECOM_PROXY_URL, True, False, None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "", False, False, "proxy_invalid"
+    if "?" in value or "#" in value or "\\" in value:
+        return "", False, False, "proxy_invalid"
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "", False, False, "proxy_invalid"
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        return "", False, False, "proxy_invalid"
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        return "", False, False, "proxy_invalid"
+    if parts.query or parts.fragment:
+        return "", False, False, "proxy_invalid"
+    try:
+        port = parts.port
+    except ValueError:
+        return "", False, False, "proxy_invalid"
+    if port is not None and not (1 <= port <= 65535):
+        return "", False, False, "proxy_invalid"
+    host = parts.hostname
+    if not host or any(ch.isspace() for ch in host):
+        return "", False, False, "proxy_invalid"
+    if not (re.fullmatch(r"[A-Za-z0-9._-]+", host) or (":" in host and re.fullmatch(r"[0-9A-Fa-f:.]+", host))):
+        return "", False, False, "proxy_invalid"
+    path = parts.path or ""
+    if path and not path.startswith("/"):
+        return "", False, False, "proxy_invalid"
+    if "//" in path:
+        return "", False, False, "proxy_invalid"
+    path = path.rstrip("/")
+    normalized = f"https://{parts.netloc}{path}"
+    return normalized, True, normalized != DEFAULT_WECOM_PROXY_URL, None
 
 
 def _load_dotenv_file(path: Path) -> None:
@@ -153,6 +298,12 @@ class Settings:
     broadcast_prefer_product_photo: bool = False
     watch_broadcast_enabled: bool = False
     dairy_import_only: bool | None = None
+    # v1.1.9 WeCom app notification (all five env vars blank by default; core only)
+    wecom_corp_id: Any = ""
+    wecom_agent_id: Any = None
+    wecom_secret: str = field(default="", repr=False)
+    wecom_to_users: Any = ()
+    wecom_proxy_url: Any = ""
     xb_host: str = "new.xianbao.fun"
     xb_interval: int = 5
     xb_clients: str = ""
@@ -182,6 +333,82 @@ class Settings:
             (not isinstance(x, int)) or isinstance(x, bool) or x == 0 for x in value
         ):
             self.tg_broadcast_chat_ids = parse_broadcast_chat_ids(value)
+        raw_corp = self.wecom_corp_id
+        raw_agent = self.wecom_agent_id
+        raw_secret = self.wecom_secret
+        raw_users = self.wecom_to_users
+        raw_proxy = self.wecom_proxy_url
+        errors: list[str] = []
+        corp, err = parse_wecom_corp_id(raw_corp)
+        if err:
+            errors.append(err)
+        agent, err = parse_wecom_agent_id(raw_agent)
+        if err:
+            errors.append(err)
+        secret, err = parse_wecom_secret(raw_secret)
+        if err:
+            errors.append(err)
+        users, err = parse_wecom_to_users(raw_users)
+        if err:
+            errors.append(err)
+        proxy, proxy_valid, proxy_custom, err = parse_wecom_proxy_url(raw_proxy)
+        if err:
+            errors.append(err)
+        if not proxy_valid:
+            proxy = ""
+        if err:
+            proxy_custom = False
+        self.wecom_corp_id = corp
+        self.wecom_agent_id = agent
+        self.wecom_secret = secret
+        self.wecom_to_users = users
+        self.wecom_proxy_url = proxy
+        self._wecom_errors = tuple(errors)
+        self._wecom_proxy_custom = bool(proxy_custom)
+        self._wecom_any_input = bool(
+            (isinstance(raw_corp, str) and raw_corp != "")
+            or (raw_agent not in (None, ""))
+            or (isinstance(raw_secret, str) and raw_secret != "")
+            or (isinstance(raw_users, str) and raw_users != "")
+            or (isinstance(raw_users, (list, tuple)) and len(raw_users) > 0)
+            or (isinstance(raw_proxy, str) and raw_proxy != "")
+        )
+
+    @property
+    def wecom_configured(self) -> bool:
+        return bool(
+            self.wecom_corp_id
+            and self.wecom_agent_id is not None
+            and self.wecom_secret
+            and self.wecom_to_users
+            and not self._wecom_errors
+            and self.wecom_proxy_url
+        )
+
+    @property
+    def wecom_partially_configured(self) -> bool:
+        return (not self.wecom_configured) and bool(self._wecom_any_input or self._wecom_errors)
+
+    @property
+    def wecom_config_error(self) -> str:
+        if self._wecom_errors:
+            return self._wecom_errors[0]
+        if self.wecom_configured:
+            return ""
+        missing = []
+        if not self.wecom_corp_id:
+            missing.append("corp_missing")
+        if self.wecom_agent_id is None:
+            missing.append("agent_missing")
+        if not self.wecom_secret:
+            missing.append("secret_missing")
+        if not self.wecom_to_users:
+            missing.append("users_missing")
+        return missing[0] if missing else "config_incomplete"
+
+    @property
+    def wecom_proxy_custom(self) -> bool:
+        return bool(self._wecom_proxy_custom)
 
     @property
     def webhook_token_configured(self) -> bool:
@@ -230,6 +457,11 @@ def load_settings(env_file: str | os.PathLike[str] | None = None, *, seed_dotenv
         broadcast_prefer_product_photo=_env_bool("BROADCAST_PREFER_PRODUCT_PHOTO", False),
         watch_broadcast_enabled=_env_bool("WATCH_BROADCAST_ENABLED", False),
         dairy_import_only=_env_bool_or_none("DAIRY_IMPORT_ONLY"),
+        wecom_corp_id=os.environ.get("WECOM_CORP_ID", ""),
+        wecom_agent_id=os.environ.get("WECOM_AGENT_ID", ""),
+        wecom_secret=os.environ.get("WECOM_SECRET", ""),
+        wecom_to_users=os.environ.get("WECOM_TO_USERS", ""),
+        wecom_proxy_url=os.environ.get("WECOM_PROXY_URL", ""),
         xb_host=os.environ.get("XB_HOST", "new.xianbao.fun").strip() or "new.xianbao.fun",
         xb_interval=max(5, _env_int("XB_INTERVAL", 5)),
         xb_clients=os.environ.get("XB_CLIENTS", "").strip(),
@@ -358,7 +590,7 @@ class RuleSet:
     repurchase_days: dict[str, int] = field(default_factory=dict)
     # v1.1.4: one-time per-category cold-start common-sense baselines (auto retire at local 3 days)
     cold_start_baselines: dict[str, float] = field(default_factory=dict)
-    # v1.1.8: pure milk / yogurt strict original-import-only mode (default off; NAS rules enable true)
+    # v1.1.8: pure milk / yogurt strict original-import-only mode (default off; production rules may enable true)
     dairy_import_only: bool = False
     dairy_keywords: list[str] = field(default_factory=list)
     dairy_domestic_brands: list[str] = field(default_factory=list)

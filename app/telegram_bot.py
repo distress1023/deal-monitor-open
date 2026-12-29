@@ -197,12 +197,12 @@ BOT_COMMANDS: list[dict[str, str]] = [
 ]
 
 HELP_TEXT = (
-    "💡 <b>deal-monitor 使用帮助（v1.1.8）</b>\n\n"
+    "💡 <b>deal-monitor 使用帮助（v1.1.9）</b>\n\n"
     "<b>【日常逛车】</b>\n"
     "<b>最近 [条数]</b>（<code>/recent 5</code>）：查看最新入站好价，默认 5 条、最多 10 条。\n"
     "<b>热榜 [今日|3小时]</b>（<code>/hot</code>）：线报酷公开热榜，默认 1 小时榜，可切今日或 3 小时榜。\n"
     "<b>搜 关键词</b>（<code>/search 咖啡豆</code>）：搜索线报酷本站线报（前 10 条，不含独立值得买流）。\n"
-    "<b>关注 关键词 [上限价]</b>（<code>/watch 咖啡豆 50</code>）：新增/更新随手关注；建词静默同步历史不刷旧帖，此后新好价实时提醒（默认仅私聊，可一键取消关注；仅在 <code>WATCH_BROADCAST_ENABLED=true</code> 时同步公开群正文，不含关注词/上限价/取消按钮）。\n"
+    "<b>关注 关键词 [上限价]</b>（<code>/watch 咖啡豆 50</code>）：新增/更新随手关注；建词静默同步历史不刷旧帖，此后新好价实时提醒（默认仅私聊，可一键取消关注；仅在 <code>WATCH_BROADCAST_ENABLED=true</code> 时同步公开群正文与企业微信公开关注卡，不含关注词/上限价/取消按钮）。\n"
     "<b>关注列表</b>（<code>/watches</code>）：查看正在盯的关键词、上限价与累计提醒次数。\n"
     "<b>取消关注 关键词|编号</b>（<code>/unwatch 咖啡豆</code>）：移除指定关注词。\n"
     "<b>红包 / 外卖券</b>（<code>/coupon</code>）：美团/饿了么/滴滴/酒店等长期红包与外卖券直达。\n"
@@ -395,6 +395,7 @@ def format_status_message(
     daily_llm_cap: int = 600,
     observability: dict[str, Any] | None = None,
     rules_warning: str | None = None,
+    wecom_status: dict[str, Any] | None = None,
 ) -> str:
     mode_text = "干跑采样（完成解析/算价/入账，不发商品推送）" if dry_run else "实时响铃推送"
     db_text = f"正常（{(journal_mode or 'wal').upper()}）" if db_ok else "异常"
@@ -446,6 +447,22 @@ def format_status_message(
             f"最近商品送达时间：{product_text}",
             f"SQLite：{db_text}",
     ])
+    if wecom_status is not None:
+        st = wecom_status or {}
+        if st.get("configured"):
+            conf_text = "已配置"
+        elif st.get("partially_configured"):
+            conf_text = "半配置/配置无效"
+        else:
+            conf_text = "未配置"
+        ready_text = "就绪" if st.get("ready") else "未就绪"
+        allowed_text = "允许发送" if st.get("allowed") else "不发送"
+        proxy_text = "自定义反代" if st.get("custom_proxy") else "官方直连"
+        reason_text = _escape(str(st.get("reason") or ""))
+        lines.append(
+            f"企业微信自建应用：{conf_text}｜{ready_text}｜{allowed_text}｜"
+            f"收件 <b>{int(st.get('recipients', 0) or 0)}</b> 人｜{proxy_text}｜原因 <code>{reason_text}</code>"
+        )
     return "\n".join(lines)
 
 
@@ -847,6 +864,7 @@ class TelegramBot:
         deepseek_client: Any = None,
         rules: Any = None,
         rules_warning: str | None = None,
+        wecom_status: dict[str, Any] | None = None,
     ) -> None:
         self._token = token
         self._allowed_chat_id = int(allowed_chat_id)
@@ -872,6 +890,7 @@ class TelegramBot:
         self._owns_xianbao_public = False
         self._rules = rules
         self._rules_warning = rules_warning
+        self._wecom_status = dict(wecom_status) if isinstance(wecom_status, dict) else wecom_status
         self.last_message_id: int | None = None
         self._bot_username: str | None = None
         self._bot_username_checked = False
@@ -893,8 +912,8 @@ class TelegramBot:
     @property
     def startup_text(self) -> str:
         if self._dry_run:
-            return "✅ deal-monitor v1.1.8 已启动（实时监控 · 干跑采样模式）"
-        return "✅ deal-monitor v1.1.8 已启动（实时响铃推送模式）"
+            return "✅ deal-monitor v1.1.9 已启动（实时监控 · 干跑采样模式）"
+        return "✅ deal-monitor v1.1.9 已启动（实时响铃推送模式）"
 
     # ------------------------------------------------------------------ public
     async def start(self) -> None:
@@ -1389,6 +1408,7 @@ class TelegramBot:
             daily_llm_cap=self._daily_llm_cap,
             observability=observability,
             rules_warning=self._rules_warning,
+            wecom_status=self._wecom_status,
         )
         await self.send_message(text)
 

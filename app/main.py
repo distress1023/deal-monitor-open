@@ -83,6 +83,16 @@ from app.watches import (
     record_watch_seen_for_deal,
     watch_poll_loop,
 )
+from app.wecom import (
+    RedactingFormatter,
+    WECOM_PRODUCT_KINDS,
+    WeComClient,
+    build_wecom_product_notification,
+    register_wecom_secret,
+    watch_outlet_context,
+    wecom_allowed_to_send,
+    wecom_status,
+)
 from app.xianbao_public import XianbaoPublicClient, extract_xianbao_article_id
 
 logger = logging.getLogger("deal_monitor")
@@ -104,7 +114,7 @@ def setup_logging(log_dir: str | Path) -> None:
     """RotatingFileHandler app.log (10MB x 3) + stdout; redact noisy HTTP clients."""
     directory = Path(log_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    formatter = logging.Formatter(LOG_FORMAT)
+    formatter = RedactingFormatter(LOG_FORMAT)
 
     file_handler = RotatingFileHandler(
         directory / "app.log",
@@ -831,6 +841,43 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 "ttl_seconds": 7200,
             })
 
+    # v1.1.9 WeCom self-built app outbound accompaniment (product cards only).
+    # All public link/image checks happen outside the commit transaction.
+    wecom_notification: dict[str, Any] | None = None
+    wecom_cancel_reason: str | None = None
+    wecom_client = getattr(app.state, "wecom_client", None)
+    if notification is not None:
+        notification_kind = str(notification.get("kind") or "")
+        if card_snapshot is not None and notification_kind in WECOM_PRODUCT_KINDS:
+            if wecom_allowed_to_send(runtime, wecom_client) and runtime.tg_enabled:
+                try:
+                    trusted_product_image = None
+                    if webhook_image is None and media is not None:
+                        ref = getattr(media, "ref", None)
+                        if ref is not None and str(getattr(ref, "source", "") or "") == "smzdm":
+                            candidate = getattr(media, "product_image", None)
+                            if candidate is not None:
+                                trusted_product_image = candidate
+                    source_article_id = None
+                    if deal.url:
+                        source_article_id = extract_xianbao_article_id(deal.url)
+                    wecom_notification = build_wecom_product_notification(
+                        card_snapshot,
+                        runtime,
+                        kind=notification_kind,
+                        trusted_product_image=trusted_product_image,
+                        source_article_id=source_article_id,
+                    )
+                except Exception:
+                    logger.warning("企业微信商品卡构建失败 event_id=%s（已跳过，不影响 TG）", event_id)
+                    wecom_notification = None
+                if wecom_notification is None:
+                    wecom_cancel_reason = "wecom_card_unavailable"
+            else:
+                wecom_cancel_reason = "wecom_disabled"
+        elif wecom_client is not None:
+            wecom_cancel_reason = "wecom_kind_not_allowed"
+
     # v1.1.7 custom watches (all persisted inside commit_event_outcome's single transaction):
     #  - regular product card triggered => mark matching watches seen (never double-send);
     #  - dropped_non_target or analyzed without a regular push notification => direct watch alerts.
@@ -856,6 +903,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             "owner_chat_id": runtime.tg_allowed_chat_id,
             "broadcast_chat_ids": watch_broadcast_ids,
             "watch_broadcast_enabled": bool(runtime.watch_broadcast_enabled),
+            "wecom_context": watch_outlet_context(runtime, wecom_client),
             "now": finished_at,
         }
 
@@ -870,6 +918,8 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             now=finished_at,
             notification=notification,
             broadcast_notifications=broadcast_notifications or None,
+            wecom_notification=wecom_notification,
+            wecom_cancel_reason=wecom_cancel_reason,
             card_snapshot=card_snapshot,
             llm_json=outcome.llm_json or llm_json,
             llm_model=llm_model,
@@ -919,6 +969,19 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 "群广播入队 event_id=%s count=%s（脱敏卡片/仅第1排按钮/2小时有效）",
                 event_id,
                 commit_result.get("broadcast_queue_count"),
+            )
+        if commit_result.get("wecom_queue_id"):
+            logger.info(
+                "企业微信通知入队 id=%s event_id=%s kind=%s（仅公开字段/接口受理不代表已读）",
+                commit_result.get("wecom_queue_id"),
+                event_id,
+                (wecom_notification or {}).get("kind"),
+            )
+        elif wecom_notification is not None:
+            logger.info(
+                "企业微信通知未入队 event_id=%s queue_status=%s（父任务未更新或已取消）",
+                event_id,
+                queue_status,
             )
     logger.info(
         "事件处理完成 event_id=%s decision=%s source=%s | title=%s | reason=%s",
@@ -1028,7 +1091,20 @@ async def lifespan(app: FastAPI):
         xianbao_public = XianbaoPublicClient()
     app.state.xianbao_public = xianbao_public
 
-    logger.info("deal-monitor v1.1.8 启动（version=%s）", __version__)
+    register_wecom_secret(settings.wecom_secret)
+    injected_wecom = getattr(app.state, "injected_wecom_client", _AUTO)
+    if injected_wecom is _AUTO:
+        existing_wecom = getattr(app.state, "wecom_client", _AUTO)
+        if existing_wecom is not _AUTO and existing_wecom is not None:
+            wecom_client = existing_wecom
+        else:
+            wecom_client = WeComClient.from_settings(settings)
+    else:
+        wecom_client = injected_wecom
+    app.state.wecom_client = wecom_client
+    wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
+
+    logger.info("deal-monitor v1.1.9 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -1057,6 +1133,33 @@ async def lifespan(app: FastAPI):
             logger.info("关注提醒群广播：WATCH_BROADCAST_ENABLED=true 但未配置 TG_BROADCAST_CHAT_IDS，仅私聊")
     else:
         logger.info("关注提醒群广播：未启用（默认仅私聊；如需同步发群请在 .env 设置 WATCH_BROADCAST_ENABLED=true）")
+    if wecom_summary["configured"] and wecom_summary["ready"]:
+        if settings.dry_run:
+            logger.info(
+                "企业微信自建应用通知：已配置但 DRY_RUN=true（不取令牌/不发送/不新增待发任务；收件人数=%d；自定义反代=%s）",
+                wecom_summary["recipients"], wecom_summary["custom_proxy"],
+            )
+        elif not settings.tg_enabled:
+            logger.warning(
+                "企业微信自建应用通知：已配置但缺少有效 TG 私聊配置，不产生新的企业微信任务（收件人数=%d；自定义反代=%s）",
+                wecom_summary["recipients"], wecom_summary["custom_proxy"],
+            )
+        else:
+            logger.info(
+                "企业微信自建应用通知：已就绪并允许发送（收件人数=%d；自定义反代=%s；接口受理不代表微信端已读/送达）",
+                wecom_summary["recipients"], wecom_summary["custom_proxy"],
+            )
+    elif wecom_summary["partially_configured"]:
+        logger.warning(
+            "企业微信自建应用通知：未启用（配置不完整或非法：%s）",
+            wecom_summary["reason"],
+        )
+    else:
+        logger.info("企业微信自建应用通知：未配置（默认关闭；示例配置留空）")
+    if not settings.tg_enabled:
+        logger.warning(
+            "缺少有效 TG 私聊配置（TG_BOT_TOKEN / TG_ALLOWED_CHAT_ID），不产生新的企业微信任务"
+        )
     logger.info(
         "规则：%s（黑名单 %d / 白名单 %d / 门禁词 %d / 纸品白名单品牌 %d / 洗护国产拦截 %d）",
         rules_used,
@@ -1118,6 +1221,7 @@ async def lifespan(app: FastAPI):
                 deepseek=deepseek,
                 rules=rules,
                 rules_warning=rules_warning,
+                wecom_status=wecom_summary,
             )
             monitor.sender = bot
             await bot.start()
@@ -1152,6 +1256,8 @@ async def lifespan(app: FastAPI):
         broadcast_chat_ids=settings.tg_broadcast_chat_ids,
         owner_chat_id=settings.tg_allowed_chat_id,
         watch_broadcast_enabled=settings.watch_broadcast_enabled,
+        wecom_client=wecom_client,
+        wecom_settings=settings,
     )
     app.state.dispatcher = dispatcher
     app.state.card_delivery = card_delivery
@@ -1168,6 +1274,17 @@ async def lifespan(app: FastAPI):
             logger.info("启动核验：已取消 %d 条已移除群目标或关闭关注群播的旧广播任务", cancelled_broadcasts)
     except Exception:
         logger.debug("启动核验旧群广播任务失败（已忽略）", exc_info=True)
+    try:
+        cancelled_wecom = await asyncio.to_thread(
+            dispatcher.cleanup_wecom_pending, int(time.time())
+        )
+        if cancelled_wecom:
+            logger.info(
+                "启动核验：已取消 %d 条企业微信旧任务（关闭/干跑/目标移除/绑定变更）",
+                cancelled_wecom,
+            )
+    except Exception:
+        logger.debug("启动核验企业微信旧任务失败（已忽略）", exc_info=True)
 
     cleanup_task = asyncio.create_task(
         cleanup_loop(
@@ -1188,6 +1305,7 @@ async def lifespan(app: FastAPI):
             owner_chat_id=settings.tg_allowed_chat_id,
             broadcast_chat_ids=settings.tg_broadcast_chat_ids,
             watch_broadcast_enabled=settings.watch_broadcast_enabled,
+            wecom_context=watch_outlet_context(settings, wecom_client),
             interval_seconds=settings.watch_poll_interval_seconds,
             dispatcher=dispatcher,
         ),
@@ -1238,6 +1356,7 @@ async def lifespan(app: FastAPI):
         await _maybe_close(xianbao_client)
         await _maybe_close(xianbao_public)
         await _maybe_close(media_fetcher)
+        await _maybe_close(wecom_client)
         logger.info("deal-monitor 已停止")
 
 
@@ -1252,17 +1371,20 @@ def create_app(
     media_fetcher: Any = _AUTO,
     xianbao_public: Any = _AUTO,
     xianbao_public_client: Any = _AUTO,
+    wecom_client: Any = _AUTO,
 ) -> FastAPI:
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.8: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> same-product price memory & SMZDM steps reprice -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, purchase-time monthly reference report, region/user hardening",
+        description="v1.1.9: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (news/textcard) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
+    register_wecom_secret(getattr(app.state.settings, "wecom_secret", ""))
     app.state.injected_deepseek = deepseek_client
     app.state.injected_xianbao = xianbao_client
     app.state.injected_media_fetcher = media_fetcher
+    app.state.injected_wecom_client = wecom_client
     app.state.injected_xianbao_public = (
         xianbao_public if xianbao_public is not _AUTO else xianbao_public_client
     )
@@ -1344,6 +1466,9 @@ def create_app(
                 "owner_chat_id": runtime.tg_allowed_chat_id,
                 "broadcast_chat_ids": webhook_watch_broadcast_ids,
                 "watch_broadcast_enabled": bool(runtime.watch_broadcast_enabled),
+                "wecom_context": watch_outlet_context(
+                    runtime, getattr(request.app.state, "wecom_client", None)
+                ),
                 "now": now,
             },
         )
@@ -1433,6 +1558,10 @@ def create_app(
                 "configured": runtime.tg_enabled,
                 "bot_started": getattr(request.app.state, "bot", None) is not None,
             },
+            "wecom": wecom_status(
+                runtime,
+                client_available=getattr(request.app.state, "wecom_client", None) is not None,
+            ),
             "llm": {
                 "configured": deepseek is not None,
                 "model": runtime.deepseek_model,

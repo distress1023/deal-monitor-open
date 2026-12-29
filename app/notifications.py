@@ -14,6 +14,7 @@ from app.benchmark import BenchmarkSnapshot
 from app.calculator import PROCESSED_MEAT_RISK_FLAG, CalcResult
 from app.db import (
     cancel_removed_broadcasts,
+    cancel_wecom_notification,
     claim_due_notification,
     connect,
     expire_notifications,
@@ -24,7 +25,24 @@ from app.db import (
     mark_notification_invalid,
     mark_notification_retry,
     mark_notification_sent,
+    mark_wecom_notification_retry,
+    mark_wecom_notification_sent,
+    mark_wecom_notification_terminal,
     requeue_stale_claims,
+)
+from app.wecom import (
+    WECOM_MAX_UNKNOWN_RETRIES,
+    WECOM_PRODUCT_QUEUE_KINDS,
+    WECOM_QUEUE_KINDS,
+    WECOM_RETRY_DELAYS,
+    WECOM_WATCH_KIND,
+    intersect_recipients,
+    parse_wecom_queue_meta,
+    register_wecom_secret,
+    validate_wecom_meta,
+    wecom_allowed_to_send,
+    wecom_binding_fingerprint,
+    wecom_status,
 )
 from app.xianbao_public import (
     article_id_from_record,
@@ -126,6 +144,29 @@ def is_broadcast_queue_item(item: Any) -> bool:
     if item.get("broadcast"):
         return True
     return str(item.get("kind") or "").strip().lower().startswith("broadcast:")
+
+
+def is_wecom_queue_item(item: Any) -> bool:
+    """Exact WeCom kind allowlist (unknown wecom:% subtypes are rejected)."""
+    if not isinstance(item, dict):
+        return False
+    kind = str(item.get("kind") or "").strip().lower()
+    return kind in WECOM_QUEUE_KINDS
+
+
+def _is_wecom_channel_item(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    kind = str(item.get("kind") or "").strip().lower()
+    return kind == "wecom" or kind.startswith("wecom:")
+
+
+def _is_unknown_channel_item(item: Any) -> bool:
+    kind = str((item or {}).get("kind") or "").strip().lower() if isinstance(item, dict) else ""
+    if ":" not in kind:
+        return False
+    prefix = kind.split(":", 1)[0]
+    return prefix not in {"broadcast", "wecom"}
 
 
 def _safe_int(value: Any) -> int | None:
@@ -609,6 +650,11 @@ class NotificationDispatcher:
         owner_chat_id: int | None = None,
         max_broadcasts_per_tick: int = 5,
         watch_broadcast_enabled: bool = True,
+        wecom_client: Any = None,
+        wecom_settings: Any = None,
+        wecom_config: Any = None,
+        settings: Any = None,
+        max_wecom_per_tick: int = 5,
     ) -> None:
         self.db_path = db_path
         self.sender = sender
@@ -629,14 +675,34 @@ class NotificationDispatcher:
         self.watch_broadcast_enabled = bool(watch_broadcast_enabled)
         self.owner_chat_id = int(owner_chat_id) if owner_chat_id is not None else None
         self.max_broadcasts_per_tick = max(1, int(max_broadcasts_per_tick))
+        config = wecom_settings if wecom_settings is not None else (
+            settings if settings is not None else wecom_config
+        )
+        self.wecom_client = wecom_client
+        self.wecom_settings = config
+        self.max_wecom_per_tick = max(1, int(max_wecom_per_tick))
+        if config is not None:
+            register_wecom_secret(getattr(config, "wecom_secret", ""))
         self._wake_event = asyncio.Event()
+        self._wecom_wake_event = asyncio.Event()
 
     def wake(self) -> None:
         self._wake_event.set()
+        self._wecom_wake_event.set()
 
     def _delay_for(self, retry_count: int) -> int:
         idx = max(0, min(retry_count - 1, len(self.retry_delays) - 1))
         return self.retry_delays[idx]
+
+    def _wecom_delay_for(self, retry_count: int) -> int:
+        idx = max(0, min(retry_count - 1, len(WECOM_RETRY_DELAYS) - 1))
+        return int(WECOM_RETRY_DELAYS[idx])
+
+    def _wecom_watch_enabled(self) -> bool:
+        cfg = self.wecom_settings
+        if cfg is not None and hasattr(cfg, "watch_broadcast_enabled"):
+            return bool(self.watch_broadcast_enabled and getattr(cfg, "watch_broadcast_enabled"))
+        return bool(self.watch_broadcast_enabled)
 
     def _queue_xianbao_article_id(self, item: dict[str, Any]) -> str | None:
         """Trusted xianbao site article ID only: stored field, snapshot, or xianbao links."""
@@ -719,7 +785,7 @@ class NotificationDispatcher:
     def _watch_queue_invalid(self, item: dict[str, Any]) -> str | None:
         """Before sending a watch row, re-check watch exists/ready/version/current max price."""
         kind = str(item.get("kind") or "").strip().lower()
-        if kind not in {"watch_alert", "broadcast:watch_alert"}:
+        if kind not in {"watch_alert", "broadcast:watch_alert", WECOM_WATCH_KIND}:
             return None
         watch_id = _safe_int(item.get("watch_id"))
         if not watch_id:
@@ -773,25 +839,140 @@ class NotificationDispatcher:
         except Exception:
             logger.debug("群迁移私聊提示发送失败（已忽略）", exc_info=True)
 
-    async def process_due(self, now: int | None = None) -> list[str]:
-        """Process expired entries and due pending sends. Returns action log strings."""
-        current = int(time.time() if now is None else now)
-        actions: list[str] = []
-        expired = expire_notifications(self.db_path, current)
-        if expired:
-            actions.append(f"expired:{expired}")
-        recovered = requeue_stale_claims(self.db_path, current, self.claim_timeout_seconds)
-        if recovered:
-            actions.append(f"recovered:{recovered}")
-        if self.broadcast_chat_ids is not None:
-            cancelled = cancel_removed_broadcasts(
-                self.db_path,
-                self.broadcast_chat_ids,
-                current,
-                watch_broadcast_enabled=self.watch_broadcast_enabled,
+    def cleanup_wecom_pending(self, now: int | None = None) -> int:
+        """Cancel pending/sending WeCom rows when disabled, dry-run or target removed."""
+        _ = now
+        cfg = self.wecom_settings
+        with closing(connect(self.db_path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, status, kind, reply_markup_json
+                FROM notify_queue
+                WHERE kind LIKE 'wecom:%' AND status IN ('pending', 'sending')
+                """
+            ).fetchall()
+        if not rows:
+            return 0
+        disabled_reason: str | None = None
+        if cfg is None:
+            disabled_reason = "wecom_disabled"
+        elif bool(getattr(cfg, "dry_run", True)):
+            disabled_reason = "wecom_dry_run"
+        elif not bool(getattr(cfg, "wecom_configured", False)):
+            disabled_reason = "wecom_disabled"
+        current_binding = ""
+        current_users: tuple[str, ...] = ()
+        if cfg is not None and bool(getattr(cfg, "wecom_configured", False)):
+            current_binding = wecom_binding_fingerprint(
+                getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
             )
-            if cancelled:
-                actions.append(f"cancelled:{cancelled}")
+            current_users = tuple(getattr(cfg, "wecom_to_users", ()) or ())
+        cancelled = 0
+        for row in rows:
+            rid = int(row["id"])
+            kind = str(row["kind"] or "").strip().lower()
+            reason: str | None = None
+            if disabled_reason:
+                reason = disabled_reason
+            elif not is_wecom_queue_item({"kind": kind}):
+                reason = "wecom_unknown_kind"
+            elif kind == WECOM_WATCH_KIND and not self._wecom_watch_enabled():
+                reason = "watch_broadcast_disabled"
+            else:
+                meta = parse_wecom_queue_meta(row["reply_markup_json"])
+                if meta is None:
+                    reason = "wecom_invalid_payload"
+                elif str(meta.get("binding") or "") != current_binding:
+                    reason = "wecom_binding_changed"
+                elif not intersect_recipients(meta.get("to_users"), current_users):
+                    reason = "wecom_recipients_removed"
+            if reason and cancel_wecom_notification(self.db_path, rid, reason=reason):
+                cancelled += 1
+        return cancelled
+
+    def _wecom_row_state_reason(
+        self,
+        item_id: int,
+        expected_version: int,
+        expected_claimed_at: int,
+        current: int,
+    ) -> str | None:
+        with closing(connect(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT status, version, claimed_at, expires_at FROM notify_queue WHERE id = ?",
+                (int(item_id),),
+            ).fetchone()
+        if row is None:
+            return "wecom_state_changed"
+        if str(row["status"] or "") != "sending":
+            return "wecom_state_changed"
+        if int(row["version"] or 1) != int(expected_version):
+            return "wecom_state_changed"
+        if int(row["claimed_at"] or 0) != int(expected_claimed_at):
+            return "wecom_state_changed"
+        if int(row["expires_at"] or 0) <= int(current):
+            return "wecom_expired"
+        return None
+
+    def _wecom_recipient_list(self, meta: dict[str, Any]) -> list[str]:
+        cfg = self.wecom_settings
+        if cfg is None:
+            return []
+        return intersect_recipients(
+            meta.get("to_users"), tuple(getattr(cfg, "wecom_to_users", ()) or ())
+        )
+
+    def _wecom_pre_post_reason(
+        self,
+        item: dict[str, Any],
+        expected_version: int,
+        expected_claimed_at: int,
+        current: int,
+    ) -> str | None:
+        item_id = int(item["id"])
+        state = self._wecom_row_state_reason(
+            item_id, expected_version, expected_claimed_at, current
+        )
+        if state:
+            return state
+        cfg = self.wecom_settings
+        if cfg is None or not wecom_allowed_to_send(cfg, self.wecom_client):
+            return "wecom_dry_run" if bool(getattr(cfg, "dry_run", True)) else "wecom_disabled"
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind == WECOM_WATCH_KIND and not self._wecom_watch_enabled():
+            return "watch_broadcast_disabled"
+        if not is_wecom_queue_item(item):
+            return "wecom_unknown_kind"
+        if kind == WECOM_WATCH_KIND:
+            invalid = self._watch_queue_invalid(item)
+            if invalid:
+                return invalid
+        meta = parse_wecom_queue_meta(item.get("reply_markup_json"))
+        if meta is None:
+            return "wecom_invalid_payload"
+        binding = wecom_binding_fingerprint(
+            getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
+        )
+        if str(meta.get("binding") or "") != binding:
+            return "wecom_binding_changed"
+        if not self._wecom_recipient_list(meta):
+            return "wecom_recipients_removed"
+        return None
+
+    def _safe_wecom_reason(self, reason: Any, fallback: str) -> str:
+        text = str(reason or "").strip()
+        if text and re.fullmatch(
+            r"(?:wecom|watch|baseline|price|over_max|unknown)_[a-z0-9_]+"
+            r"(?::(?:[a-z0-9_]+|-?[0-9]+(?:/[0-9]+)?)){0,2}",
+            text,
+        ):
+            return text[:120]
+        if text and re.fullmatch(r"[a-z][a-z0-9_]{0,40}", text):
+            return text
+        return fallback
+
+    async def _process_tg_due(self, current: int) -> list[str]:
+        actions: list[str] = []
         if self.sender is None:
             return actions
         broadcasts_processed = 0
@@ -800,14 +981,20 @@ class NotificationDispatcher:
                 # Private cards are ordered first; cap slow group attempts per tick.
                 break
             item_id = int(queued["id"])
-            # Atomic claim + latest-row re-read (never render stale pre-fetched content).
-            claimed = claim_due_notification(self.db_path, item_id, current)
+            claimed = claim_due_notification(self.db_path, item_id, current, channel="tg")
             if claimed is None:
                 continue
             item = claimed
             kind = str(item.get("kind") or "").strip().lower()
             if is_broadcast_queue_item(item):
                 broadcasts_processed += 1
+            # Channel separation is strict: never route WeCom or unknown prefixed
+            # channels through CardDeliveryService / TG sender / TG classifier.
+            if _is_wecom_channel_item(item) or _is_unknown_channel_item(item):
+                mark_notification_failed(self.db_path, item_id, "cancelled", "unknown_channel")
+                actions.append(f"cancelled:{item_id}")
+                logger.warning("通知渠道未知或不匹配（队列 #%s），已拒发", item_id)
+                continue
             if kind == "broadcast:watch_alert" and not self.watch_broadcast_enabled:
                 mark_notification_failed(self.db_path, item_id, "cancelled", "watch_broadcast_disabled")
                 actions.append(f"cancelled:{item_id}")
@@ -831,14 +1018,12 @@ class NotificationDispatcher:
                     actions.append(f"cancelled:{item_id}")
                     logger.info("关注提醒复核未通过（队列 #%s，%s），已取消发送", item_id, invalid_reason)
                     continue
-                # Watch alerts always verify trusted xianbao consensus, including elapsed == 0.
                 if await self._consensus_invalid(item):
                     mark_notification_invalid(self.db_path, item_id)
                     actions.append(f"expired_invalid:{item_id}")
                     logger.info("关注提醒（队列 #%s）社区共识已失效/售罄，已放弃发送", item_id)
                     continue
             elif await self._abandon_if_delayed_invalid(item, current):
-                # Delayed >15min non-watch retries: check consensus before sending.
                 mark_notification_invalid(self.db_path, item_id)
                 actions.append(f"expired_invalid:{item_id}")
                 logger.info("延迟通知（队列 #%s）社区共识已失效/售罄，已放弃发送", item_id)
@@ -938,7 +1123,6 @@ class NotificationDispatcher:
             delay = self._delay_for(retry_count)
             reason = f"{status}:{desc}"[:1000]
             if current + delay >= int(item["expires_at"]):
-                # Retry would land after expiry: drop now, release placeholder, no stale resend.
                 mark_notification_expired(self.db_path, item_id, reason)
                 actions.append(f"expired:{item_id}")
                 logger.warning("通知发送失败且重试将过期（队列 #%s），已标记过期丢弃", item_id)
@@ -947,16 +1131,231 @@ class NotificationDispatcher:
             actions.append(f"retry:{item_id}:{delay}")
             logger.warning(
                 "通知发送失败（队列 #%s，第 %d 次），%d 秒后重试（过期即丢弃）",
-                item_id,
-                retry_count,
-                delay,
+                item_id, retry_count, delay,
             )
         return actions
 
-    async def run(self) -> None:
+    async def _process_wecom_due(self, current: int) -> list[str]:
+        actions: list[str] = []
+        cfg = self.wecom_settings
+        if self.wecom_client is None or cfg is None:
+            return actions
+        if not wecom_allowed_to_send(cfg, self.wecom_client):
+            return actions
+        processed = 0
+        due = fetch_due_notifications(
+            self.db_path, current, limit=self.max_wecom_per_tick, channel="wecom"
+        )
+        for queued in due:
+            if processed >= self.max_wecom_per_tick:
+                break
+            item_id = int(queued["id"])
+            claimed = claim_due_notification(self.db_path, item_id, current, channel="wecom")
+            if claimed is None:
+                continue
+            processed += 1
+            item = claimed
+            expected_version = _safe_int(item.get("version")) or 1
+            expected_claimed_at = _safe_int(item.get("claimed_at")) or 0
+            kind = str(item.get("kind") or "").strip().lower()
+
+            def _strict_terminal(status: str, reason: str) -> bool:
+                return mark_wecom_notification_terminal(
+                    self.db_path, item_id, status, reason,
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                )
+
+            if not is_wecom_queue_item(item):
+                _strict_terminal("cancelled", "wecom_unknown_kind")
+                actions.append(f"wecom_cancelled:{item_id}")
+                continue
+            if current >= int(item["expires_at"]):
+                _strict_terminal("expired", "wecom_expired")
+                actions.append(f"wecom_expired:{item_id}")
+                continue
+            if kind == WECOM_WATCH_KIND and not self._wecom_watch_enabled():
+                _strict_terminal("cancelled", "watch_broadcast_disabled")
+                actions.append(f"wecom_cancelled:{item_id}")
+                continue
+            if kind == WECOM_WATCH_KIND:
+                invalid_reason = self._watch_queue_invalid(item)
+                if invalid_reason:
+                    invalid_reason = self._safe_wecom_reason(invalid_reason, "wecom_invalid_watch")
+                    _strict_terminal("cancelled", invalid_reason)
+                    actions.append(f"wecom_cancelled:{item_id}")
+                    logger.info("WeCom 关注提醒复核未通过（队列 #%s，%s），已取消", item_id, invalid_reason)
+                    continue
+                if await self._consensus_invalid(item):
+                    _strict_terminal("expired_invalid", "wecom_consensus_invalid")
+                    actions.append(f"wecom_expired_invalid:{item_id}")
+                    logger.info("WeCom 关注提醒（队列 #%s）社区共识已失效，已放弃发送", item_id)
+                    continue
+            elif await self._abandon_if_delayed_invalid(item, current):
+                _strict_terminal("expired_invalid", "wecom_consensus_invalid")
+                actions.append(f"wecom_expired_invalid:{item_id}")
+                logger.info("WeCom 延迟通知（队列 #%s）社区共识已失效，已放弃发送", item_id)
+                continue
+            after_consensus = self._wecom_row_state_reason(
+                item_id, expected_version, expected_claimed_at, current
+            )
+            if after_consensus:
+                if after_consensus == "wecom_expired":
+                    _strict_terminal("expired", "wecom_expired")
+                    actions.append(f"wecom_expired:{item_id}")
+                continue
+            meta = parse_wecom_queue_meta(item.get("reply_markup_json"))
+            if meta is None:
+                _strict_terminal("cancelled", "wecom_invalid_payload")
+                actions.append(f"wecom_cancelled:{item_id}")
+                continue
+            binding = wecom_binding_fingerprint(
+                getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
+            )
+            if str(meta.get("binding") or "") != binding:
+                _strict_terminal("cancelled", "wecom_binding_changed")
+                actions.append(f"wecom_cancelled:{item_id}")
+                continue
+            active = self._wecom_recipient_list(meta)
+            if not active:
+                _strict_terminal("cancelled", "wecom_recipients_removed")
+                actions.append(f"wecom_cancelled:{item_id}")
+                continue
+
+            pre_post = lambda: self._wecom_pre_post_reason(
+                item, expected_version, expected_claimed_at, current
+            )
+            try:
+                result = await self.wecom_client.send_card(
+                    meta, recipients=active, pre_post_check=pre_post
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _strict_terminal("failed_permanent", "wecom_transport_failed")
+                actions.append(f"wecom_failed:{item_id}")
+                logger.warning("WeCom 发送异常（队列 #%s，原因=wecom_transport_failed）", item_id)
+                continue
+            if not isinstance(result, dict) or result.get("category") not in {
+                "ok", "permanent", "retry", "rate_limit", "ambiguous", "cancelled"
+            }:
+                _strict_terminal("failed_permanent", "wecom_invalid_response")
+                actions.append(f"wecom_failed:{item_id}")
+                logger.warning("WeCom 返回格式异常（队列 #%s，原因=wecom_invalid_response）", item_id)
+                continue
+            category = str(result.get("category") or "")
+            reason = self._safe_wecom_reason(result.get("reason"), "wecom_unknown")
+            if category == "ok":
+                accepted = int(_safe_int(result.get("accepted_count")) or 0)
+                rejected = int(_safe_int(result.get("rejected_count")) or 0)
+                note = reason if reason.startswith("wecom_partial:") else None
+                confirmed = mark_wecom_notification_sent(
+                    self.db_path, item_id, current,
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    note=note,
+                )
+                if confirmed:
+                    actions.append(f"wecom_sent:{item_id}")
+                    logger.info(
+                        "WeCom 队列 #%s 已被接口受理（accepted=%d total=%d）",
+                        item_id, accepted, accepted + rejected,
+                    )
+                else:
+                    actions.append(f"wecom_unconfirmed:{item_id}")
+                    logger.warning("WeCom 受理确认版本/领取标记不匹配（队列 #%s），未改写状态", item_id)
+                continue
+            if category == "cancelled":
+                status = "expired" if reason == "wecom_expired" else "cancelled"
+                confirmed = _strict_terminal(status, reason)
+                actions.append(
+                    (f"wecom_expired:{item_id}" if status == "expired" else f"wecom_cancelled:{item_id}")
+                    if confirmed else f"wecom_unconfirmed:{item_id}"
+                )
+                continue
+            if category == "permanent":
+                final_reason = reason if reason != "wecom_unknown" else "wecom_permanent"
+                _strict_terminal("failed_permanent", final_reason)
+                actions.append(f"wecom_failed:{item_id}")
+                logger.warning("WeCom 永久失败（队列 #%s，原因=%s）", item_id, final_reason)
+                continue
+            # retry / rate_limit / ambiguous (never immediately resend; same payload/type).
+            retry_count_before = int(item.get("retry_count") or 0)
+            unknown_code = _safe_int(result.get("unknown_code"))
+            if unknown_code is not None and retry_count_before >= WECOM_MAX_UNKNOWN_RETRIES:
+                final_reason = f"wecom_code:{unknown_code}"
+                _strict_terminal("failed_permanent", final_reason)
+                actions.append(f"wecom_failed:{item_id}")
+                logger.warning("WeCom 未知码重试耗尽（队列 #%s，原因=%s）", item_id, final_reason)
+                continue
+            new_retry = retry_count_before + 1
+            delay = self._wecom_delay_for(new_retry)
+            if category == "rate_limit":
+                retry_after = _safe_int(result.get("retry_after"))
+                if retry_after is not None:
+                    delay = max(delay, int(retry_after))
+            next_retry = current + delay
+            if next_retry >= int(item["expires_at"]):
+                _strict_terminal("expired", reason)
+                actions.append(f"wecom_expired:{item_id}")
+                logger.warning("WeCom 重试超过有效期（队列 #%s，原因=%s），已终止", item_id, reason)
+                continue
+            updated = mark_wecom_notification_retry(
+                self.db_path, item_id, new_retry, next_retry,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                last_error=reason,
+            )
+            if updated:
+                actions.append(f"wecom_retry:{item_id}:{delay}")
+                logger.warning(
+                    "WeCom 发送未成功（队列 #%s，第 %d 次，原因=%s），%d 秒后按原卡片重试",
+                    item_id, new_retry, reason, delay,
+                )
+            else:
+                actions.append(f"wecom_unconfirmed:{item_id}")
+        return actions
+
+    async def process_due(self, now: int | None = None) -> list[str]:
+        """Process expired entries and due pending sends. Returns action log strings."""
+        current = int(time.time() if now is None else now)
+        actions: list[str] = []
+        expired = expire_notifications(self.db_path, current)
+        if expired:
+            actions.append(f"expired:{expired}")
+        recovered = requeue_stale_claims(self.db_path, current, self.claim_timeout_seconds)
+        if recovered:
+            actions.append(f"recovered:{recovered}")
+        if self.broadcast_chat_ids is not None:
+            cancelled = cancel_removed_broadcasts(
+                self.db_path,
+                self.broadcast_chat_ids,
+                current,
+                watch_broadcast_enabled=self.watch_broadcast_enabled,
+            )
+            if cancelled:
+                actions.append(f"cancelled:{cancelled}")
+        wecom_cancelled = self.cleanup_wecom_pending(current)
+        if wecom_cancelled:
+            actions.append(f"wecom_cancelled:{wecom_cancelled}")
+        actions.extend(await self._process_tg_due(current))
+        actions.extend(await self._process_wecom_due(current))
+        return actions
+
+    async def _run_tg_loop(self) -> None:
         while True:
             try:
-                await self.process_due()
+                current = int(time.time())
+                _ = expire_notifications(self.db_path, current)
+                _ = requeue_stale_claims(self.db_path, current, self.claim_timeout_seconds)
+                if self.broadcast_chat_ids is not None:
+                    cancel_removed_broadcasts(
+                        self.db_path,
+                        self.broadcast_chat_ids,
+                        current,
+                        watch_broadcast_enabled=self.watch_broadcast_enabled,
+                    )
+                await self._process_tg_due(current)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -966,3 +1365,31 @@ class NotificationDispatcher:
                 await asyncio.wait_for(self._wake_event.wait(), timeout=self.poll_interval)
             except asyncio.TimeoutError:
                 pass
+
+    async def _run_wecom_loop(self) -> None:
+        while True:
+            try:
+                current = int(time.time())
+                self.cleanup_wecom_pending(current)
+                if self.wecom_client is not None and self.wecom_settings is not None:
+                    await self._process_wecom_due(current)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("企业微信通知队列任务异常（不影响其它渠道）")
+            self._wecom_wake_event.clear()
+            try:
+                await asyncio.wait_for(self._wecom_wake_event.wait(), timeout=self.poll_interval)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self) -> None:
+        tg_task = asyncio.create_task(self._run_tg_loop(), name="notify-dispatcher-tg")
+        wecom_task = asyncio.create_task(self._run_wecom_loop(), name="notify-dispatcher-wecom")
+        try:
+            await asyncio.gather(tg_task, wecom_task)
+        finally:
+            for task in (tg_task, wecom_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(tg_task, wecom_task, return_exceptions=True)

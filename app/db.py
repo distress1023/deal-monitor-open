@@ -26,6 +26,13 @@ from typing import Any
 from app.models import RawDeal
 from app.prefilter import PrefilterResult, find_dynamic_block
 
+WECOM_QUEUE_PREFIX = "wecom:"
+WECOM_PRODUCT_QUEUE_KINDS = frozenset(
+    {"wecom:hot", "wecom:normal", "wecom:price_drop", "wecom:spec_warning"}
+)
+WECOM_WATCH_QUEUE_KIND = "wecom:watch_alert"
+WECOM_QUEUE_KINDS = frozenset(WECOM_PRODUCT_QUEUE_KINDS | {WECOM_WATCH_QUEUE_KIND})
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS price_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1508,6 +1515,205 @@ def _sync_broadcast_rows_tx(
     return queue_ids
 
 
+def _parse_wecom_meta_json(reply_markup_json: Any) -> dict[str, Any] | None:
+    raw = reply_markup_json
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, dict):
+        return None
+    meta = raw.get("wecom")
+    if not isinstance(meta, dict):
+        return None
+    try:
+        from app.wecom import validate_wecom_meta
+    except Exception:
+        return None
+    return validate_wecom_meta(meta)
+
+
+def _intersect_wecom_users(old_users: Any, new_users: Any) -> list[str]:
+    new_keys = {
+        str(u).casefold() for u in (new_users or ()) if isinstance(u, str) and u
+    }
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in list(old_users or ()):
+        if not isinstance(raw, str) or not raw:
+            continue
+        key = raw.casefold()
+        if key in new_keys and key not in seen:
+            seen.add(key)
+            out.append(raw)
+    return out
+
+
+def _sync_wecom_row_tx(
+    conn: sqlite3.Connection,
+    *,
+    parent_queue_id: int,
+    event_id: int,
+    card_id: str | None,
+    wecom_notification: dict[str, Any] | None,
+    unit_price: float | None,
+    source_article_id: str | None,
+    now: int,
+    ttl_seconds: int = 7200,
+    cancel_reason: str | None = None,
+) -> int | None:
+    """Insert/replace/cancel the unsent WeCom child of a TG primary queue item."""
+    if not isinstance(wecom_notification, dict):
+        wecom_notification = None
+    existing = conn.execute(
+        """
+        SELECT id, status, kind, chat_id, reply_markup_json, version
+        FROM notify_queue
+        WHERE parent_queue_id = ? AND kind LIKE 'wecom:%'
+        ORDER BY id ASC
+        """,
+        (int(parent_queue_id),),
+    ).fetchall()
+    pending_rows = [row for row in existing if row["status"] == "pending"]
+    sending_rows = [row for row in existing if row["status"] == "sending"]
+    # Never overwrite an in-flight send, and never duplicate an already terminal child.
+    if sending_rows:
+        return None
+    if existing and not pending_rows:
+        return None
+    if len(pending_rows) > 1:
+        for extra in pending_rows[1:]:
+            conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = 'wecom_duplicate'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (int(extra["id"]),),
+            )
+
+    reason = str(cancel_reason or "wecom_unavailable")[:80]
+    if pending_rows:
+        active = pending_rows[0]
+        active_id = int(active["id"])
+        if wecom_notification is None:
+            conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (reason, active_id),
+            )
+            return None
+        kind = str(wecom_notification.get("kind") or "")
+        new_meta = _parse_wecom_meta_json(wecom_notification.get("reply_markup_json"))
+        if kind not in WECOM_PRODUCT_QUEUE_KINDS or new_meta is None:
+            conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = 'wecom_invalid_payload'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (active_id,),
+            )
+            return None
+        old_meta = _parse_wecom_meta_json(active["reply_markup_json"])
+        if old_meta is None:
+            conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = 'wecom_invalid_payload'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (active_id,),
+            )
+            return None
+        if str(old_meta.get("binding") or "") != str(new_meta.get("binding") or ""):
+            conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = 'wecom_binding_changed'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (active_id,),
+            )
+            return None
+        intersection = _intersect_wecom_users(
+            old_meta.get("to_users"), new_meta.get("to_users")
+        )
+        if not intersection:
+            conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = 'wecom_recipients_removed'
+                WHERE id = ? AND status = 'pending'
+                """,
+                (active_id,),
+            )
+            return None
+        new_meta = dict(new_meta)
+        new_meta["to_users"] = intersection
+        markup = json.dumps({"wecom": new_meta}, ensure_ascii=False)
+        expiry = int(now) + int(ttl_seconds)
+        cur = conn.execute(
+            """
+            UPDATE notify_queue
+            SET event_id = ?, card_id = ?, kind = ?, html_text = ?, reply_markup_json = ?,
+                unit_price = ?, expires_at = ?, version = COALESCE(version, 1) + 1,
+                retry_count = 0, next_retry_at = NULL, claimed_at = NULL, last_error = NULL,
+                source_article_id = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (
+                int(event_id), card_id, kind,
+                str(wecom_notification.get("html_text") or ""), markup,
+                unit_price, expiry,
+                source_article_id, active_id,
+            ),
+        )
+        return active_id if cur.rowcount else None
+
+    if wecom_notification is None:
+        return None
+    kind = str(wecom_notification.get("kind") or "")
+    new_meta = _parse_wecom_meta_json(wecom_notification.get("reply_markup_json"))
+    if kind not in WECOM_PRODUCT_QUEUE_KINDS or new_meta is None:
+        return None
+    expiry = int(now) + int(ttl_seconds)
+    cur = conn.execute(
+        """
+        INSERT INTO notify_queue (
+            event_id, chat_id, html_text, reply_markup_json, status,
+            retry_count, next_retry_at, expires_at, created_at,
+            kind, dedup_key, unit_price, card_id, version, parent_queue_id,
+            watch_id, watch_version, source, source_article_id
+        ) VALUES (?, 0, ?, ?, 'pending', 0, NULL, ?, ?, ?, NULL, ?, ?, 1, ?,
+                  NULL, NULL, NULL, ?)
+        """,
+        (
+            int(event_id),
+            str(wecom_notification.get("html_text") or ""),
+            json.dumps({"wecom": new_meta}, ensure_ascii=False),
+            expiry,
+            int(now),
+            kind,
+            unit_price,
+            card_id,
+            int(parent_queue_id),
+            source_article_id,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
 def commit_event_outcome(
     db_path: str | Path,
     *,
@@ -1517,6 +1723,8 @@ def commit_event_outcome(
     now: int,
     notification: dict[str, Any] | None = None,
     broadcast_notifications: list[dict[str, Any]] | None = None,
+    wecom_notification: dict[str, Any] | None = None,
+    wecom_cancel_reason: str | None = None,
     card_snapshot: dict[str, Any] | None = None,
     llm_json: str | None = None,
     llm_model: str | None = None,
@@ -1544,6 +1752,7 @@ def commit_event_outcome(
             queue_status: str | None = None
             queue_id: int | None = None
             broadcast_queue_ids: list[int] = []
+            wecom_queue_id: int | None = None
             watch_result: dict[str, Any] | None = None
             if persist_side_effects:
                 from app.pipeline import persist_analysis_side_effects
@@ -1603,6 +1812,21 @@ def commit_event_outcome(
                         broadcasts=broadcasts_for_tx,
                         now=int(now),
                     )
+                    wecom_queue_id = _sync_wecom_row_tx(
+                        conn,
+                        parent_queue_id=int(queue_id) if queue_id is not None else -1,
+                        event_id=int(event_id),
+                        card_id=bcast_card_id,
+                        wecom_notification=wecom_notification,
+                        unit_price=notification.get("unit_price"),
+                        source_article_id=(
+                            (wecom_notification or {}).get("source_article_id")
+                            if isinstance(wecom_notification, dict) else None
+                        ),
+                        now=int(now),
+                        ttl_seconds=int(notification.get("ttl_seconds") or 7200),
+                        cancel_reason=wecom_cancel_reason,
+                    )
             if watch_seen_for_deal:
                 from app.watches import record_watch_seen_for_deal
 
@@ -1647,6 +1871,7 @@ def commit_event_outcome(
                 "notification_id": queue_id,
                 "broadcast_queue_ids": broadcast_queue_ids,
                 "broadcast_queue_count": len(broadcast_queue_ids),
+                "wecom_queue_id": wecom_queue_id,
                 "reason": final_reason,
                 "watch_result": watch_result,
             }
@@ -1721,10 +1946,28 @@ def requeue_stale_claims(db_path: str | Path, now: int, timeout_seconds: int = 3
             raise
 
 
-def fetch_due_notifications(db_path: str | Path, now: int, limit: int = 10) -> list[dict[str, Any]]:
+def _queue_channel_clause(channel: str | None) -> str:
+    """SQL channel filter applied BEFORE LIMIT (independent TG / WeCom fetches)."""
+    text = str(channel or "all").strip().lower()
+    if text == "tg":
+        return "AND (kind IS NULL OR (kind != 'wecom' AND kind NOT LIKE 'wecom:%'))"
+    if text == "wecom":
+        return "AND (kind = 'wecom' OR kind LIKE 'wecom:%')"
+    return ""
+
+
+def fetch_due_notifications(
+    db_path: str | Path, now: int, limit: int = 10, *, channel: str = "tg"
+) -> list[dict[str, Any]]:
+    where_channel = _queue_channel_clause(channel)
+    order = (
+        "CASE WHEN kind LIKE 'broadcast:%' THEN 1 ELSE 0 END, id ASC"
+        if str(channel).strip().lower() == "tg"
+        else "id ASC"
+    )
     with closing(connect(db_path)) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, event_id, chat_id, html_text, reply_markup_json, status,
                    retry_count, next_retry_at, expires_at, created_at,
                    kind, dedup_key, unit_price, claimed_at, sent_at, card_id,
@@ -1733,7 +1976,8 @@ def fetch_due_notifications(db_path: str | Path, now: int, limit: int = 10) -> l
             FROM notify_queue
             WHERE status = 'pending' AND expires_at > ?
               AND (next_retry_at IS NULL OR next_retry_at <= ?)
-            ORDER BY CASE WHEN kind LIKE 'broadcast:%' THEN 1 ELSE 0 END, id ASC
+              {where_channel}
+            ORDER BY {order}
             LIMIT ?
             """,
             (int(now), int(now), int(limit)),
@@ -1742,21 +1986,27 @@ def fetch_due_notifications(db_path: str | Path, now: int, limit: int = 10) -> l
 
 
 def claim_due_notification(
-    db_path: str | Path, notification_id: int, now: int
+    db_path: str | Path,
+    notification_id: int,
+    now: int,
+    *,
+    channel: str | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim pending -> sending AND return the latest full row in the same txn.
 
     Never overwrites a row that is already ``sending``; callers must render/send the
     returned snapshot and pass its version/claimed_at to mark_notification_sent.
     """
+    where_channel = _queue_channel_clause(channel)
     with closing(connect(db_path)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """
+                f"""
                 SELECT id FROM notify_queue
                 WHERE id = ? AND status = 'pending' AND expires_at > ?
                   AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                  {where_channel}
                 """,
                 (int(notification_id), int(now), int(now)),
             ).fetchone()
@@ -1764,10 +2014,11 @@ def claim_due_notification(
                 conn.execute("COMMIT")
                 return None
             cur = conn.execute(
-                """
+                f"""
                 UPDATE notify_queue
                 SET status = 'sending', claimed_at = ?
                 WHERE id = ? AND status = 'pending'
+                  {where_channel}
                 """,
                 (int(now), int(notification_id)),
             )
@@ -1795,6 +2046,176 @@ def claim_due_notification(
 def claim_notification(db_path: str | Path, notification_id: int, now: int) -> bool:
     """Backward-compatible boolean wrapper around claim_due_notification."""
     return claim_due_notification(db_path, notification_id, now) is not None
+
+
+def mark_wecom_notification_sent(
+    db_path: str | Path,
+    notification_id: int,
+    now: int,
+    *,
+    expected_version: int,
+    expected_claimed_at: int,
+    note: str | None = None,
+) -> bool:
+    """Strict id+sending+version+claimed_at confirmation for WeCom accepted tasks."""
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'sent', sent_at = ?, claimed_at = NULL,
+                    next_retry_at = NULL, last_error = ?
+                WHERE id = ? AND status = 'sending' AND COALESCE(version, 1) = ?
+                  AND claimed_at = ?
+                """,
+                (
+                    int(now), (str(note)[:120] if note else None),
+                    int(notification_id), int(expected_version), int(expected_claimed_at),
+                ),
+            )
+            conn.execute("COMMIT")
+            return bool(cur.rowcount)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def mark_wecom_notification_retry(
+    db_path: str | Path,
+    notification_id: int,
+    retry_count: int,
+    next_retry_at: int,
+    *,
+    expected_version: int,
+    expected_claimed_at: int,
+    last_error: str,
+) -> bool:
+    with closing(connect(db_path)) as conn:
+        try:
+            cur = conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'pending', retry_count = ?, next_retry_at = ?,
+                    claimed_at = NULL, last_error = ?
+                WHERE id = ? AND status = 'sending' AND COALESCE(version, 1) = ?
+                  AND claimed_at = ?
+                """,
+                (
+                    int(retry_count), int(next_retry_at), str(last_error)[:1000],
+                    int(notification_id), int(expected_version), int(expected_claimed_at),
+                ),
+            )
+            return bool(cur.rowcount)
+        except Exception:
+            raise
+
+
+def mark_wecom_notification_terminal(
+    db_path: str | Path,
+    notification_id: int,
+    status: str,
+    reason: str,
+    *,
+    expected_version: int,
+    expected_claimed_at: int,
+) -> bool:
+    if status not in {"failed_permanent", "expired", "cancelled", "expired_invalid"}:
+        status = "failed_permanent"
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = ?, claimed_at = NULL, next_retry_at = NULL, last_error = ?
+                WHERE id = ? AND status = 'sending' AND COALESCE(version, 1) = ?
+                  AND claimed_at = ?
+                """,
+                (
+                    status, str(reason)[:1000],
+                    int(notification_id), int(expected_version), int(expected_claimed_at),
+                ),
+            )
+            conn.execute("COMMIT")
+            return bool(cur.rowcount)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def cancel_wecom_notification(
+    db_path: str | Path,
+    notification_id: int,
+    reason: str = "wecom_cancelled",
+    *,
+    expected_version: int | None = None,
+    expected_claimed_at: int | None = None,
+) -> bool:
+    """Cancel a pending/sending WeCom row (optionally strict version+claimed_at)."""
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if expected_version is not None or expected_claimed_at is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE notify_queue
+                    SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                        last_error = ?
+                    WHERE id = ? AND status = 'sending' AND COALESCE(version, 1) = ?
+                      AND claimed_at = ?
+                    """,
+                    (
+                        str(reason)[:120], int(notification_id),
+                        int(expected_version or 0), int(expected_claimed_at or 0),
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE notify_queue
+                    SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                        last_error = ?
+                    WHERE id = ? AND kind LIKE 'wecom:%'
+                      AND status IN ('pending', 'sending')
+                    """,
+                    (str(reason)[:120], int(notification_id)),
+                )
+            conn.execute("COMMIT")
+            return bool(cur.rowcount)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def cancel_wecom_tasks(db_path: str | Path, reason: str = "operator_stop") -> int:
+    """Rollback/stop mechanism: cancel every pending/sending wecom:% task."""
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                """
+                UPDATE notify_queue
+                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                    last_error = ?
+                WHERE kind LIKE 'wecom:%' AND status IN ('pending', 'sending')
+                """,
+                (str(reason)[:120],),
+            )
+            conn.execute("COMMIT")
+            return int(cur.rowcount or 0)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def count_wecom_pending_sending(db_path: str | Path) -> int:
+    with closing(connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM notify_queue "
+            "WHERE kind LIKE 'wecom:%' AND status IN ('pending', 'sending')"
+        ).fetchone()
+    return int(row["c"] or 0)
 
 
 def cancel_removed_broadcasts(
@@ -2107,15 +2528,16 @@ def get_dashboard_stats(
         ledger_total = conn.execute(
             "SELECT COUNT(*) AS c FROM price_history WHERE is_deleted = 0"
         ).fetchone()["c"]
+        tg_queue_clause = "AND (kind IS NULL OR (kind != 'wecom' AND kind NOT LIKE 'wecom:%'))"
         pending = conn.execute(
-            "SELECT COUNT(*) AS c FROM notify_queue WHERE status = 'pending'"
+            f"SELECT COUNT(*) AS c FROM notify_queue WHERE status = 'pending' {tg_queue_clause}"
         ).fetchone()["c"]
         sent_today = conn.execute(
-            "SELECT COUNT(*) AS c FROM notify_queue WHERE status = 'sent' AND sent_at >= ?",
+            f"SELECT COUNT(*) AS c FROM notify_queue WHERE status = 'sent' AND sent_at >= ? {tg_queue_clause}",
             (int(today_start_ts),),
         ).fetchone()["c"]
         sent_total = conn.execute(
-            "SELECT COUNT(*) AS c FROM notify_queue WHERE status = 'sent'"
+            f"SELECT COUNT(*) AS c FROM notify_queue WHERE status = 'sent' {tg_queue_clause}"
         ).fetchone()["c"]
     return {
         "total_24h": int(ev["total"]),
@@ -2177,7 +2599,14 @@ def get_parse_observability(db_path: str | Path, now: int) -> dict[str, Any]:
             """
             SELECT MAX(sent_at) AS ts FROM notify_queue
             WHERE status = 'sent' AND sent_at IS NOT NULL
-              AND (kind IS NULL OR kind NOT IN ('heartbeat'))
+              AND (
+                kind IS NULL OR (
+                  kind != 'heartbeat'
+                  AND kind != 'wecom'
+                  AND kind NOT LIKE 'broadcast:%'
+                  AND kind NOT LIKE 'wecom:%'
+                )
+              )
             """
         ).fetchone()
     return {
@@ -2780,7 +3209,8 @@ def _invalidate_wrong_calc_memory_tx(
                 UPDATE notify_queue
                 SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
                     last_error = 'wrong_calc_invalidated'
-                WHERE parent_queue_id = ? AND kind LIKE 'broadcast:%'
+                WHERE parent_queue_id = ?
+                  AND (kind LIKE 'broadcast:%' OR kind LIKE 'wecom:%')
                   AND status IN ('pending', 'sending')
                 """,
                 (qid,),
