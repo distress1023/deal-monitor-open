@@ -328,7 +328,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         if not compose_path.is_file() or not env_path.is_file():
             # Container test sandbox mounts only app/tests/config; verify version there.
             import app
-            self.assertEqual(app.__version__, "1.1.14")
+            self.assertEqual(app.__version__, "1.1.15")
             return
         compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
         core_env = compose["services"]["deal-monitor"]["environment"]
@@ -340,7 +340,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         env_example = env_path.read_text(encoding="utf-8")
         for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USERS", "WECOM_PROXY_URL"):
             self.assertIn(f"{key}=\n", env_example)
-        self.assertIn('deal-monitor:1.1.14', json.dumps(compose, ensure_ascii=False))
+        self.assertIn('deal-monitor:1.1.15', json.dumps(compose, ensure_ascii=False))
 
     def test_public_url_validation_and_link_priority(self):
         valid = [
@@ -428,9 +428,14 @@ class WeComConfigAndCardTests(unittest.TestCase):
         built_off = build_wecom_product_notification(snap_img, off_settings, trusted_product_image=Img("image/png"))
         self.assertEqual(json.loads(built_on["reply_markup_json"])["wecom"]["msgtype"], "news")
         self.assertEqual(json.loads(built_off["reply_markup_json"])["wecom"]["msgtype"], "textcard")
-        # Non-JPG/PNG, URL mismatch, detail image or untrusted webhook fallback -> textcard.
+        # WebP 640x640 is now a valid news sample; GIF remains rejected.
+        webp_news = render_wecom_product_card(
+            snap_img, trusted_product_image=Img("image/webp"), photo_enabled=True
+        )
+        self.assertEqual(webp_news["msgtype"], "news")
+        self.assertEqual(webp_news["picurl"], img_url)
+        # Unsupported MIME, URL mismatch, detail image or untrusted webhook fallback -> textcard.
         for mime, img, snap_variant in (
-            ("image/webp", Img("image/webp"), snap_img),
             ("image/gif", Img("image/gif"), snap_img),
             ("image/jpeg", Img("image/jpeg", url="https://img.example.com/other.jpg"), snap_img),
             ("image/jpeg", Img("image/jpeg"), _snapshot(main_image_url=img_url, detail_image_url=img_url)),
@@ -2092,7 +2097,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(logging.NullHandler())
-        self.assertEqual(data["version"], "1.1.14")
+        self.assertEqual(data["version"], "1.1.15")
         self.assertEqual(
             set(data["wecom"].keys()),
             {"configured", "partially_configured", "ready", "allowed", "recipients", "custom_proxy", "reason"},

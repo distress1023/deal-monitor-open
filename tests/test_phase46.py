@@ -60,7 +60,12 @@ from app.identity_compat import (
     watch_canonical_identity_for_url,
 )
 from app.llm_parser import LLMAnalysis
-from app.media_fetcher import DownloadedImage, MediaFetcher
+from app.media_fetcher import (
+    DownloadedImage,
+    MediaFetcher,
+    detect_image_type,
+    read_image_dimensions,
+)
 from app.models import RawDeal
 from app.pipeline import evaluate_analysis
 from app.prefilter import build_fingerprint_key
@@ -83,6 +88,7 @@ from app.watches import (
 )
 from app.wecom import (
     WECOM_IMAGE_PROXY_HOSTS,
+    WeComClient,
     build_wecom_product_notification,
     build_wecom_watch_notification,
     image_dimensions_ok,
@@ -93,6 +99,7 @@ from app.wecom import (
     unwrap_trusted_wecom_image_url,
     validate_wecom_meta,
     validate_wecom_url,
+    wecom_webhook_direct_image_allowed,
 )
 from app.xianbao_public import (
     XianbaoPublicClient,
@@ -166,6 +173,27 @@ def _png_bytes(width: int = 640, height: int = 640) -> bytes:
         + chunk(b"IDAT", zlib.compress(raw, 1))
         + chunk(b"IEND", b"")
     )
+
+
+def _webp_lossy_bytes(width: int = 640, height: int = 640) -> bytes:
+    """Parseable VP8 (lossy) WebP header carrying exact dimensions."""
+    frame = (
+        b"\x10\x00\x00"
+        + b"\x9d\x01\x2a"
+        + struct.pack("<HH", width, height)
+        + b"\x00\x00"
+    )
+    chunk = b"VP8 " + struct.pack("<I", len(frame)) + frame
+    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
+
+
+def _webp_lossless_bytes(width: int = 640, height: int = 640) -> bytes:
+    """Parseable VP8L (lossless) WebP header carrying exact dimensions."""
+    bits = (width - 1) | ((height - 1) << 14)
+    data = b"\x2f" + struct.pack("<I", bits) + b"\x00" * 8
+    pad = b"\x00" if len(data) % 2 else b""
+    chunk = b"VP8L" + struct.pack("<I", len(data)) + data + pad
+    return b"RIFF" + struct.pack("<I", 4 + len(chunk)) + b"WEBP" + chunk
 
 
 def _analysis_data(**overrides) -> dict:
@@ -755,33 +783,75 @@ class WeComCopyTests(unittest.TestCase):
 
 class WeComCoverValidTests(unittest.IsolatedAsyncioTestCase):
     def test_unwrap_four_proxy_hosts_and_dimension_boundaries(self) -> None:
+        from urllib.parse import quote
         inner_paths = [
             "https://y.zdmimg.com/a.jpg",
             "https://q.zdmimg.com/b.JPEG",
             "https://zdmimg.com/c.PNG",
+            "https://y.zdmimg.com/d.webp",
+            "https://y.zdmimg.com/e.WeBp?x=1",
+            "https://y.zdmimg.com/imgs/cover.jpg_wd320.jpg",
         ]
-        for idx, host in enumerate(sorted(WECOM_IMAGE_PROXY_HOSTS), start=1):
+        for host in sorted(WECOM_IMAGE_PROXY_HOSTS):
             for inner in inner_paths:
-                from urllib.parse import quote
                 proxy = f"https://{host}/net/a/04/link?url={quote(inner, safe='')}"
                 self.assertEqual(unwrap_trusted_wecom_image_url(proxy), inner)
-        self.assertEqual(
-            unwrap_trusted_wecom_image_url("https://l.guangdiu.com/cover.jpg"),
+        for direct in (
             "https://l.guangdiu.com/cover.jpg",
-        )
-        for w, h in ((200, 200), (300, 400), (480, 200), (640, 640)):
-            self.assertTrue(image_dimensions_ok(
-                SimpleNamespace(mime="image/jpeg", width=w, height=h)
-            ))
+            "https://l.guangdiu.com/cover.webp",
+            "https://l.guangdiu.com/cover",
+            "https://y.zdmimg.com/a.WeBp?x=1",
+            "https://img14.360buyimg.com/n1/cover.webp",
+            "https://img.alicdn.com/cover.jpg",
+        ):
+            self.assertEqual(unwrap_trusted_wecom_image_url(direct), direct)
+        for bad_inner in (
+            "https://img14.360buyimg.com/a.jpg",
+            "https://img.alicdn.com/a.jpg",
+            "https://y.zdmimg.com/a.gif",
+            "https://y.zdmimg.com/a",
+        ):
+            proxy = f"https://img01.sogoucdn.com/net/a/04/link?url={quote(bad_inner, safe='')}"
+            self.assertIsNone(unwrap_trusted_wecom_image_url(proxy), bad_inner)
+        for url in (
+            "https://l.guangdiu.com/cover.jpg",
+            "https://zdmimg.com/a.webp",
+            "https://y.zdmimg.com/a.webp",
+            "https://360buyimg.com/a.jpg",
+            "https://img14.360buyimg.com/a.png",
+            "https://alicdn.com/a.jpg",
+            "https://img.alicdn.com/a.jpg",
+            "https://gw.alicdn.com/a.webp",
+            "https://IMG14.360BUYIMG.COM/a.jpg",
+        ):
+            self.assertTrue(wecom_webhook_direct_image_allowed(url), url)
+        for url in (
+            "https://360buyimg.com.evil.com/a.jpg",
+            "https://alicdn.com.evil.com/a.jpg",
+            "https://not360buyimg.com/a.jpg",
+            "https://badalicdn.com/a.jpg",
+            "https://img.example.com/a.jpg",
+            "https://v.yuebuy.cn/a.jpg",
+        ):
+            self.assertFalse(wecom_webhook_direct_image_allowed(url), url)
+        for mime in ("image/jpeg", "image/png", "image/webp"):
+            for w, h in ((200, 200), (300, 400), (480, 200), (640, 640)):
+                self.assertTrue(image_dimensions_ok(
+                    SimpleNamespace(mime=mime, width=w, height=h)
+                ), (mime, w, h))
         for kw in (
-            dict(mime="image/webp", width=640, height=640),
+            dict(mime="image/webp", width=500, height=1200),
+            dict(mime="image/webp", width=199, height=640),
+            dict(mime="image/webp", width=640, height=199),
             dict(mime="image/jpeg", width=199, height=640),
-            dict(mime="image/jpeg", width=640, height=199),
+            dict(mime="image/gif", width=640, height=640),
+            dict(mime="image/svg+xml", width=640, height=640),
+            dict(mime="image/x-icon", width=640, height=640),
             dict(mime="image/jpeg", width=True, height=640),
             dict(mime="image/jpeg", width=640.5, height=640),
             dict(mime="image/jpeg", width=float("nan"), height=640),
             dict(mime="image/jpeg", width=640, height=float("inf")),
-            dict(mime="image/jpeg", width=640, height=640, extra="skip"),
+            dict(mime="image/webp", width=640, height=640, extra="skip"),
         ):
             if "extra" in kw:
                 kw.pop("extra")
@@ -790,6 +860,13 @@ class WeComCoverValidTests(unittest.IsolatedAsyncioTestCase):
                 ))
                 continue
             self.assertFalse(image_dimensions_ok(SimpleNamespace(**kw)), kw)
+        self.assertFalse(image_dimensions_ok(
+            SimpleNamespace(mime="image/webp", height=640)
+        ))
+        self.assertEqual(detect_image_type(_webp_lossy_bytes(320, 320)), "image/webp")
+        self.assertEqual(read_image_dimensions(_webp_lossy_bytes(320, 320), "image/webp"), (320, 320))
+        self.assertEqual(detect_image_type(_webp_lossless_bytes(300, 400)), "image/webp")
+        self.assertEqual(read_image_dimensions(_webp_lossless_bytes(300, 400), "image/webp"), (300, 400))
 
     async def test_main_integration_valid_direct_and_proxy_with_real_bytes(self) -> None:
         tmp = _tempdir(self)
@@ -911,6 +988,383 @@ class WeComCoverValidTests(unittest.IsolatedAsyncioTestCase):
             len([u for u in requests if "img01.sogoucdn.com" in u]), proxy_hits_before
         )
 
+    async def test_webp_proxy_inner_real_download_and_final_request_body(self) -> None:
+        from urllib.parse import quote
+
+        tmp = _tempdir(self)
+        db = str(tmp / "webp_proxy.db")
+        init_db(db)
+        requests: list[str] = []
+        inner_zero = "https://y.zdmimg.com/legacy-zero.webp"
+        inner_tall = "https://y.zdmimg.com/tall.webp"
+        inner_short = "https://y.zdmimg.com/short.webp"
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            url = str(req.url)
+            requests.append(url)
+            if "www.smzdm.com/p/" in url:
+                return httpx.Response(404, text="not found")
+            if "img01.sogoucdn.com" in url:
+                return httpx.Response(
+                    200, content=_jpeg_bytes(320, 320),
+                    headers={"content-type": "image/jpeg"},
+                )
+            if url == "https://y.zdmimg.com/cover.jpg_wd320.jpg":
+                return httpx.Response(
+                    200, content=_webp_lossy_bytes(320, 320),
+                    headers={"content-type": "image/webp"},
+                )
+            if url == "https://y.zdmimg.com/a.webp":
+                return httpx.Response(
+                    200, content=_webp_lossy_bytes(640, 640),
+                    headers={"content-type": "image/webp"},
+                )
+            if url == "https://y.zdmimg.com/a.WeBp?x=1":
+                return httpx.Response(
+                    200, content=_webp_lossless_bytes(300, 400),
+                    headers={"content-type": "image/webp"},
+                )
+            if url == inner_zero:
+                # Legacy all-zero VP8X sample parses as 1x1 and must stay negative.
+                return httpx.Response(
+                    200,
+                    content=b"RIFF\x00\x00\x00\x00WEBPVP8X" + b"\x00" * 30,
+                    headers={"content-type": "image/webp"},
+                )
+            if url == inner_tall:
+                return httpx.Response(
+                    200, content=_webp_lossless_bytes(500, 1200),
+                    headers={"content-type": "image/webp"},
+                )
+            if url == inner_short:
+                return httpx.Response(
+                    200, content=_webp_lossy_bytes(199, 640),
+                    headers={"content-type": "image/webp"},
+                )
+            return httpx.Response(404, text="missing")
+
+        fetcher = MediaFetcher(
+            transport=httpx.MockTransport(handler),
+            resolver=lambda host: ["93.184.216.34"],
+        )
+        self.addAsyncCleanup(fetcher.aclose)
+
+        class FakeDeepSeek:
+            model = "fake"
+            current = _analysis()
+
+            async def analyze(self, deal, quota_check=None):
+                return self.current
+
+        rules = load_rules(DEFAULT_RULES_EXAMPLE)
+        snap_rules = _snapshot(rules)
+        settings = _settings(tmp, db_path=db, enable_photo_cards=True)
+        deepseek = FakeDeepSeek()
+        app = SimpleNamespace(state=SimpleNamespace(
+            settings=settings, deepseek=deepseek, xianbao_client=None,
+            xianbao_public=None, rules=rules, media_fetcher=fetcher,
+            dispatcher=None, bot=None, dairy_import_only=False,
+            wecom_client=object(),
+        ))
+
+        async def run_event(image_url: str, series: str, price: float) -> tuple[dict, dict, dict]:
+            deepseek.current = _analysis(
+                series_or_product=series, final_cash_price=price,
+                evidence_quotes=[f"{price}元"],
+            )
+            payload = {
+                "title": f"三全 {series} 500g {price}元",
+                "summary": f"实付{price}元",
+                "price_raw": str(price), "history_low": "历史低价",
+                "url": f"https://www.smzdm.com/p/{900100000 + len(requests)}/",
+                "images": [image_url],
+            }
+            deal = parse_xianbao_payload(payload)
+            eid = insert_event(
+                db, deal=deal, decision=DECISION_PENDING,
+                reason="pending_llm;prefilter:none", now=T0,
+            )
+            await main._process_pending_event(app, int(eid), rules_snapshot=snap_rules)
+            with closing(connect(db)) as conn:
+                row = dict(conn.execute(
+                    "SELECT * FROM notify_queue WHERE event_id=? AND kind LIKE 'wecom:%' ORDER BY id DESC",
+                    (eid,),
+                ).fetchone())
+                primary = dict(conn.execute(
+                    "SELECT * FROM notify_queue WHERE event_id=? AND kind='normal' ORDER BY id DESC",
+                    (eid,),
+                ).fetchone())
+                snap_row = dict(conn.execute(
+                    "SELECT * FROM card_snapshots WHERE event_id=?", (eid,),
+                ).fetchone())
+            meta = json.loads(row["reply_markup_json"])["wecom"]
+            return meta, primary, snap_row
+
+        cases = [
+            ("https://y.zdmimg.com/cover.jpg_wd320.jpg", "猪肉水饺", 11.67, (320, 320)),
+            ("https://y.zdmimg.com/a.webp", "猪肉馄饨", 12.34, (640, 640)),
+            ("https://y.zdmimg.com/a.WeBp?x=1", "猪肉煎饺", 13.34, (300, 400)),
+        ]
+        metas: list[dict] = []
+        for inner, series, price, dims in cases:
+            proxy_url = "https://img01.sogoucdn.com/net/a/04/link?url=" + quote(inner, safe="")
+            before = len(requests)
+            meta, primary, snap_row = await run_event(proxy_url, series, price)
+            scene_requests = requests[before:]
+            self.assertEqual(meta["msgtype"], "news", inner)
+            self.assertEqual(meta["picurl"], inner)
+            self.assertEqual(primary["kind"], "normal")
+            self.assertEqual(snap_row["main_image_url"], proxy_url)
+            self.assertEqual(
+                sum(1 for u in scene_requests if u.startswith("https://img01.sogoucdn.com/")),
+                1,
+            )
+            self.assertIn(inner, scene_requests)
+            cached = fetcher.get_cached_image(proxy_url)
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached.url, proxy_url)
+            self.assertEqual(detect_image_type(cached.content), "image/jpeg")
+            self.assertEqual((cached.width, cached.height), (320, 320))
+            self.assertNotIn(proxy_url, fetcher._verified_wecom_image_cache)
+            verified = fetcher._verified_wecom_image_cache.get(inner)
+            self.assertIsNotNone(verified, inner)
+            self.assertEqual(verified.mime, "image/webp")
+            self.assertEqual((verified.width, verified.height), dims)
+            metas.append(meta)
+
+        sent_bodies: list[dict] = []
+
+        def wecom_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/cgi-bin/gettoken"):
+                return httpx.Response(
+                    200, json={"errcode": 0, "access_token": "tok", "expires_in": 7200}
+                )
+            sent_bodies.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json={"errcode": 0})
+
+        client = WeComClient(
+            corp_id=CORP, agent_id=AGENT, secret=SECRET, to_users=USERS,
+            transport=httpx.MockTransport(wecom_handler),
+        )
+        self.addAsyncCleanup(client.aclose)
+        for meta in metas:
+            outcome = await client.send_card(meta)
+            self.assertEqual(outcome["category"], "ok")
+        self.assertEqual(len(sent_bodies), len(cases))
+        for body, (inner, _series, _price, _dims) in zip(sent_bodies, cases):
+            self.assertEqual(body["msgtype"], "news")
+            article = body["news"]["articles"][0]
+            self.assertEqual(article["picurl"], inner)
+            self.assertEqual(body["enable_duplicate_check"], 1)
+            self.assertEqual(body["duplicate_check_interval"], 7200)
+
+        # Invalid WebP dimensions / legacy all-zero VP8X still keep the text task,
+        # keep TG proxy image and downgrade only the WeCom card to textcard.
+        for bad_inner, series, price in (
+            (inner_zero, "猪肉蒸饺", 14.34),
+            (inner_tall, "猪肉锅贴", 15.34),
+            (inner_short, "猪肉烧卖", 16.34),
+        ):
+            proxy_url = "https://img01.sogoucdn.com/net/a/04/link?url=" + quote(bad_inner, safe="")
+            meta, primary, snap_row = await run_event(proxy_url, series, price)
+            self.assertEqual(meta["msgtype"], "textcard", bad_inner)
+            self.assertNotIn("picurl", meta)
+            self.assertEqual(primary["kind"], "normal")
+            self.assertEqual(snap_row["main_image_url"], proxy_url)
+            cached = fetcher.get_cached_image(proxy_url)
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached.url, proxy_url)
+
+    async def test_webhook_direct_jd_ali_hosts_integration_and_rejections(self) -> None:
+        from urllib.parse import quote
+
+        tmp = _tempdir(self)
+        db = str(tmp / "jd_ali.db")
+        init_db(db)
+        requests: list[str] = []
+        assets = {
+            "https://img14.360buyimg.com/n1/800.png": (_png_bytes(800, 800), "image/png"),
+            "https://img.alicdn.com/img/640.jpg": (_jpeg_bytes(640, 640), "image/jpeg"),
+            "https://gw.alicdn.com/img/300x400.png": (_png_bytes(300, 400), "image/png"),
+            "https://360buyimg.com/img/640.jpg": (_jpeg_bytes(640, 640), "image/jpeg"),
+            "https://alicdn.com/img/480x200.png": (_png_bytes(480, 200), "image/png"),
+            "https://l.guangdiu.com/cover.jpg": (_jpeg_bytes(640, 640), "image/jpeg"),
+            "https://y.zdmimg.com/direct.png": (_png_bytes(300, 400), "image/png"),
+            "https://img30.360buyimg.com/img/cover.webp": (
+                _webp_lossy_bytes(640, 640), "image/webp"
+            ),
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            url = str(req.url)
+            requests.append(url)
+            if "www.smzdm.com/p/" in url:
+                return httpx.Response(404, text="not found")
+            if url in assets:
+                content, mime = assets[url]
+                return httpx.Response(200, content=content, headers={"content-type": mime})
+            # Keep TG webhook download working for unknown/hostile hosts so the
+            # WeCom rejection is exercised at the final allowlist layer.
+            return httpx.Response(
+                200, content=_jpeg_bytes(640, 640),
+                headers={"content-type": "image/jpeg"},
+            )
+
+        fetcher = MediaFetcher(
+            transport=httpx.MockTransport(handler),
+            resolver=lambda host: ["93.184.216.34"],
+        )
+        self.addAsyncCleanup(fetcher.aclose)
+
+        class FakeDeepSeek:
+            model = "fake"
+            current = _analysis()
+
+            async def analyze(self, deal, quota_check=None):
+                return self.current
+
+        rules = load_rules(DEFAULT_RULES_EXAMPLE)
+        snap_rules = _snapshot(rules)
+        settings = _settings(tmp, db_path=db, enable_photo_cards=True)
+        settings_off = _settings(tmp, db_path=db, enable_photo_cards=False)
+        deepseek = FakeDeepSeek()
+        app = SimpleNamespace(state=SimpleNamespace(
+            settings=settings, deepseek=deepseek, xianbao_client=None,
+            xianbao_public=None, rules=rules, media_fetcher=fetcher,
+            dispatcher=None, bot=None, dairy_import_only=False,
+            wecom_client=object(),
+        ))
+        app_off = SimpleNamespace(state=SimpleNamespace(
+            settings=settings_off, deepseek=deepseek, xianbao_client=None,
+            xianbao_public=None, rules=rules, media_fetcher=fetcher,
+            dispatcher=None, bot=None, dairy_import_only=False,
+            wecom_client=object(),
+        ))
+        event_seq = [0]
+
+        async def run_event(
+            image_url: str, series: str, price: float, *, app_obj=app
+        ) -> tuple[dict, dict, dict]:
+            event_seq[0] += 1
+            deepseek.current = _analysis(
+                series_or_product=series, final_cash_price=price,
+                evidence_quotes=[f"{price}元"],
+            )
+            payload = {
+                "title": f"三全 {series} 500g {price}元",
+                "summary": f"实付{price}元",
+                "price_raw": str(price), "history_low": "历史低价",
+                "url": f"https://www.smzdm.com/p/{900300000 + event_seq[0]}/",
+                "images": [image_url],
+            }
+            deal = parse_xianbao_payload(payload)
+            eid = insert_event(
+                db, deal=deal, decision=DECISION_PENDING,
+                reason="pending_llm;prefilter:none", now=T0,
+            )
+            await main._process_pending_event(app_obj, int(eid), rules_snapshot=snap_rules)
+            with closing(connect(db)) as conn:
+                row = dict(conn.execute(
+                    "SELECT * FROM notify_queue WHERE event_id=? AND kind LIKE 'wecom:%' ORDER BY id DESC",
+                    (eid,),
+                ).fetchone())
+                primary = dict(conn.execute(
+                    "SELECT * FROM notify_queue WHERE event_id=? AND kind='normal' ORDER BY id DESC",
+                    (eid,),
+                ).fetchone())
+                snap_row = dict(conn.execute(
+                    "SELECT * FROM card_snapshots WHERE event_id=?", (eid,),
+                ).fetchone())
+            meta = json.loads(row["reply_markup_json"])["wecom"]
+            return meta, primary, snap_row
+
+        metas: list[dict] = []
+        for idx, url in enumerate(assets):
+            before = len(requests)
+            meta, primary, snap_row = await run_event(url, f"直链{idx}", 11.0 + idx)
+            self.assertEqual(meta["msgtype"], "news", url)
+            self.assertEqual(meta["picurl"], url)
+            self.assertEqual(primary["kind"], "normal")
+            self.assertEqual(snap_row["main_image_url"], url)
+            self.assertEqual(
+                sum(1 for u in requests[before:] if u == url), 1,
+                f"direct image should be fetched once: {url}",
+            )
+            cached = fetcher.get_cached_image(url)
+            self.assertIsNotNone(cached, url)
+            self.assertEqual(cached.url, url)
+            metas.append(meta)
+
+        sent_bodies: list[dict] = []
+
+        def wecom_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/cgi-bin/gettoken"):
+                return httpx.Response(
+                    200, json={"errcode": 0, "access_token": "tok", "expires_in": 7200}
+                )
+            sent_bodies.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json={"errcode": 0})
+
+        client = WeComClient(
+            corp_id=CORP, agent_id=AGENT, secret=SECRET, to_users=USERS,
+            transport=httpx.MockTransport(wecom_handler),
+        )
+        self.addAsyncCleanup(client.aclose)
+        for meta in metas:
+            outcome = await client.send_card(meta)
+            self.assertEqual(outcome["category"], "ok")
+        self.assertEqual(
+            [b["news"]["articles"][0]["picurl"] for b in sent_bodies],
+            list(assets),
+        )
+
+        # Photo switch off keeps original behavior and performs no media request.
+        off_url = "https://img14.360buyimg.com/n1/off.png"
+        before = len(requests)
+        meta_off, primary_off, _snap_off = await run_event(
+            off_url, "关闭图片", 29.0, app_obj=app_off
+        )
+        self.assertEqual(meta_off["msgtype"], "textcard")
+        self.assertNotIn("picurl", meta_off)
+        self.assertEqual(primary_off["kind"], "normal")
+        self.assertNotIn(off_url, requests[before:])
+
+        # Unknown/subdomain-spoof hosts remain text-only; the normal TG task stays.
+        for idx, url in enumerate((
+            "https://360buyimg.com.evil.com/a.jpg",
+            "https://alicdn.com.evil.com/a.jpg",
+            "https://not360buyimg.com/a.jpg",
+            "https://badalicdn.com/a.jpg",
+            "https://img.example.com/a.jpg",
+            "https://v.yuebuy.cn/a.jpg",
+            "https://img14.360buyimg.com/n1/cover.gif",
+        )):
+            before = len(requests)
+            meta, primary, snap_row = await run_event(url, f"拒绝{idx}", 31.0 + idx)
+            self.assertEqual(meta["msgtype"], "textcard", url)
+            self.assertNotIn("picurl", meta)
+            self.assertEqual(primary["kind"], "normal", url)
+            self.assertEqual(snap_row["main_image_url"], url)
+            self.assertLessEqual(sum(1 for u in requests[before:] if u == url), 1)
+
+        # Sogou inner pointing to JD/Ali is rejected before any inner GET.
+        for idx, inner in enumerate((
+            "https://img14.360buyimg.com/n1/800.png",
+            "https://img.alicdn.com/img/640.jpg",
+        )):
+            proxy_url = "https://img01.sogoucdn.com/net/a/04/link?url=" + quote(inner, safe="")
+            before = len(requests)
+            meta, primary, snap_row = await run_event(
+                proxy_url, f"代理拒绝{idx}", 41.0 + idx
+            )
+            self.assertEqual(meta["msgtype"], "textcard", inner)
+            self.assertNotIn("picurl", meta)
+            self.assertEqual(primary["kind"], "normal")
+            self.assertEqual(snap_row["main_image_url"], proxy_url)
+            scene = requests[before:]
+            self.assertTrue(any("img01.sogoucdn.com" in u for u in scene))
+            self.assertFalse(any(inner in u for u in scene), inner)
+
 
 class WeComCoverInvalidTests(unittest.IsolatedAsyncioTestCase):
     def test_unwrap_invalid_matrix_and_metadata_errors(self) -> None:
@@ -923,10 +1377,15 @@ class WeComCoverInvalidTests(unittest.IsolatedAsyncioTestCase):
             "http://y.zdmimg.com/a.jpg",
             "https://user:pass@y.zdmimg.com/a.jpg",
             "https://y.zdmimg.com:8443/a.jpg",
-            "https://y.zdmimg.com/a.webp",
-            "https://y.zdmimg.com/a.webp?x=1",
+            "https://y.zdmimg.com/a.gif",
+            "https://y.zdmimg.com/a.svg",
+            "https://y.zdmimg.com/a.ico",
+            "https://y.zdmimg.com/a.txt",
+            "https://y.zdmimg.com/a%2egif",
+            "https://y.zdmimg.com/a.gif?x=.jpg",
             "https://y.zdmimg.com/a.jpg?token=x",
             "https://y.zdmimg.com/a.jpg?url=https%3A%2F%2Fevil.example",
+            "https://y.zdmimg.com/a.webp?next=https%3A%2F%2Fevil.example",
             "https://y.zdmimg.com/a.jpg#frag",
             "https://y.zdmimg.com/../a.jpg",
             "https://y.zdmimg.com/%2e%2e/a.jpg",
@@ -941,8 +1400,13 @@ class WeComCoverInvalidTests(unittest.IsolatedAsyncioTestCase):
             "https://img01.sogoucdn.com/net/a/link?url=" + quote(inner_good, safe="") + "&token=x",
             "https://img01.sogoucdn.com/net/a/link?%75rl=" + quote(inner_good, safe="") + "&url=",
             "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://zdmimg.com.evil.com/a.jpg", safe=""),
-            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://y.zdmimg.com/a.webp", safe=""),
+            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://y.zdmimg.com/a.gif", safe=""),
+            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://y.zdmimg.com/a.svg", safe=""),
+            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://y.zdmimg.com/a.ico", safe=""),
             "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://y.zdmimg.com/a.txt", safe=""),
+            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://y.zdmimg.com/a", safe=""),
+            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://img14.360buyimg.com/a.jpg", safe=""),
+            "https://img01.sogoucdn.com/net/a/link?url=" + quote("https://img.alicdn.com/a.jpg", safe=""),
             "https://img01.sogoucdn.com/net/a/link?url=" + quote(
                 "https://img01.sogoucdn.com/net/a/link?url=" + quote(inner_good, safe=""), safe=""
             ),
@@ -983,10 +1447,33 @@ class WeComCoverInvalidTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(card["msgtype"], "textcard")
             self.assertNotIn("picurl", card)
+        # WebP final object is accepted at dimension boundaries, and rejects
+        # extreme ratio / short-side samples while keeping text cards.
+        webp_inner = "https://y.zdmimg.com/cover.webp"
+        webp_proxy = "https://img01.sogoucdn.com/net/a/04/link?url=" + quote(webp_inner, safe="")
+        snap_webp_proxy = _snap(main_image_url=webp_proxy, detail_image_url=None)
+        webp_proxy_img = Img(webp_proxy, "image/jpeg", 320, 320)
+        for width, height in ((200, 200), (300, 400), (480, 200)):
+            card_webp = render_wecom_product_card(
+                snap_webp_proxy, trusted_product_image=webp_proxy_img,
+                final_product_image=Img(webp_inner, "image/webp", width, height),
+                photo_enabled=True,
+            )
+            self.assertEqual(card_webp["msgtype"], "news")
+            self.assertEqual(card_webp["picurl"], webp_inner)
+        for width, height in ((500, 1200), (1000, 300), (199, 640), (640, 199)):
+            card_webp_bad = render_wecom_product_card(
+                snap_webp_proxy, trusted_product_image=webp_proxy_img,
+                final_product_image=Img(webp_inner, "image/webp", width, height),
+                photo_enabled=True,
+            )
+            self.assertEqual(card_webp_bad["msgtype"], "textcard")
+            self.assertNotIn("picurl", card_webp_bad)
         # Proxy original metadata invalid too.
         for bad_proxy in (
             Img(good_proxy, "image/jpeg", 199, 640),
-            Img(good_proxy, "image/webp", 640, 640),
+            Img(good_proxy, "image/gif", 640, 640),
+            Img(good_proxy, "image/webp", 500, 1200),
             Img(good_proxy, "image/jpeg", 640, 640,),
         ):
             if bad_proxy.mime == "image/jpeg" and bad_proxy.width == 640:
@@ -1056,25 +1543,57 @@ class WeComCoverInvalidTests(unittest.IsolatedAsyncioTestCase):
             fx = make_fetcher(handler, resolver=resolver)
             self.assertIsNone(await fx.verify_wecom_cover_image(good_url), resolver)
         self.assertEqual(asked, [])
-        # 3xx / content type mismatch / WebP / unreadable / bad dimensions.
+        # 3xx / content type mismatch / unsupported types / unreadable / bad dimensions.
         for response in (
             httpx.Response(302, headers={"location": good_url}),
             httpx.Response(200, content=_jpeg_bytes(640, 640),
                            headers={"content-type": "image/png"}),
-            httpx.Response(200, content=b"RIFF\x00\x00\x00\x00WEBPVP8X" + b"\x00" * 30,
+            # Declared JPEG but actual WebP must fail.
+            httpx.Response(200, content=_webp_lossy_bytes(640, 640),
+                           headers={"content-type": "image/jpeg"}),
+            httpx.Response(200, content=_jpeg_bytes(640, 640),
+                           headers={"content-type": "image/webp"}),
+            httpx.Response(200, content=b"GIF89a" + b"\x00" * 30,
+                           headers={"content-type": "image/gif"}),
+            httpx.Response(200, content=b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                           headers={"content-type": "image/svg+xml"}),
+            httpx.Response(200, content=b"\x00\x00\x01\x00" + b"\x00" * 30,
+                           headers={"content-type": "image/x-icon"}),
+            # Truncated/unreadable WebP bytes.
+            httpx.Response(200, content=b"RIFF\x10\x00\x00\x00WEBPVP8X" + b"\x00" * 8,
                            headers={"content-type": "image/webp"}),
             httpx.Response(200, content=b"\xff\xd8\xff\xd9",
                            headers={"content-type": "image/jpeg"}),
-            httpx.Response(200, content=_jpeg_bytes(640, 640),
+            httpx.Response(200, content=_jpeg_bytes(13000, 12000),
                            headers={"content-type": "image/jpeg"}),
         ):
-            if response.status_code == 200 and response.content == _jpeg_bytes(640, 640) and "image/png" not in response.headers.get("content-type", ""):
-                # Force oversized dimension in a distinct SOF below.
-                bad_dim = _jpeg_bytes(13000, 12000)
-                response = httpx.Response(200, content=bad_dim,
-                                          headers={"content-type": "image/jpeg"})
             fx = make_fetcher(lambda req, r=response: r)
             self.assertIsNone(await fx.verify_wecom_cover_image(good_url))
+        # Valid lossy/lossless WebP + JPEG-named wrapper serving WebP bytes succeed.
+        for check_url, content in (
+            ("https://y.zdmimg.com/a.webp", _webp_lossy_bytes(640, 640)),
+            ("https://y.zdmimg.com/a.webp?x=1", _webp_lossless_bytes(300, 400)),
+            ("https://y.zdmimg.com/cover.jpg_wd320.jpg", _webp_lossy_bytes(320, 320)),
+        ):
+            fx = make_fetcher(
+                lambda req, c=content: httpx.Response(
+                    200, content=c, headers={"content-type": "image/webp"}
+                )
+            )
+            img = await fx.verify_wecom_cover_image(check_url)
+            self.assertIsNotNone(img, check_url)
+            self.assertEqual(img.mime, "image/webp")
+            self.assertEqual(img.url, check_url)
+        # Missing Content-Type relies on detected bytes (WebP accepted).
+        fx = make_fetcher(
+            lambda req: httpx.Response(200, content=_webp_lossy_bytes(640, 640))
+        )
+        img = await fx.verify_wecom_cover_image("https://y.zdmimg.com/no-header.webp")
+        self.assertIsNotNone(img)
+        self.assertEqual(img.mime, "image/webp")
+        self.assertFalse(image_dimensions_ok(
+            SimpleNamespace(mime="image/webp", width=1, height=1)
+        ))
         # Oversize content-length and streamed oversize rejected.
         fx = make_fetcher(
             lambda req: httpx.Response(200, content=_jpeg_bytes(640, 640),
@@ -2149,6 +2668,6 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(__import__("logging").NullHandler())
-        self.assertEqual(data["version"], "1.1.14")
+        self.assertEqual(data["version"], "1.1.15")
         self.assertEqual(data["rules_info"]["brand_deal_cooldown_minutes"], 120)
         self.assertIn("同品牌近价冷却=120分钟", data["rules_info"]["summary"])

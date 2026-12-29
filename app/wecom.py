@@ -327,8 +327,8 @@ def validate_wecom_url(url: Any) -> str | None:
 
 
 _IMAGE_BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
-_IMAGE_WEBP_PATH_RE = re.compile(r"\.webp$", re.IGNORECASE)
-_IMAGE_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png)$", re.IGNORECASE)
+_IMAGE_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png|webp)$", re.IGNORECASE)
+_IMAGE_ANY_EXT_RE = re.compile(r"\.[a-z0-9]{2,5}$", re.IGNORECASE)
 
 
 def _image_base_parts(url: Any) -> tuple[Any, str] | None:
@@ -402,16 +402,34 @@ def _image_path_is_safe(raw_path: str) -> bool:
     return True
 
 
-def _image_path_rejects_webp(raw_path: str) -> bool:
-    candidate = str(raw_path or "")
+def _image_path_extension_state(raw_path: str) -> str:
+    """Classify the final path extension (query excluded, up to two decodes)."""
+    first = str(raw_path or "")
+    candidates = [first]
+    current = first
     for _ in range(2):
-        if _IMAGE_WEBP_PATH_RE.search(candidate):
-            return True
-        decoded = unquote(candidate)
-        if decoded == candidate:
+        decoded = unquote(current)
+        if decoded == current:
             break
-        candidate = decoded
-    return bool(_IMAGE_WEBP_PATH_RE.search(candidate))
+        candidates.append(decoded)
+        current = decoded
+    has_allowed = False
+    has_unsupported = False
+    for candidate in candidates:
+        leaf = candidate.rstrip("/").rsplit("/", 1)[-1]
+        if _IMAGE_EXT_RE.search(leaf):
+            has_allowed = True
+        elif _IMAGE_ANY_EXT_RE.search(leaf):
+            has_unsupported = True
+    if has_unsupported:
+        return "unsupported"
+    if has_allowed:
+        return "allowed"
+    return "none"
+
+
+def _image_path_has_unsupported_extension(raw_path: str) -> bool:
+    return _image_path_extension_state(raw_path) == "unsupported"
 
 
 def _image_key_variants(raw_key: str) -> list[str]:
@@ -514,9 +532,7 @@ def unwrap_trusted_wecom_image_url(url: Any) -> str | None:
         inner_path = inner_parts.path or ""
         if not _image_path_is_safe(inner_path):
             return None
-        if _image_path_rejects_webp(inner_path):
-            return None
-        if not _IMAGE_EXT_RE.search(inner_path):
+        if _image_path_extension_state(inner_path) != "allowed":
             return None
         if _image_query_reject_keys(inner_parts.query, allow_single_url=False):
             return None
@@ -538,7 +554,7 @@ def unwrap_trusted_wecom_image_url(url: Any) -> str | None:
         return None
     if not _image_path_is_safe(parts.path or ""):
         return None
-    if _image_path_rejects_webp(parts.path or ""):
+    if _image_path_has_unsupported_extension(parts.path or ""):
         return None
     validated = validate_wecom_url(raw)
     return validated if validated else None
@@ -555,7 +571,12 @@ def wecom_webhook_direct_image_allowed(url: Any) -> bool:
     host = (parts.hostname or "").lower()
     if not host or host.endswith(".") or not _HOST_LABEL_RE.fullmatch(host):
         return False
-    return host in WECOM_WEBHOOK_DIRECT_IMAGE_HOSTS or _is_zdm_image_host(host)
+    return (
+        host in WECOM_WEBHOOK_DIRECT_IMAGE_HOSTS
+        or _is_zdm_image_host(host)
+        or host in {"360buyimg.com", "alicdn.com"}
+        or host.endswith((".360buyimg.com", ".alicdn.com"))
+    )
 
 
 def is_wecom_detail_image_collision(
@@ -581,7 +602,7 @@ def image_dimensions_ok(image: Any) -> bool:
     if image is None:
         return False
     mime = str(getattr(image, "mime", "") or "").strip().lower()
-    if mime not in {"image/jpeg", "image/png"}:
+    if mime not in {"image/jpeg", "image/png", "image/webp"}:
         return False
 
     def _dim(value: Any) -> float | None:

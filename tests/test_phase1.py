@@ -807,7 +807,7 @@ class WebhookFlowTests(TempDirMixin, unittest.TestCase):
         data = r.json()
         self.assertEqual(data["status"], "ok")
         self.assertEqual(data["phase"], "phase3.2")
-        self.assertEqual(data["version"], "1.1.14")
+        self.assertEqual(data["version"], "1.1.15")
         self.assertEqual(data["db"], {"ok": True, "journal_mode": "wal"})
         self.assertTrue(data["dry_run"])
         self.assertFalse(data["telegram"]["configured"])
@@ -1435,7 +1435,7 @@ class TelegramHelperTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
             await bot._run()
             self.assertEqual(menu_calls, 1)
             self.assertEqual(sent, [bot.startup_text])
-            self.assertIn("v1.1.14", bot.startup_text)
+            self.assertIn("v1.1.15", bot.startup_text)
             self.assertEqual(monitor.last_notify_success_ts, 123456)
         finally:
             await bot.stop()
@@ -1535,7 +1535,7 @@ class TelegramHelperTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
             self.assertIn("拉黑 关键词", sent[-1])
             await bot._handle_update({"update_id": 12, "message": {"chat": {"id": 42}, "text": "/unknown"}})
             self.assertIn("暂不支持该指令", sent[-1])
-            self.assertEqual(bot.startup_text, "✅ deal-monitor v1.1.14 已启动（实时监控 · 干跑采样模式）")
+            self.assertEqual(bot.startup_text, "✅ deal-monitor v1.1.15 已启动（实时监控 · 干跑采样模式）")
 
             joined = "\n".join(sent)
             for banned in ("sampled", "xianbao_zdm", "xianbao_haodan", "prefilter:", "dropped_", "reason="):

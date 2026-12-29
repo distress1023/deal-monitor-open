@@ -393,9 +393,7 @@ def _validate_strict_zdm_image_url(url: Any) -> bool:
             return False
         if decoded.strip() in {".", ".."}:
             return False
-    if path.lower().endswith(".webp"):
-        return False
-    if not re.search(r"\.(?:jpg|jpeg|png)$", path, re.IGNORECASE):
+    if not re.search(r"\.(?:jpg|jpeg|png|webp)$", path, re.IGNORECASE):
         return False
     try:
         pairs = parse_qsl(parts.query, keep_blank_values=True)
@@ -1248,7 +1246,7 @@ class MediaFetcher:
                 content_type = (
                     (response.headers.get("content-type") or "").split(";")[0].strip().lower()
                 )
-                if content_type and content_type not in {"image/jpeg", "image/png"}:
+                if content_type and content_type not in ALLOWED_IMAGE_TYPES:
                     return None
                 chunks: list[bytes] = []
                 total = 0
@@ -1263,7 +1261,7 @@ class MediaFetcher:
                 if not content or len(content) > max_bytes:
                     return None
                 detected = detect_image_type(content)
-                if detected not in {"image/jpeg", "image/png"}:
+                if detected not in ALLOWED_IMAGE_TYPES:
                     return None
                 if content_type and content_type != detected:
                     return None
