@@ -1,4 +1,4 @@
-"""v1.1.9 WeCom self-built app outbound notification tests (synthetic/mock data only)."""
+"""v1.1.9/v1.1.10 WeCom self-built app outbound notification tests (synthetic/mock data only)."""
 from __future__ import annotations
 
 import asyncio
@@ -328,7 +328,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         if not compose_path.is_file() or not env_path.is_file():
             # Container test sandbox mounts only app/tests/config; verify version there.
             import app
-            self.assertEqual(app.__version__, "1.1.9")
+            self.assertEqual(app.__version__, "1.1.10")
             return
         compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
         core_env = compose["services"]["deal-monitor"]["environment"]
@@ -340,7 +340,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         env_example = env_path.read_text(encoding="utf-8")
         for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USERS", "WECOM_PROXY_URL"):
             self.assertIn(f"{key}=\n", env_example)
-        self.assertIn('deal-monitor:1.1.9', json.dumps(compose, ensure_ascii=False))
+        self.assertIn('deal-monitor:1.1.10', json.dumps(compose, ensure_ascii=False))
 
     def test_public_url_validation_and_link_priority(self):
         valid = [
@@ -483,6 +483,350 @@ class WeComConfigAndCardTests(unittest.TestCase):
         self.assertIn("企业微信自建应用", status)
         self.assertIn("允许发送", status)
         self.assertNotIn(SECRET, status)
+
+
+    def test_multiline_titles_kind_normalization_and_newline_roundtrip(self):
+        base = _snapshot()
+        for kind, expected_title in (
+            ("hot", "🔥 破底漏价｜示例牌 东北大米"),
+            ("normal", "🟢 常规好价｜示例牌 东北大米"),
+            ("price_drop", "🟢 降价提醒｜示例牌 东北大米"),
+            ("spec_warning", "⚠️ 规格不全｜示例牌 东北大米"),
+        ):
+            card = render_wecom_product_card(base, kind=kind, photo_enabled=False)
+            self.assertEqual(card["title"], expected_title, kind)
+            self.assertIn("\n", card["description"])
+            self.assertNotIn("<b>", card["description"])
+
+        # kind normalization: explicit spec, card_kind spec_warning, tier spec/spec_warning.
+        spec_variants = (
+            (_snapshot(tier="spec"), {}),
+            (_snapshot(tier="spec_warning"), {}),
+            (_snapshot(tier=None, card_kind="spec_warning"), {}),
+            (_snapshot(tier="normal", card_kind="spec_warning"), {}),
+            (_snapshot(), {"kind": "spec"}),
+        )
+        for snap_variant, kwargs in spec_variants:
+            card = render_wecom_product_card(snap_variant, photo_enabled=False, **kwargs)
+            self.assertTrue(card["title"].startswith("⚠️ 规格不全｜"), card["title"])
+            self.assertIn("⚠️ 规格/到手价证据不足，请点开核对", card["description"])
+            self.assertNotIn("券后实付", card["description"])
+            self.assertNotIn("¥0.00", card["description"])
+            built = build_wecom_product_notification(snap_variant, _settings(), **kwargs)
+            self.assertEqual(built["kind"], "wecom:spec_warning")
+
+        # price_reference remains strictly excluded.
+        ref_snap = _snapshot(card_kind="price_reference", tier="normal")
+        self.assertIsNone(render_wecom_product_card(ref_snap, kind="normal", photo_enabled=False))
+        self.assertIsNone(build_wecom_product_notification(ref_snap, _settings(), kind="normal"))
+        # Unknown kind falls back to unit-price + product name; NaN/inf unit price is dropped.
+        fallback = render_wecom_product_card(_snapshot(tier=None, card_kind="deal"), photo_enabled=False)
+        self.assertEqual(fallback["title"], "¥3.99/斤 示例牌 东北大米")
+        for bad in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0):
+            nan_card = render_wecom_product_card(
+                _snapshot(tier=None, card_kind="deal", effective_unit_price=bad), photo_enabled=False
+            )
+            self.assertEqual(nan_card["title"], "示例牌 东北大米", bad)
+            self.assertNotIn("nan", nan_card["description"].lower())
+            self.assertNotIn("inf", nan_card["description"].lower())
+
+        # Newlines survive validate_wecom_meta and _build_message_payload end-to-end.
+        on_settings = _settings(enable_photo_cards=True)
+        off_settings = _settings(enable_photo_cards=False)
+        img_url = "https://img.example.com/main.jpg"
+        snap_photo = _snapshot(
+            main_image_url=img_url, platform="<b>示例商城</b>", spec_summary="<i>5kg</i>",
+        )
+        dummy_img = type("Img", (), {"mime": "image/jpeg", "url": img_url})()
+        for settings, photo, expected_type in (
+            (on_settings, dummy_img, "news"),
+            (off_settings, dummy_img, "textcard"),
+        ):
+            built = build_wecom_product_notification(
+                snap_photo, settings, trusted_product_image=photo,
+            )
+            raw_meta = json.loads(built["reply_markup_json"])["wecom"]
+            validated = validate_wecom_meta(raw_meta)
+            self.assertIsNotNone(validated)
+            self.assertEqual(validated["msgtype"], expected_type)
+            self.assertIn("\n", validated["description"])
+            self.assertNotIn("<b>", validated["description"])
+            self.assertNotIn("<i>", validated["description"])
+            payload = WeComClient._build_message_payload(
+                SimpleNamespace(_agent_id=AGENT), validated, ["Alice"]
+            )
+            if expected_type == "news":
+                self.assertIn("\n", payload["news"]["articles"][0]["description"])
+            else:
+                self.assertIn("\n", payload["textcard"]["description"])
+
+    def test_description_line2_variants_and_line1_line4_rules(self):
+        def render_desc(**overrides):
+            tier = overrides.pop("tier", "normal")
+            base = dict(
+                tier=tier,
+                platform="",
+                spec_summary="",
+                effective_unit_price=3.99,
+                standard_unit_label="元/斤",
+                cash_total_cents=3990,
+                rebate_cash_cents=0,
+                effective_total_cents=3990,
+                price_already_after_rebate=0,
+                rebate_desc="",
+                rebate_points_text="",
+                how_to_buy="",
+                buy_steps_json=None,
+                region_warning=0,
+                region_text="",
+                risk_flags_json=None,
+                size_missing_warning=0,
+            )
+            base.update(overrides)
+            snap = _snapshot(**base)
+            return render_wecom_product_card(snap, photo_enabled=False)["description"]
+
+        # Normal pay + unit; no fake rebate deduction.
+        d = render_desc()
+        self.assertIn("券后实付 ¥39.90（约 ¥3.99/斤）", d)
+        self.assertNotIn("折合", d)
+
+        # Cash + rebate uses effective_total_cents (no double subtraction).
+        d = render_desc(
+            rebate_cash_cents=500, effective_total_cents=3490, effective_unit_price=3.49,
+        )
+        self.assertIn("券后实付 ¥39.90，返 ¥5.00 → 折合 ¥34.90（约 ¥3.49/斤）", d)
+        self.assertNotIn("¥29.90", d)
+
+        # price_already_after_rebate=1 must not deduct again or say 折合.
+        d = render_desc(
+            cash_total_cents=3490, rebate_cash_cents=500, effective_total_cents=3490,
+            effective_unit_price=3.49, price_already_after_rebate=1,
+        )
+        self.assertIn("券后实付 ¥34.90（约 ¥3.49/斤）", d)
+        self.assertNotIn("折合", d)
+        self.assertNotIn("返 ¥5.00", d)
+
+        # Fallback to effective_total_cents when cash missing.
+        d = render_desc(
+            cash_total_cents=None, effective_total_cents=3500, effective_unit_price=3.50,
+        )
+        self.assertIn("券后实付 ¥35.00（约 ¥3.50/斤）", d)
+
+        # Points + amount-less rebate_desc note (no fabricated deduction).
+        d = render_desc(
+            rebate_points_text="积分20", rebate_desc="收货后返卡 ¥5（以页面为准）",
+        )
+        self.assertIn("｜另返积分20", d)
+        self.assertIn("｜收货后返卡", d)
+        self.assertNotIn("折合", d)
+
+        # Rebate branch without unit price omits parentheses.
+        d = render_desc(
+            rebate_cash_cents=500, effective_total_cents=3490, effective_unit_price=None,
+        )
+        self.assertIn("折合 ¥34.90", d)
+        self.assertNotIn("（约", d)
+
+        # Unit-price-only reference.
+        d = render_desc(
+            cash_total_cents=None, effective_total_cents=None, effective_unit_price=3.99,
+        )
+        self.assertIn("单价参考 ¥3.99/斤", d)
+
+        # No-weight price_drop memory-only quote: 本次 ¥X.
+        d = render_desc(
+            tier="price_drop", cash_total_cents=None, effective_total_cents=None,
+            effective_unit_price=None,
+            memory_compare_json=json.dumps({
+                "current_price_cents": 880, "previous_price_cents": 980, "saved_cents": 100,
+            }),
+        )
+        self.assertIn("本次 ¥8.80", d)
+        self.assertIn("▸ 参考：同款上次见过 ¥9.80 → 少花 ¥1.00", d)
+        self.assertNotIn("¥0.00", d)
+
+        # spec_warning omits Line 2 entirely; zero/missing prices never show ¥0.00.
+        d = render_desc(
+            tier="spec", cash_total_cents=0, effective_total_cents=0, effective_unit_price=0,
+        )
+        self.assertNotIn("¥0.00", d)
+        self.assertNotIn("券后实付", d)
+        self.assertNotIn("单价参考", d)
+        self.assertIn("⚠️ 规格/到手价证据不足，请点开核对", d)
+        d = render_desc(
+            cash_total_cents=0, effective_total_cents=0, effective_unit_price=None,
+        )
+        self.assertNotIn("¥0.00", d)
+        self.assertNotIn("券后实付", d)
+        self.assertNotIn("单价参考", d)
+
+        # Line 1 omits empty platform/spec cleanly (no dangling dot).
+        card = render_wecom_product_card(
+            _snapshot(platform="", spec_summary="", partial_spec_text="", how_to_buy=""),
+            photo_enabled=False,
+        )
+        first_line = card["description"].split("\n", 1)[0]
+        self.assertFalse(first_line.startswith("·"))
+        self.assertNotIn(" · ", first_line)
+
+        # Line 4 all warnings exact text and newline separated.
+        card = render_wecom_product_card(
+            _snapshot(
+                tier="spec_warning", risk_flags_json=json.dumps(["调理拼接肉"], ensure_ascii=False),
+                size_missing_warning=1, region_warning=1, region_text="示例地区除外",
+            ),
+            photo_enabled=False,
+        )
+        desc = card["description"]
+        for warning in (
+            "⚠️ 调理拼接肉",
+            "⚠️ 未标抽纸尺寸，请点开确认大小",
+            "⚠️ 规格/到手价证据不足，请点开核对",
+            "⚠️ 限区：示例地区除外",
+        ):
+            self.assertIn(warning, desc)
+        self.assertIn("\n", desc)
+
+    def test_description_line3_reference_priority_and_benchmark_shapes(self):
+        def render_desc(overrides=None, **kwargs):
+            base = dict(
+                platform="", spec_summary="", how_to_buy="", buy_steps_json=None,
+                region_warning=0, region_text="", cash_total_cents=None,
+                effective_total_cents=None, effective_unit_price=None,
+                standard_unit_label="元/斤", cohort_days=0, cohort_median_unit=None,
+                cold_baseline_unit=None, risk_flags_json=None, size_missing_warning=0,
+            )
+            base.update(overrides or {})
+            snap = _snapshot(**base)
+            return render_wecom_product_card(snap, photo_enabled=False, **kwargs)["description"]
+
+        # 1. price_drop memory reference wins over all others.
+        d = render_desc(
+            {
+                "tier": "price_drop",
+                "memory_compare_json": json.dumps({
+                    "previous_price_cents": 9800, "saved_cents": 1000,
+                    "current_price_cents": 8800,
+                }),
+                "cohort_days": 5, "cohort_median_unit": 4.5, "cold_baseline_unit": 4.8,
+            },
+            kind="price_drop",
+            benchmark={"local_days": 5, "median_unit": 4.2},
+        )
+        self.assertIn("▸ 参考：同款上次见过 ¥98.00 → 少花 ¥10.00", d)
+        for forbidden in ("近期参考", "同类参考", "低于品类常识"):
+            self.assertNotIn(forbidden, d)
+
+        # 2. Local exact benchmark supports object attributes and dict.
+        d = render_desc({}, benchmark=SimpleNamespace(local_days=3, median_unit=4.25))
+        self.assertIn("▸ 近期参考：近90天均价 ¥4.25/斤", d)
+        d = render_desc({}, benchmark={"local_days": 7, "median_unit": 3.88})
+        self.assertIn("▸ 近期参考：近90天均价 ¥3.88/斤", d)
+
+        # local_days < 3 falls through to cohort.
+        d = render_desc(
+            {"cohort_days": 5, "cohort_median_unit": 4.5},
+            benchmark={"local_days": 2, "median_unit": 4.2},
+        )
+        self.assertIn("▸ 同类参考：同品类近90天均价 ¥4.50/斤", d)
+        self.assertNotIn("近期参考", d)
+
+        # local exact wins over cohort.
+        d = render_desc(
+            {"cohort_days": 5, "cohort_median_unit": 4.5},
+            benchmark={"local_days": 3, "median_unit": 4.25},
+        )
+        self.assertIn("▸ 近期参考", d)
+        self.assertNotIn("同类参考", d)
+
+        # cohort wins over cold baseline.
+        d = render_desc({"cohort_days": 4, "cohort_median_unit": 4.6, "cold_baseline_unit": 4.9})
+        self.assertIn("▸ 同类参考", d)
+        self.assertNotIn("低于品类常识", d)
+
+        # 4. Cold baseline fallback.
+        d = render_desc({"cold_baseline_unit": 4.9})
+        self.assertIn("▸ 参考：低于品类常识好价线 ¥4.90/斤", d)
+
+        # Non-finite values ignored and fall through safely.
+        d = render_desc(
+            {
+                "cohort_days": 4, "cohort_median_unit": float("inf"),
+                "cold_baseline_unit": 4.9,
+            },
+            benchmark={"local_days": 3, "median_unit": float("nan")},
+        )
+        self.assertIn("▸ 参考：低于品类常识好价线 ¥4.90/斤", d)
+        self.assertNotIn("近期参考", d)
+        self.assertNotIn("同类参考", d)
+
+    def test_description_budget_priority_line4_full_and_line5_safety(self):
+        # Only Line 5 present: safe UTF-8 truncation keeps prefix + >=9B body + ellipsis.
+        long_how = "先领券" + "再下单" * 300
+        snap_l5 = _snapshot(
+            tier="normal", platform="", spec_summary="",
+            cash_total_cents=None, effective_total_cents=None, effective_unit_price=None,
+            memory_compare_json=None, cohort_days=0,
+            cohort_median_unit=None, cold_baseline_unit=None, region_warning=0,
+            region_text="", risk_flags_json=None, size_missing_warning=0,
+            how_to_buy=long_how, buy_steps_json=None,
+        )
+        desc_l5 = render_wecom_product_card(snap_l5, photo_enabled=False)["description"]
+        self.assertTrue(desc_l5.startswith("▸ 怎么买："))
+        self.assertLessEqual(len(desc_l5.encode("utf-8")), 512)
+        body = desc_l5[len("▸ 怎么买："):]
+        self.assertGreaterEqual(len(body.encode("utf-8")), 9)
+        self.assertTrue(desc_l5.endswith("…"))
+
+        # Tight budget: Line 4 reserved full; warnings preserved; Line 5 never dangling.
+        long_region = "限区" * 80
+        snap_tight = _snapshot(
+            tier="normal", platform="平" * 40, spec_summary="规" * 100,
+            cash_total_cents=3990, effective_total_cents=3990, effective_unit_price=3.99,
+            standard_unit_label="元/斤", rebate_desc="说" * 80, rebate_points_text="积" * 80,
+            rebate_cash_cents=0, region_text=long_region, region_warning=1,
+            risk_flags_json=json.dumps(["调理拼接肉"], ensure_ascii=False),
+            size_missing_warning=1, cohort_days=30, cohort_median_unit=4.2,
+            cold_baseline_unit=4.5, how_to_buy="买" * 200, buy_steps_json=None,
+        )
+        desc_tight = render_wecom_product_card(
+            snap_tight, photo_enabled=False,
+            benchmark={"local_days": 10, "median_unit": 4.1},
+        )["description"]
+        self.assertLessEqual(len(desc_tight.encode("utf-8")), 512)
+        self.assertIn("⚠️ 调理拼接肉", desc_tight)
+        self.assertIn("⚠️ 未标抽纸尺寸，请点开确认大小", desc_tight)
+        self.assertIn("⚠️ 限区：", desc_tight)
+        # Tight budget leaves <9B body budget for Line 5 -> whole line omitted (no dangling prefix).
+        self.assertNotIn("▸ 怎么买：", desc_tight)
+        expected_region = truncate_utf8("限区" * 80, 100)
+        self.assertIn(f"⚠️ 限区：{expected_region}", desc_tight)
+        # Display order stays Line 1 -> Line 5; warnings reserve space before optional lines.
+        self.assertLess(desc_tight.index("券后实付"), desc_tight.index("⚠️ 调理拼接肉"))
+        # Ensure no HTML tags from raw fields and newlines preserved.
+        self.assertNotIn("<", desc_tight)
+        self.assertIn("\n", desc_tight)
+        # All four warnings for spec_warning, Line 2 omitted, no ¥0.00.
+        snap_all = _snapshot(
+            tier="spec", cash_total_cents=0, effective_total_cents=0, effective_unit_price=0,
+            risk_flags_json=json.dumps(["调理拼接肉"], ensure_ascii=False),
+            size_missing_warning=1, region_text="很长的限区" * 50, region_warning=1,
+            how_to_buy="买" * 200, platform="平" * 40, spec_summary="规" * 100,
+            cohort_days=30, cohort_median_unit=4.2, cold_baseline_unit=4.5,
+        )
+        desc_all = render_wecom_product_card(snap_all, photo_enabled=False)["description"]
+        self.assertLessEqual(len(desc_all.encode("utf-8")), 512)
+        for warning in (
+            "⚠️ 调理拼接肉",
+            "⚠️ 未标抽纸尺寸，请点开确认大小",
+            "⚠️ 规格/到手价证据不足，请点开核对",
+            "⚠️ 限区：",
+        ):
+            self.assertIn(warning, desc_all)
+        self.assertNotIn("¥0.00", desc_all)
+        self.assertNotIn("券后实付", desc_all)
+        self.assertNotIn("单价参考", desc_all)
 
 
 class WeComClientTests(unittest.IsolatedAsyncioTestCase):
@@ -1727,7 +2071,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(logging.NullHandler())
-        self.assertEqual(data["version"], "1.1.9")
+        self.assertEqual(data["version"], "1.1.10")
         self.assertEqual(
             set(data["wecom"].keys()),
             {"configured", "partially_configured", "ready", "allowed", "recipients", "custom_proxy", "reason"},
@@ -1738,6 +2082,83 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
         dumped = json.dumps(data["wecom"], ensure_ascii=False)
         for hidden in (SECRET, CORP, str(AGENT), "Alice", "Bob"):
             self.assertNotIn(hidden, dumped)
+
+    async def test_main_passes_outcome_benchmark_to_wecom_reference_line(self):
+        import dataclasses
+        from unittest import mock
+
+        tmp = _tempdir(self)
+        db = str(tmp / "benchmark.db")
+        init_db(db)
+
+        def analysis():
+            return LLMAnalysis.model_validate({
+                "is_target_deal": True, "category": "面点-常规猪肉水饺馄饨", "brand": "三全",
+                "series_or_product": "猪肉水饺", "brand_tier": "head", "platform": "京东",
+                "price_scope": "order_total", "price_already_after_rebate": False,
+                "final_cash_price": 8.0, "rebate_scope": "none", "rebate_cash_value": 0,
+                "rebate_points_text": None, "rebate_desc": "", "unit_spec_value": 500,
+                "unit_spec_unit": "g", "packs_per_item": 1, "buy_quantity": 1,
+                "tissue_layers": None, "tissue_size": None, "is_genuine_import": False,
+                "import_origin_evidence": None, "evidence_quotes": ["8元"], "uncertainties": [],
+                "parse_confidence": "high", "region_restriction": None, "how_to_buy": "下单1件",
+                "risk_flags": [],
+            })
+
+        class FakeDeepSeek:
+            model = "fake"
+
+            async def analyze(self, deal, quota_check=None):
+                return analysis()
+
+        settings = _settings(
+            tmp, db_path=db, tg_bot_token="test-bot-token", tg_allowed_chat_id=OWNER,
+            tg_broadcast_chat_ids=(), enable_photo_cards=False,
+        )
+        fake_benchmark = SimpleNamespace(
+            local_days=7, median_unit=2.50, cohort_days=0,
+            cohort_median_unit=None, cold_baseline_unit=None,
+        )
+        captured_benchmarks = []
+        real_eval = main.evaluate_analysis
+
+        async def wrapped_eval(*args, **kwargs):
+            outcome = await real_eval(*args, **kwargs)
+            return dataclasses.replace(outcome, benchmark=fake_benchmark)
+
+        orig_build = main.build_wecom_product_notification
+
+        def spy_build(*args, **kwargs):
+            captured_benchmarks.append(kwargs.get("benchmark"))
+            return orig_build(*args, **kwargs)
+
+        app = SimpleNamespace(state=SimpleNamespace(
+            settings=settings, deepseek=FakeDeepSeek(), xianbao_client=None,
+            xianbao_public=None, rules=load_rules(DEFAULT_RULES_EXAMPLE),
+            media_fetcher=None, dispatcher=None, bot=None, dairy_import_only=False,
+            wecom_client=object(),
+        ))
+        deal = parse_xianbao_payload({
+            "title": "三全 猪肉水饺 500g 8元", "summary": "实付8元", "price_raw": "8",
+            "url": "https://www.smzdm.com/p/900000001/",
+        })
+        eid = insert_event(
+            db, deal=deal, decision=DECISION_PENDING, reason="pending_llm;prefilter:none", now=T0,
+        )
+        with mock.patch.object(main, "evaluate_analysis", side_effect=wrapped_eval), \
+             mock.patch.object(main, "build_wecom_product_notification", side_effect=spy_build):
+            await main._process_pending_event(app, eid)
+        self.assertTrue(captured_benchmarks)
+        self.assertIs(captured_benchmarks[0], fake_benchmark)
+        with closing(connect(db)) as conn:
+            row = dict(conn.execute("SELECT * FROM notify_queue WHERE kind LIKE 'wecom:%'").fetchone())
+        meta = json.loads(row["reply_markup_json"])["wecom"]
+        self.assertIn("▸ 近期参考：近90天均价 ¥2.50/斤", meta["description"])
+        self.assertIn("\n", meta["description"])
+        self.assertTrue(meta["title"].startswith("🟢 常规好价｜"), meta["title"])
+        self.assertNotIn("上次实买", meta["description"])
+        self.assertNotIn("历史新低", meta["description"])
+
 
     def test_rollback_stop_mechanism_and_old_channel_isolation(self):
         tmp = _tempdir(self)

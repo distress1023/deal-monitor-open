@@ -13,7 +13,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.9}
+    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.10}
     container_name: ${DEAL_MONITOR_CONTAINER_NAME:-deal-monitor}
     restart: unless-stopped
     init: true
@@ -90,7 +90,7 @@ services:
       dockerfile: Dockerfile
       args:
         XB_PUSH_SHA256: "7340d53fb3d4360e36d06853eb59a87f5d0b4a644ed656a56e697feef78b573f"
-    image: ${XIANBAO_PUSHER_IMAGE:-deal-monitor-xianbao-pusher:1.1.9}
+    image: ${XIANBAO_PUSHER_IMAGE:-deal-monitor-xianbao-pusher:1.1.10}
     container_name: ${XIANBAO_PUSHER_CONTAINER_NAME:-xianbao-pusher}
     restart: unless-stopped
     init: true

@@ -1,4 +1,4 @@
-"""v1.1.9 Enterprise WeChat (WeCom) self-built app outbound notifications.
+"""v1.1.10 Enterprise WeChat (WeCom) self-built app outbound notifications.
 
 This module is intentionally independent from Telegram rendering:
   * Public cards are rebuilt from public snapshot fields only (never TG HTML,
@@ -16,6 +16,7 @@ import html as html_lib
 import ipaddress
 import json
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -317,6 +318,7 @@ def select_wecom_link(snapshot: Any) -> str | None:
 
 
 def _wecom_plain(value: Any) -> str:
+    """Sanitize a single raw field (never an assembled multi-line description)."""
     text = html_lib.unescape(str(value or ""))
     text = re.sub(r"<[^>]{0,400}>", "", text)
     text = text.replace("<", "").replace(">", "")
@@ -324,8 +326,7 @@ def _wecom_plain(value: Any) -> str:
         ch if (ord(ch) >= 32 and not ch.isspace()) else " "
         for ch in text
     )
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def truncate_utf8(text: Any, max_bytes: int, *, ellipsis: str = "…") -> str:
@@ -353,25 +354,67 @@ def truncate_utf8(text: Any, max_bytes: int, *, ellipsis: str = "…") -> str:
     return result
 
 
-def _format_unit_price(snapshot: Any) -> str:
-    get = (lambda k, d=None: snapshot.get(k, d)) if isinstance(snapshot, dict) else (
-        lambda k, d=None: getattr(snapshot, k, d)
-    )
-    price = get("effective_unit_price")
-    label = str(get("standard_unit_label") or "")
-    if price is None:
-        price = get("partial_unit_price")
-        label = str(get("partial_unit_suffix") or label)
+def _obj_get(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
     try:
-        numeric = float(price) if price is not None else 0.0
+        return getattr(obj, key, default)
+    except Exception:
+        return default
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
     except (TypeError, ValueError):
-        numeric = 0.0
-    if numeric <= 0:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _positive_finite(value: Any) -> float | None:
+    number = _finite_float(value)
+    if number is None or number <= 0:
+        return None
+    return number
+
+
+def _json_dict(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _unit_suffix(snapshot: Any) -> str:
+    label = str(_snapshot_get(snapshot, "standard_unit_label") or "")
+    if not label:
+        label = str(_snapshot_get(snapshot, "partial_unit_suffix") or "")
+    if label.startswith("元/"):
+        label = label[2:]
+    label = label.lstrip("/")
+    return _wecom_plain(label)
+
+
+def _format_unit_price(snapshot: Any) -> str:
+    price_raw = _snapshot_get(snapshot, "effective_unit_price")
+    label = str(_snapshot_get(snapshot, "standard_unit_label") or "")
+    if price_raw is None:
+        price_raw = _snapshot_get(snapshot, "partial_unit_price")
+        label = str(_snapshot_get(snapshot, "partial_unit_suffix") or label)
+    numeric = _positive_finite(price_raw)
+    if numeric is None:
         return ""
     suffix = label.strip()
     if suffix.startswith("元/"):
         suffix = suffix[2:]
-    suffix = suffix.lstrip("/")
+    suffix = _wecom_plain(suffix.lstrip("/"))
     price_text = f"¥{numeric:.2f}"
     return f"{price_text}/{suffix}" if suffix else price_text
 
@@ -396,101 +439,277 @@ def _risk_flags(snapshot: Any) -> list[str]:
     return []
 
 
-def _describe_product(snapshot: Any) -> str:
-    required: list[str] = []
+_WECOM_TITLE_BADGES = {
+    "hot": "🔥 破底漏价",
+    "normal": "🟢 常规好价",
+    "price_drop": "🟢 降价提醒",
+    "spec_warning": "⚠️ 规格不全",
+}
+_WECOM_PLATFORM_MAX_BYTES = 36
+_WECOM_SPEC_MAX_BYTES = 96
+_WECOM_REBATE_TEXT_MAX_BYTES = 48
+_WECOM_REGION_MAX_BYTES = 100
+_WECOM_BUY_PREFIX = "▸ 怎么买："
+_WECOM_BUY_PREFIX_BYTES = len(_WECOM_BUY_PREFIX.encode("utf-8"))
+_WECOM_LINE5_MIN_BODY_BYTES = 9
+
+
+def _normalize_product_kind(snapshot: Any, kind: str | None = None) -> str | None:
+    """Normalize product WeCom kind; price_reference is always strictly excluded."""
+    card_kind = str(_snapshot_get(snapshot, "card_kind") or "").strip().lower()
+    if card_kind == "price_reference":
+        return None
+    tier = str(_snapshot_get(snapshot, "tier") or "").strip().lower()
+    explicit = str(kind or "").strip().lower()
+    if explicit == "spec" or card_kind == "spec_warning" or tier in {"spec", "spec_warning"}:
+        return "spec_warning"
+    if explicit in WECOM_PRODUCT_KINDS:
+        return explicit
+    if tier in WECOM_PRODUCT_KINDS:
+        return tier
+    if card_kind in WECOM_PRODUCT_KINDS:
+        return card_kind
+    return None
+
+
+def _product_title(snapshot: Any, kind: str | None, name: str, price_text: str) -> str:
+    badge = _WECOM_TITLE_BADGES.get(str(kind or ""))
+    if badge:
+        raw = f"{badge}｜{name or '好价商品'}"
+    else:
+        raw = " ".join(p for p in (price_text, name) if p) or name or "好价商品"
+    return truncate_utf8(raw, WECOM_TITLE_MAX_BYTES)
+
+
+def _desc_line1(snapshot: Any) -> str | None:
+    platform = truncate_utf8(
+        _wecom_plain(_snapshot_get(snapshot, "platform") or ""),
+        _WECOM_PLATFORM_MAX_BYTES,
+    )
+    spec = truncate_utf8(
+        _wecom_plain(
+            _snapshot_get(snapshot, "spec_summary")
+            or _snapshot_get(snapshot, "partial_spec_text")
+            or ""
+        ),
+        _WECOM_SPEC_MAX_BYTES,
+    )
+    parts = [p for p in (platform, spec) if p]
+    return " · ".join(parts) if parts else None
+
+
+def _desc_line2(snapshot: Any, kind: str | None) -> str | None:
+    if kind == "spec_warning":
+        return None
+    cash = _finite_float(_snapshot_get(snapshot, "cash_total_cents"))
+    rebate = _finite_float(_snapshot_get(snapshot, "rebate_cash_cents"))
+    eff_total = _finite_float(_snapshot_get(snapshot, "effective_total_cents"))
+    eff_unit = _finite_float(_snapshot_get(snapshot, "effective_unit_price"))
+    has_cash = cash is not None and cash > 0
+    has_rebate = rebate is not None and rebate > 0
+    has_eff_total = eff_total is not None and eff_total > 0
+    has_eff_unit = eff_unit is not None and eff_unit > 0
+    unit_price = _format_unit_price(snapshot)
+    memory = _json_dict(_snapshot_get(snapshot, "memory_compare_json"))
+
+    # No-weight price_drop memory-only quote: no total / effective unit fields.
+    if kind == "price_drop" and not (has_cash or has_eff_total or has_eff_unit):
+        current = _positive_finite((memory or {}).get("current_price_cents"))
+        if current is not None:
+            return f"本次 ¥{current / 100:.2f}"
+
+    price_already_after = bool(_snapshot_get(snapshot, "price_already_after_rebate"))
+    if has_cash and has_rebate and not price_already_after:
+        eff = eff_total if has_eff_total else (cash - rebate if cash > rebate else None)
+        if eff is not None and eff > 0:
+            line = (
+                f"券后实付 ¥{cash / 100:.2f}，返 ¥{rebate / 100:.2f} "
+                f"→ 折合 ¥{eff / 100:.2f}"
+            )
+            if unit_price:
+                line += f"（约 {unit_price}）"
+            return line
+
+    pay = cash if has_cash else (eff_total if has_eff_total else None)
+    if pay is not None and pay > 0:
+        line = f"券后实付 ¥{pay / 100:.2f}"
+        if unit_price:
+            line += f"（约 {unit_price}）"
+        points = truncate_utf8(
+            _wecom_plain(_snapshot_get(snapshot, "rebate_points_text") or ""),
+            _WECOM_REBATE_TEXT_MAX_BYTES,
+        )
+        if points and points.lower() not in {"无", "none", "0"}:
+            line += f"｜另返{points}"
+        desc = truncate_utf8(
+            _wecom_plain(_snapshot_get(snapshot, "rebate_desc") or ""),
+            _WECOM_REBATE_TEXT_MAX_BYTES,
+        )
+        if desc and desc.lower() not in {"无", "none", "0"} and desc not in line:
+            line += f"｜{desc}"
+        return line
+
+    if unit_price:
+        return f"单价参考 {unit_price}"
+    return None
+
+
+def _desc_line3(snapshot: Any, kind: str | None, benchmark: Any = None) -> str | None:
+    suffix = _unit_suffix(snapshot)
+    suffix_text = f"/{suffix}" if suffix else ""
+
+    memory = _json_dict(_snapshot_get(snapshot, "memory_compare_json"))
+    if kind == "price_drop" and memory:
+        prev = _positive_finite(memory.get("previous_price_cents"))
+        saved = _positive_finite(memory.get("saved_cents"))
+        if prev is not None and saved is not None:
+            return (
+                f"▸ 参考：同款上次见过 ¥{prev / 100:.2f} "
+                f"→ 少花 ¥{saved / 100:.2f}"
+            )
+
+    if benchmark is not None:
+        local_days = _finite_float(_obj_get(benchmark, "local_days"))
+        median = _obj_get(benchmark, "median_unit", None)
+        if median is None:
+            median = _obj_get(benchmark, "local_median_unit", None)
+        if median is None:
+            median = _obj_get(benchmark, "local_avg_unit", None)
+        median_f = _positive_finite(median)
+        if local_days is not None and local_days >= 3 and median_f is not None:
+            return f"▸ 近期参考：近90天均价 ¥{median_f:.2f}{suffix_text}"
+
+    cohort_days = _snapshot_get(snapshot, "cohort_days")
+    cohort_median = _snapshot_get(snapshot, "cohort_median_unit")
+    if cohort_days is None and benchmark is not None:
+        cohort_days = _obj_get(benchmark, "cohort_days")
+    if cohort_median is None and benchmark is not None:
+        cohort_median = _obj_get(benchmark, "cohort_median_unit")
+    cohort_days_f = _finite_float(cohort_days)
+    cohort_med_f = _positive_finite(cohort_median)
+    if cohort_days_f is not None and cohort_days_f >= 3 and cohort_med_f is not None:
+        return f"▸ 同类参考：同品类近90天均价 ¥{cohort_med_f:.2f}{suffix_text}"
+
+    cold = _snapshot_get(snapshot, "cold_baseline_unit")
+    if cold is None and benchmark is not None:
+        cold = _obj_get(benchmark, "cold_baseline_unit")
+    cold_f = _positive_finite(cold)
+    if cold_f is not None:
+        return f"▸ 参考：低于品类常识好价线 ¥{cold_f:.2f}{suffix_text}"
+    return None
+
+
+def _desc_line4(snapshot: Any, kind: str | None) -> str | None:
+    warnings: list[str] = []
     risk = _risk_flags(snapshot)
     if any("调理" in flag or "拼接" in flag for flag in risk):
-        required.append("⚠️调理拼接肉")
+        warnings.append("⚠️ 调理拼接肉")
     if _snapshot_get(snapshot, "size_missing_warning"):
-        required.append("⚠️未标抽纸尺寸")
-    tier = str(_snapshot_get(snapshot, "tier") or "").strip().lower()
-    card_kind = str(_snapshot_get(snapshot, "card_kind") or "").strip().lower()
-    if tier == "spec_warning" or card_kind == "spec_warning":
-        required.append("⚠️规格不全")
-    region_text = _wecom_plain(_snapshot_get(snapshot, "region_text") or "")
+        warnings.append("⚠️ 未标抽纸尺寸，请点开确认大小")
+    if kind == "spec_warning":
+        warnings.append("⚠️ 规格/到手价证据不足，请点开核对")
+    region_text = truncate_utf8(
+        _wecom_plain(_snapshot_get(snapshot, "region_text") or ""),
+        _WECOM_REGION_MAX_BYTES,
+    )
     if _snapshot_get(snapshot, "region_warning") and region_text:
-        required.append(f"限区：{truncate_utf8(region_text, 180)}")
+        warnings.append(f"⚠️ 限区：{region_text}")
+    return "\n".join(warnings) if warnings else None
 
-    optional: list[str] = []
-    cash_cents = _snapshot_get(snapshot, "cash_total_cents")
-    if cash_cents is not None:
-        try:
-            optional.append(f"实付¥{int(cash_cents) / 100:.2f}")
-        except (TypeError, ValueError):
-            pass
-    elif _snapshot_get(snapshot, "effective_total_cents") is not None:
-        try:
-            optional.append(f"实付¥{int(_snapshot_get(snapshot, 'effective_total_cents')) / 100:.2f}")
-        except (TypeError, ValueError):
-            pass
-    buy_qty = _snapshot_get(snapshot, "buy_quantity")
-    if buy_qty is not None:
-        try:
-            qty = float(buy_qty)
-            if qty > 0:
-                qty_text = str(int(qty)) if qty.is_integer() else f"{qty:g}"
-                optional.append(f"{qty_text}件")
-        except (TypeError, ValueError):
-            pass
-    packs = _snapshot_get(snapshot, "packs_per_item")
-    if packs is not None and buy_qty is not None:
-        try:
-            if float(packs) > 1:
-                pv = float(packs)
-                pv_text = str(int(pv)) if pv.is_integer() else f"{pv:g}"
-                optional.append(f"每件{pv_text}盒/包")
-        except (TypeError, ValueError):
-            pass
-    spec = _wecom_plain(_snapshot_get(snapshot, "spec_summary") or _snapshot_get(snapshot, "partial_spec_text") or "")
-    if spec:
-        optional.append(spec)
-    rebate_desc = _wecom_plain(_snapshot_get(snapshot, "rebate_desc") or "")
-    rebate_points = _wecom_plain(_snapshot_get(snapshot, "rebate_points_text") or "")
-    rebate_cash = _snapshot_get(snapshot, "rebate_cash_cents")
-    rebate_parts: list[str] = []
-    if rebate_desc and rebate_desc.lower() not in {"无", "none", "0"}:
-        rebate_parts.append(rebate_desc)
-    if rebate_points and rebate_points not in rebate_parts:
-        rebate_parts.append(rebate_points)
-    if not rebate_parts and rebate_cash:
-        try:
-            if int(rebate_cash) > 0:
-                rebate_parts.append(f"返卡¥{int(rebate_cash) / 100:.2f}")
-        except (TypeError, ValueError):
-            pass
-    if rebate_parts:
-        optional.append("｜".join(rebate_parts))
-    platform = _wecom_plain(_snapshot_get(snapshot, "platform") or "")
-    if platform:
-        optional.append(platform)
+
+def _desc_line5(snapshot: Any) -> str | None:
     how = _wecom_plain(_snapshot_get(snapshot, "how_to_buy") or "")
     if not how:
         steps_raw = _snapshot_get(snapshot, "buy_steps_json")
+        steps: list[str] = []
+        parsed_steps: Any = None
         if isinstance(steps_raw, str) and steps_raw.strip():
             try:
-                steps = json.loads(steps_raw)
-                if isinstance(steps, list) and steps:
-                    how = _wecom_plain(steps[0])
+                parsed_steps = json.loads(steps_raw)
             except (TypeError, ValueError):
-                pass
-    if how:
-        optional.append(how)
+                parsed_steps = None
+        elif isinstance(steps_raw, (list, tuple)):
+            parsed_steps = steps_raw
+        if isinstance(parsed_steps, (list, tuple)):
+            for step in parsed_steps:
+                cleaned = _wecom_plain(step)
+                if cleaned:
+                    steps.append(cleaned)
+        how = "；".join(steps)
+    if not how:
+        return None
+    return _WECOM_BUY_PREFIX + how
 
-    required_text = "｜".join(p for p in required if p)
-    optional_text = "｜".join(p for p in optional if p)
-    if not required_text:
-        return truncate_utf8(optional_text or "查看商品详情", WECOM_DESC_MAX_BYTES)
-    req = truncate_utf8(required_text, WECOM_DESC_MAX_BYTES)
-    if not optional_text:
-        return req
-    sep = "｜"
-    remaining = WECOM_DESC_MAX_BYTES - len(req.encode("utf-8")) - len(sep.encode("utf-8"))
-    if remaining <= 0:
-        return req
-    opt = truncate_utf8(optional_text, remaining)
-    if not opt or opt == "…":
-        return req
-    return f"{req}{sep}{opt}"
+
+def _describe_product(
+    snapshot: Any,
+    *,
+    kind: str | None = None,
+    benchmark: Any = None,
+) -> str:
+    """Structured 5-line plain-text description with strict 512 UTF-8 byte budget.
+
+    Warnings (Line 4) are reserved in full first; then budget priority is
+    Line 2 -> Line 1 -> Line 3 -> Line 5 (newline separators count 1 byte each).
+    Display order stays Line 1 -> Line 5. No _wecom_plain call on assembled lines.
+    """
+    candidates: dict[int, str | None] = {
+        1: _desc_line1(snapshot),
+        2: _desc_line2(snapshot, kind),
+        3: _desc_line3(snapshot, kind, benchmark),
+        4: _desc_line4(snapshot, kind),
+        5: _desc_line5(snapshot),
+    }
+    entries: dict[int, str] = {}
+    remaining = WECOM_DESC_MAX_BYTES
+
+    line4 = candidates.get(4)
+    if line4:
+        line4_bytes = len(line4.encode("utf-8"))
+        if line4_bytes <= WECOM_DESC_MAX_BYTES:
+            entries[4] = line4
+            remaining -= line4_bytes
+        else:  # defensive; pre-truncated fields keep Line 4 far below the cap
+            entries[4] = truncate_utf8(line4, WECOM_DESC_MAX_BYTES)
+            remaining = 0
+
+    def _add_plain_line(key: int) -> None:
+        nonlocal remaining
+        text = candidates.get(key)
+        if not text:
+            return
+        sep = 1 if entries else 0
+        available = remaining - sep
+        if available <= 0:
+            return
+        line = truncate_utf8(text, available)
+        if not line:
+            return
+        entries[key] = line
+        remaining -= sep + len(line.encode("utf-8"))
+
+    for key in (2, 1, 3):
+        _add_plain_line(key)
+
+    line5 = candidates.get(5)
+    if line5:
+        sep = 1 if entries else 0
+        available = remaining - sep
+        body_budget = available - _WECOM_BUY_PREFIX_BYTES
+        if body_budget >= _WECOM_LINE5_MIN_BODY_BYTES:
+            body = (
+                line5[len(_WECOM_BUY_PREFIX):]
+                if line5.startswith(_WECOM_BUY_PREFIX)
+                else line5
+            )
+            body_text = truncate_utf8(body, body_budget)
+            if body_text and body_text != "…":
+                line = _WECOM_BUY_PREFIX + body_text
+                entries[5] = line
+                remaining -= sep + len(line.encode("utf-8"))
+
+    ordered = "\n".join(str(entries[k]) for k in (1, 2, 3, 4, 5) if k in entries)
+    return ordered or "查看商品详情"
 
 
 def render_wecom_product_card(
@@ -499,14 +718,19 @@ def render_wecom_product_card(
     url: str | None = None,
     trusted_product_image: Any = None,
     photo_enabled: bool = True,
+    kind: str | None = None,
+    benchmark: Any = None,
 ) -> dict[str, Any] | None:
     """Build a public product card (news or textcard) from snapshot fields only."""
+    if str(_snapshot_get(snapshot, "card_kind") or "").strip().lower() == "price_reference":
+        return None
     link = url if url is not None else select_wecom_link(snapshot)
     if link is None:
         return None
     link = validate_wecom_url(link)
     if not link:
         return None
+    normalized_kind = _normalize_product_kind(snapshot, kind)
     price_text = _format_unit_price(snapshot)
     name = _wecom_plain(
         _snapshot_get(snapshot, "product_name")
@@ -516,9 +740,8 @@ def render_wecom_product_card(
             ) if p
         )
     )
-    title_raw = " ".join(p for p in (price_text, name) if p) or name or "好价商品"
-    title = truncate_utf8(title_raw, WECOM_TITLE_MAX_BYTES)
-    description = _describe_product(snapshot)
+    title = _product_title(snapshot, normalized_kind, name, price_text)
+    description = _describe_product(snapshot, kind=normalized_kind, benchmark=benchmark)
 
     picurl: str | None = None
     if photo_enabled and trusted_product_image is not None:
@@ -619,17 +842,20 @@ def build_wecom_product_notification(
     kind: str | None = None,
     trusted_product_image: Any = None,
     source_article_id: str | None = None,
+    benchmark: Any = None,
 ) -> dict[str, Any] | None:
     """Build the queue payload for a product WeCom child task (None when skipped)."""
     if not bool(getattr(settings, "wecom_configured", False)):
         return None
     if bool(getattr(settings, "dry_run", True)):
         return None
-    tier = str(kind or _snapshot_get(snapshot, "tier") or "").strip().lower()
-    if tier not in WECOM_PRODUCT_KINDS:
+    normalized_kind = _normalize_product_kind(snapshot, kind)
+    if normalized_kind not in WECOM_PRODUCT_KINDS:
         return None
     card = render_wecom_product_card(
         snapshot,
+        kind=normalized_kind,
+        benchmark=benchmark,
         trusted_product_image=trusted_product_image,
         photo_enabled=bool(getattr(settings, "enable_photo_cards", False)),
     )
@@ -641,16 +867,12 @@ def build_wecom_product_notification(
     meta = _make_public_meta(
         card, to_users=getattr(settings, "wecom_to_users", ()) or (), binding=binding
     )
-    price = _snapshot_get(snapshot, "effective_unit_price")
-    try:
-        unit_price = float(price) if price is not None else None
-    except (TypeError, ValueError):
-        unit_price = None
+    price = _positive_finite(_snapshot_get(snapshot, "effective_unit_price"))
     return {
-        "kind": f"wecom:{tier}",
+        "kind": f"wecom:{normalized_kind}",
         "html_text": _plain_preview(card),
         "reply_markup_json": json.dumps({"wecom": meta}, ensure_ascii=False),
-        "unit_price": unit_price,
+        "unit_price": price,
         "source_article_id": source_article_id,
     }
 
@@ -1236,24 +1458,30 @@ def mock_preview_cards() -> dict[str, dict[str, Any]]:
     summary = {
         "tier": "normal",
         "card_kind": "deal",
-        "effective_unit_price": 3.99,
+        "effective_unit_price": 3.49,
         "standard_unit_label": "元/斤",
         "product_name": "示例牌 东北大米",
         "cash_total_cents": 3990,
+        "rebate_cash_cents": 500,
+        "effective_total_cents": 3490,
+        "price_already_after_rebate": 0,
         "buy_quantity": 1,
         "packs_per_item": 1,
         "spec_summary": "5kg，共 10 斤",
-        "rebate_desc": "收货后返卡 ¥5（以页面为准）",
+        "rebate_desc": "",
+        "rebate_points_text": "",
         "platform": "示例商城",
+        "cohort_days": 12,
+        "cohort_median_unit": 4.29,
         "how_to_buy": "领券后下单 1 件",
         "region_text": "示例地区除外",
         "region_warning": 1,
         "risk_flags_json": None,
         "size_missing_warning": 0,
-        "main_image_url": "https://img.example.com/mock-main.jpg",
-        "detail_image_url": None,
         "buy_url": "",
         "source_url": "https://www.smzdm.com/p/900000001/",
+        "main_image_url": "https://img.example.com/mock-main.jpg",
+        "detail_image_url": None,
     }
     textcard = render_wecom_product_card(summary, photo_enabled=False)
     mock_image = type(

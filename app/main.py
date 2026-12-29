@@ -841,14 +841,16 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 "ttl_seconds": 7200,
             })
 
-    # v1.1.9 WeCom self-built app outbound accompaniment (product cards only).
+    # v1.1.9/v1.1.10 WeCom self-built app outbound accompaniment (product cards only).
     # All public link/image checks happen outside the commit transaction.
     wecom_notification: dict[str, Any] | None = None
     wecom_cancel_reason: str | None = None
     wecom_client = getattr(app.state, "wecom_client", None)
     if notification is not None:
         notification_kind = str(notification.get("kind") or "")
-        if card_snapshot is not None and notification_kind in WECOM_PRODUCT_KINDS:
+        if card_snapshot is not None and (
+            notification_kind in WECOM_PRODUCT_KINDS or notification_kind == "spec"
+        ):
             if wecom_allowed_to_send(runtime, wecom_client) and runtime.tg_enabled:
                 try:
                     trusted_product_image = None
@@ -867,6 +869,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                         kind=notification_kind,
                         trusted_product_image=trusted_product_image,
                         source_article_id=source_article_id,
+                        benchmark=getattr(outcome, "benchmark", None),
                     )
                 except Exception:
                     logger.warning("企业微信商品卡构建失败 event_id=%s（已跳过，不影响 TG）", event_id)
@@ -1104,7 +1107,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.9 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.10 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -1376,7 +1379,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.9: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (news/textcard) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.10: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

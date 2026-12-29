@@ -1,8 +1,10 @@
-# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.9）
+# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.10）
 
 用一个 Telegram 私聊机器人，查看快消日用品好价、记录个人实付、回看家庭月度花费。适合个人在 **Linux / VPS / NAS** 上用 **Docker Compose V2** 自托管，也支持先在空目录完成本机自检，再逐项接入 Telegram、DeepSeek 与线报酷。
 
 本仓库为脱敏后的通用版本，不包含任何个人地区偏好、真实订单截图、实盘统计或私有部署路径。模板默认采用保守配置：干跑（`DRY_RUN=true`）、关闭商品图片、关闭自动月报、关闭关注群广播（`WATCH_BROADCAST_ENABLED=false`，关注提醒默认仅私聊）、纯牛奶/酸奶进口门禁默认关闭（`dairy_import_only: false`，可用 `DAIRY_IMPORT_ONLY` 显式覆盖）、企业微信自建应用默认关闭（五项 `WECOM_*` 全部留空）、每日模型调用上限 10 次、地区留空，方便先跑通再按需开启。
+
+**v1.1.10 企微卡片多行美化与公开参考行情（零 Schema 变更，`WECOM_FORMAT_VERSION="1"` 不变）：** 商品卡标题按类型增加徽章：`🔥 破底漏价｜品名`、`🟢 常规好价｜品名`、`🟢 降价提醒｜品名`、`⚠️ 规格不全｜品名`，未知类型回退 `{单价} {品名}`；显式 `spec`、`card_kind=spec_warning`、`tier∈{spec,spec_warning}` 统一归为 `spec_warning`，并继续严格排除 `price_reference`。正文改为安全保留 `\n` 的 5 行结构化纯文本（仅单字段调用清洗函数、不对拼装多行二次清洗、逐行截断）：Line1 平台 · 规格；Line2 价格（规格不全省略；返卡分支用 `effective_total_cents` 防重复扣返卡；其他分支写实付/单价并附积分或返卡说明且绝不出现 `¥0.00`/不捏造扣减；无克重 `price_drop` 写 `本次 ¥X`）；Line3 公开参考行情按 `price_drop` 同款上次见过记忆 → 本地 90 天均价（`local_days≥3` 且 `median_unit>0`）→ 同品类 90 天均价（`cohort_days≥3` 且 `cohort_median_unit>0`）→ 品类常识好价线严格只取首项；Line4 必显警示（调理拼接肉/未标抽纸尺寸/规格到手价证据不足/限区）以 `\n` 连接；Line5 `▸ 怎么买：` 买法步骤。严格 512 UTF-8 字节预算：预截平台 ≤36B、规格 ≤96B、返卡文字 ≤48B、限区 ≤100B，优先级 `Line4 > Line2 > Line1 > Line3 > Line5`（`\n` 计 1 字节）；Line5 前缀占 16B，剩余正文不足 9B 时整行省略，绝不留下悬空前缀或截断 UTF-8。`main.py` 将 `outcome.benchmark` 传入卡片构建用于本地参考行情；零 Schema 变更（仍 20 表、`notify_queue` 23 列、23 索引不变）。
 
 **v1.1.9 企业微信自建应用通知（可选，默认关闭，零 Schema 变更）：** 新增独立企业微信自建应用出站通道，保留全部 TG 功能，不新增公共回调、不新增/修改任何表列或索引（继续 20 张业务表、`notify_queue` 23 列与 23 个 `idx_*` 索引）。五项配置 `WECOM_CORP_ID`、`WECOM_AGENT_ID`、`WECOM_SECRET`、`WECOM_TO_USERS`、`WECOM_PROXY_URL` 全部留空默认关闭且仅注入核心服务；严格校验企业标识（拒绝占位符）、正整数 AgentID、独立 Secret（不输出/不入队/不入日志）、逗号分隔 UserID（严格字符集、大小写不敏感去重、最多 1000 人、任一非法整体禁用）与可信 HTTPS 反代（保留路径前缀、去尾斜杠、拒绝 HTTP/非法端口/用户信息/查询片段/空白控制字符，非法禁用不回退）。独立 `httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=10.0)` 只调用固定 `GET /cgi-bin/gettoken` 与 `POST /cgi-bin/message/send`，应用级令牌缓存使用单调时钟+异步锁+锁内二次核验，到期前最多 300 秒刷新（短有效期缩小提前量）；仅发送端 `40014/42001` 失效旧令牌并最多补发一次，`40001` 直接终止，永久/限流/临时/受理不明错误分类与 60/180/300 秒退避（最多两小时，429 不早于 `Retry-After`），两种消息固定 `enable_duplicate_check=1`、`duplicate_check_interval=7200`。商品卡按公开快照重建纯文本（无 TG HTML/键盘/个人实买对比/个人史低/关注前缀/回调），仅 `hot/normal/price_drop/spec_warning` 与公开关注卡进入企微；公开 HTTPS 链接/图片 URL ≤2048 字节，标题/摘要 ≤128/512 UTF-8 字节；仅开图且可信 SMZDM `product_image` 为 JPG/PNG、URL 匹配时发 `news`（单篇 `articles`），Webhook 备选图/未知用途/WebP/订单截图/`detail_image_url`/无图/关图发 `textcard`（按钮“查看详情”）。`commit_event_outcome` 同事务同步独立子任务并返回 `wecom_queue_id`，`chat_id=0`、`dedup_key=NULL`、不写 TG 冷却/占位；`updated_lower` 同步替换待发子项且收件人只减不增；SQL 领取前按渠道过滤、TG 与企微独立异步循环、严格 `id+sending+version+claimed_at` 回写、`record_wrong_calc` 关联取消、`wecom:watch_alert` 覆盖关注全部路径并受 `WATCH_BROADCAST_ENABLED`（同时作用于 TG 群公开正文与企微关注公开卡）控制；支持停发 CLI 回退。`DRY_RUN=true` 不取令牌/不发送/不新增任务并清理旧企微任务；错误输出仅固定原因/数字码/数量/任务号，`redact_wecom_secrets`/日志 Formatter 覆盖原始/编码/查询参数/异常堆栈；健康与状态只显示脱敏摘要（配置/半配置/就绪/允许发送/人数/自定义反代/原因）。新增 `tests/test_phase42.py` 26 项，全量测试 **316 项**。
 
@@ -367,10 +369,10 @@ docker compose up -d --no-deps deal-monitor
 python -m unittest discover -s tests
 ```
 
-- 当前版本 `1.1.9`；`/healthz` 返回 `status/version/db/telegram/wecom/llm/webhook_token_configured/rules_warning` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播与企业微信子任务复用 `notify_queue`（v1.1.9 不新增/不修改任何表列或索引，仅复用渠道子任务）。当前全量测试 316 项（含 v1.1.9 新增 `tests/test_phase42.py` 26 项、v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
+- 当前版本 `1.1.10`；`/healthz` 返回 `status/version/db/telegram/wecom/llm/webhook_token_configured/rules_warning` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播与企业微信子任务复用 `notify_queue`（v1.1.9/v1.1.10 不新增/不修改任何表列或索引，仅复用渠道子任务）。当前全量测试 321 项（含 v1.1.10 新增 5 项多行企微卡片回归、v1.1.9 `tests/test_phase42.py` 26 项、v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
 
 
-### 企业微信自建应用通知（v1.1.9，可选，默认关闭）
+### 企业微信自建应用通知（v1.1.9/v1.1.10，可选，默认关闭）
 
 - **独立自建应用**：本功能通过独立企业微信自建应用做纯出站通知（仅 `GET /cgi-bin/gettoken` 与 `POST /cgi-bin/message/send`），不需要客户群、不新增公网回调、不邀请成员、不扩大旧应用可见范围、不复用其他应用 Secret；原 TG 私聊/群功能保持不变。
 - **启用前提（由账号管理员确认）**：独立好价自建应用已创建，成员在应用可见范围内，应用已配置到微信插件且成员开启插件接收，服务器出口 IP 已加入应用可信 IP（如返回 `60020` 请核对可信出口 IP）。若原有 MP 应用、入库通知等应用设置为全员可见，请先确认成员范围与通知权限已隔离，避免重复推送或向其他成员泄露。首次启用建议 `WECOM_TO_USERS` 只填本人 UserID。
@@ -378,12 +380,20 @@ python -m unittest discover -s tests
 - **开关与行为**：`DRY_RUN=true` 时不取令牌、不发送、不新增企微待发任务，并清理旧企微任务（恢复实时模式不补发）。半配置、无有效白名单、关闭通道均阻止发送；临时网络错误按重试处理。缺少有效 TG 私聊配置时不产生新企微任务，也不会伪造 TG 主任务；TG sender 暂不可用但有效配置仍在时，已有且通过复核的企微任务仍可独立处理。`WATCH_BROADCAST_ENABLED` 为 false 时 `wecom:watch_alert` 不发；开启后该开关同时作用于 TG 群公开正文与企业微信关注公开卡。
 - **卡片与“接口受理”≠“手机实收”**：仅商品卡 `hot/normal/price_drop/spec_warning` 与公开关注卡进入企微，文案与图片从公开字段重建纯文本（无 TG HTML/键盘、无个人实买对比/个人史低、无关注前缀/上限价/取消按钮/回调）。标题/摘要上限 128/512 UTF-8 字节，链接与图片 URL 上限 2048 字节；仅公开 HTTPS 链接。仅开图且可信 SMZDM 公开商品主图 `product_image` 为 JPG/PNG、URL 匹配快照 `main_image_url` 时发 `news`（每条仅一篇 `articles`）；Webhook 备选图/未知用途/WebP/订单截图/`detail_image_url`/无图/关图发 `textcard`（按钮“查看详情”），不额外抓图。接口 `errcode=0` 只代表**企业微信接口已受理**，不代表微信端已读、图片已加载或全员送达；重试受 `enable_duplicate_check=1`、`duplicate_check_interval=7200` 保护但不能保证严格只发一次；接口已受理后即使手机未显示封面也不会补发。
 - **模拟预览（以下均为合成模拟数据，未真实发送）**：
-  - `textcard`（无可用主图或关图时）：标题 `¥3.99/斤 示例牌 东北大米`；摘要 `实付¥39.90｜1件｜5kg，共 10 斤｜收货后返卡 ¥5（以页面为准）｜示例商城｜领券后下单 1 件`；链接 `https://www.smzdm.com/p/900000001/`；按钮 `查看详情`。
-  - `news`（可信公开商品主图）：标题/摘要同上；链接 `https://www.smzdm.com/p/900000001/`；封面图 `https://img.example.com/mock-main.jpg`（`image/jpeg`，仅一篇 `articles`）。
+  - `textcard`（无可用主图或关图时）：标题 `🟢 常规好价｜示例牌 东北大米`；摘要（5 行纯文本，`\n` 分隔）：
+    ```text
+    示例商城 · 5kg，共 10 斤
+    券后实付 ¥39.90，返 ¥5.00 → 折合 ¥34.90（约 ¥3.49/斤）
+    ▸ 同类参考：同品类近90天均价 ¥4.29/斤
+    ⚠️ 限区：示例地区除外
+    ▸ 怎么买：领券后下单 1 件
+    ```
+    链接 `https://www.smzdm.com/p/900000001/`；按钮 `查看详情`。
+  - `news`（可信公开商品主图）：标题/摘要/链接同上；封面图 `https://img.example.com/mock-main.jpg`（`image/jpeg`，仅一篇 `articles`）。
 - **回退与停发**：先停止新版本核心并等待在途工作结束；在停写状态下用新版本停发工具只取消/隔离未完成的 `wecom:%` 任务并确认 `pending + sending = 0` 后再启动 v1.1.8（不得直接切旧镜像造成跨渠道投递，也不得用旧库覆盖上线后新增实买）：
   ```sh
   docker compose stop deal-monitor
-  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.9 \
+  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.10 \
     -m app.wecom --db /app/data/deal_monitor.db --cancel-pending
   # 确认输出 remaining_pending_sending 为 0 后，再切回 v1.1.8 启动核心
   ```
