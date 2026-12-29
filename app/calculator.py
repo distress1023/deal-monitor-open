@@ -22,52 +22,19 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
+from app.categories import (
+    CONTROLLED_CATEGORIES,
+    CUSTOM_UNIT_MODE_INFO,
+    LEGACY_UNIT_ALIASES,
+    LEGACY_UNIT_DISPLAY,
+    custom_category_config,
+    normalize_custom_unit,
+)
 from app.prefilter import normalize_field_text
 
 CALC_VERSION = "p2.1-calc-3"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
-
-CONTROLLED_CATEGORIES: tuple[str, ...] = (
-    "面点-虾仁牛肉水饺馄饨",
-    "面点-常规猪肉水饺馄饨",
-    "面点-广式茶点包点",
-    "面点-常规包子馒头花卷",
-    "面点-手抓饼葱油饼烧麦",
-    "面点-汤圆年糕",
-    "烘焙-短保吐司面包",
-    "米-五常稻花香",
-    "米-常规东北米",
-    "米-南方丝苗油粘米",
-    "面粉-家用面粉",
-    "油-压榨花生油",
-    "油-玉米葵花籽油",
-    "油-大豆菜籽油",
-    "油-特级初榨橄榄油",
-    "调味-零添加特级酱油",
-    "调味-常规生抽老抽",
-    "调味-陈醋香醋",
-    "调味-蚝油",
-    "纸品-抽纸常规3层",
-    "纸品-抽纸加厚4层乳霜",
-    "纸品-卷纸",
-    "纸品-湿厕纸",
-    "纸品-棉柔巾洗脸巾",
-    "纸品-厨房用纸",
-    "进口-洗衣液",
-    "进口-洗衣凝珠",
-    "进口-牙膏",
-    "冻肉-鸡翅中鸡爪",
-    "冻肉-鸡腿鸡胸翅根",
-    "半成品-炸鸡翅鸡块鸡米花",
-    "半成品-烤肠培根肉制品",
-    "冻肉-牛肉卷肥牛牛腩",
-    "冻肉-牛腱子",
-    "冻肉-羊肉卷羊排",
-    "乳品-常规纯牛奶",
-    "乳品-高端纯奶低温奶",
-    "乳品-酸奶",
-)
 
 _GROUP_BY_PREFIX: tuple[tuple[str, str], ...] = (
     ("面点-", "面点"),
@@ -182,33 +149,9 @@ def detect_processed_meat_risk(
     )
     return any(_positive_meat_marker(combined, marker) for marker in _PROCESSED_MEAT_TEXT_MARKERS)
 
-_UNIT_ALIASES: dict[str, str] = {
-    "g": "g",
-    "克": "g",
-    "kg": "kg",
-    "千克": "kg",
-    "公斤": "kg",
-    "ml": "ml",
-    "毫升": "ml",
-    "l": "L",
-    "升": "L",
-    "斤": "斤",
-    "抽": "抽",
-    "颗": "颗",
-    "粒": "颗",
-    "卷": "卷",
-}
+_UNIT_ALIASES: dict[str, str] = dict(LEGACY_UNIT_ALIASES)
 
-_UNIT_DISPLAY = {
-    "g": "g",
-    "kg": "kg",
-    "ml": "ml",
-    "L": "L",
-    "斤": "斤",
-    "抽": "抽",
-    "颗": "颗",
-    "卷": "卷",
-}
+_UNIT_DISPLAY = dict(LEGACY_UNIT_DISPLAY)
 
 # Finished-product origin phrases only. Weak marketing terms are stripped first.
 _STRONG_ORIGIN_PHRASES: tuple[str, ...] = (
@@ -380,6 +323,8 @@ class CalcResult:
     partial_rebate_excluded: bool = False
     partial_spec_text: str = ""
     partial_units_per_item: float = 0.0
+    # v1.1.12: actual finished-product import verification result (custom import_only / builtin import)
+    is_import_verified: bool = False
 
 
 def _get(analysis: Any, key: str, default: Any = None) -> Any:
@@ -614,10 +559,15 @@ def _category_group(category: str) -> str:
 
 
 def is_tissue_size_sensitive(category: Any, standard_unit_label: Any) -> bool:
-    """Whether paper comparisons must be isolated by canonical tissue_size + layers."""
+    """Whether built-in paper comparisons must be isolated by canonical tissue_size + layers."""
     cat = str(category or "").strip()
     label = str(standard_unit_label or "").strip()
-    return bool(cat.startswith("纸品-") and _category_group(cat) == "抽纸" and label == "元/100抽")
+    return bool(
+        cat in CONTROLLED_CATEGORIES
+        and cat.startswith("纸品-")
+        and _category_group(cat) == "抽纸"
+        and label == "元/100抽"
+    )
 
 
 def _unit_key(raw: Any) -> str | None:
@@ -627,6 +577,105 @@ def _unit_key(raw: Any) -> str | None:
     if not text:
         return None
     return _UNIT_ALIASES.get(text) or _UNIT_ALIASES.get(text.casefold())
+
+
+def normalize_unit_for_category(
+    raw: Any, category: Any, custom_categories: Any = None
+) -> str | None:
+    """Shared unit normalization for calculator / price memory / purchase matching.
+
+    Built-in categories keep the exact historical mapping; only registered custom
+    categories dispatch by their own unit_mode (per_piece enables piece aliases).
+    """
+    cat = str(category or "").strip()
+    if cat in CONTROLLED_CATEGORIES:
+        return _unit_key(raw)
+    cfg = custom_category_config(cat, custom_categories)
+    if cfg is not None:
+        return normalize_custom_unit(raw, cfg.get("unit_mode"))
+    return _unit_key(raw)
+
+
+def _custom_standard_conversion(
+    unit_mode: str, unit: str, base_qty: Decimal
+) -> tuple[str, str, Decimal, str, str, bool] | None:
+    """Convert a custom-category base quantity with explicit 100/500/1000 scaling."""
+    if unit_mode == "jin":
+        if unit == "g":
+            std = base_qty / Decimal("500")
+        elif unit == "kg":
+            std = base_qty * Decimal("2")
+        elif unit == "斤":
+            std = base_qty
+        else:
+            return None
+        return "元/斤", "斤", std, "custom_jin", f"共 {_fmt_num(std)} 斤", False
+    if unit_mode == "liter":
+        if unit == "ml":
+            std = base_qty / Decimal("1000")
+        elif unit == "L":
+            std = base_qty
+        else:
+            return None
+        return "元/L", "L", std, "custom_liter", f"共 {_fmt_num(std)} L", False
+    if unit_mode == "half_liter":
+        if unit == "ml":
+            ml = base_qty
+            std = base_qty / Decimal("500")
+        elif unit == "L":
+            ml = base_qty * Decimal("1000")
+            std = base_qty * Decimal("2")
+        else:
+            return None
+        return "元/500ml", "500ml", std, "custom_half_liter", f"共 {_fmt_num(ml)} ml", False
+    if unit_mode == "per_100g_ml":
+        if unit == "g":
+            grams = base_qty
+        elif unit == "kg":
+            grams = base_qty * Decimal("1000")
+        elif unit == "斤":
+            grams = base_qty * Decimal("500")
+        else:
+            grams = None
+        if grams is not None:
+            std = grams / Decimal("100")
+            return "元/100g", "100g", std, "custom_100g", f"共 {_fmt_num(grams)} g", False
+        if unit == "ml":
+            mls = base_qty
+        elif unit == "L":
+            mls = base_qty * Decimal("1000")
+        else:
+            return None
+        std = mls / Decimal("100")
+        return "元/100ml", "100ml", std, "custom_100ml", f"共 {_fmt_num(mls)} ml", False
+    if unit_mode == "per_100_draws":
+        if unit != "抽":
+            return None
+        std = base_qty / Decimal("100")
+        return "元/100抽", "100抽", std, "custom_100_draws", f"共 {_fmt_num(base_qty)} 抽", False
+    if unit_mode == "per_piece":
+        if unit != "件":
+            return None
+        return "元/件", "件", base_qty, "custom_piece", f"共 {_fmt_num(base_qty)} 件", False
+    return None
+
+
+def _custom_range(cfg: dict[str, Any]) -> tuple[float, float]:
+    info = CUSTOM_UNIT_MODE_INFO.get(str(cfg.get("unit_mode") or "").strip())
+    default = info["default_range"] if info else (0.0, 0.0)
+    raw = cfg.get("range")
+    if (
+        isinstance(raw, (list, tuple))
+        and len(raw) == 2
+        and not any(isinstance(item, bool) for item in raw)
+    ):
+        try:
+            low, high = float(raw[0]), float(raw[1])
+        except (TypeError, ValueError, OverflowError):
+            low, high = default
+        if math.isfinite(low) and math.isfinite(high) and low > 0 and high > low:
+            return low, high
+    return float(default[0]), float(default[1])
 
 
 def _standard_conversion(
@@ -781,23 +830,43 @@ def _raw_rebate_cash(analysis: Any) -> Any:
 
 
 def compute_price(
-    analysis: Any, *, title: str, summary: str, dairy_import_only: bool = False
+    analysis: Any,
+    *,
+    title: str,
+    summary: str,
+    dairy_import_only: bool = False,
+    custom_categories: dict[str, Any] | None = None,
 ) -> CalcResult:
     """Deterministically convert LLM atomic extraction into order-level + standard unit prices."""
     category = str(_get(analysis, "category", "") or "").strip()
-    if category not in CONTROLLED_CATEGORIES:
-        return CalcResult(False, "category_invalid", category=category)
-    group = _category_group(category)
-    if not group:
-        return CalcResult(False, "category_invalid", category=category)
+    custom_cfg: dict[str, Any] | None = None
+    if category in CONTROLLED_CATEGORIES:
+        group = _category_group(category)
+        if not group:
+            return CalcResult(False, "category_invalid", category=category)
+    else:
+        custom_cfg = custom_category_config(category, custom_categories)
+        if custom_cfg is None:
+            return CalcResult(False, "category_invalid", category=category)
+        group = f"custom:{custom_cfg.get('unit_mode')}"
 
     # (1) Import verification MUST run before every other branch (confidence/price/quantity).
-    if category.startswith(IMPORT_CATEGORY_PREFIX) or (
+    # Custom categories are isolated: only their own import_only switch applies (never
+    # builtin 乳品/进口 prefixes or the global dairy_import_only switch).
+    import_verified = False
+    if custom_cfg is not None:
+        if bool(custom_cfg.get("import_only", False)):
+            ok_import, why = validate_import_evidence(analysis, title, summary)
+            if not ok_import:
+                return CalcResult(False, "non_import", detail=why, category=category, group=group)
+            import_verified = True
+    elif category.startswith(IMPORT_CATEGORY_PREFIX) or (
         dairy_import_only and category.startswith("乳品-")
     ):
         ok_import, why = validate_import_evidence(analysis, title, summary)
         if not ok_import:
             return CalcResult(False, "non_import", detail=why, category=category, group=group)
+        import_verified = True
 
     brand = str(_get(analysis, "brand", "") or "").strip()
     series = str(_get(analysis, "series_or_product", "") or "").strip()
@@ -824,6 +893,10 @@ def compute_price(
         layer_dec = _dec(layers_raw)
         if layer_dec is not None and layer_dec == layer_dec.to_integral_value() and layer_dec > 0:
             tissue_layers = int(layer_dec)
+    if custom_cfg is not None:
+        # Custom categories never inherit built-in paper layer/size bucketing.
+        tissue_size = None
+        tissue_layers = None
     price_scope = _normalize_price_scope(analysis)
     declared_rebate_raw = _raw_rebate_cash(analysis)
     declared_rebate = _dec(declared_rebate_raw)
@@ -865,6 +938,7 @@ def compute_price(
         points_text=points_text,
         warnings=[PROCESSED_MEAT_RISK_FLAG] if processed_meat else [],
         risk_flags=risk_flags,
+        is_import_verified=import_verified,
     )
 
     # (2) Evidence / confidence gates (ledger + display both require trustworthy parse).
@@ -938,7 +1012,14 @@ def compute_price(
 
     unit_value = _dec(_get(analysis, "unit_spec_value"))
     unit_raw = _get(analysis, "unit_spec_unit", "")
-    unit = _unit_key(unit_raw)
+    if custom_cfg is not None:
+        unit = normalize_custom_unit(unit_raw, custom_cfg.get("unit_mode"))
+        if not unit and _unit_key(unit_raw) is not None:
+            base.invalid_reason = "unit_incompatible"
+            base.detail = f"group={group}, unit={_unit_key(unit_raw)}"
+            return base
+    else:
+        unit = _unit_key(unit_raw)
     if unit_value is None or unit_value <= 0 or not unit:
         base.invalid_reason = "missing_spec"
         base.detail = f"unit_spec_value={_get(analysis, 'unit_spec_value')!r}, unit={unit_raw!r}"
@@ -954,13 +1035,20 @@ def compute_price(
         else:  # per_pack
             base_qty = unit_value
             label_unit_basis = f"{_fmt_num(unit_value)}{_UNIT_DISPLAY[unit]}"
-        conv = _standard_conversion(group, unit, base_qty)
+        if custom_cfg is not None:
+            conv = _custom_standard_conversion(
+                str(custom_cfg.get("unit_mode")), unit, base_qty
+            )
+        else:
+            conv = _standard_conversion(group, unit, base_qty)
         if conv is None:
             base.invalid_reason = "unit_incompatible"
             base.detail = f"group={group}, unit={unit}"
             return base
         label, suffix, std_units, range_key, _total, display_only_unit = conv
-        if category in _UNIT_PRICE_RANGES:
+        if custom_cfg is not None:
+            range_key = f"custom:{category}"
+        elif category in _UNIT_PRICE_RANGES:
             range_key = category
         if std_units <= 0:
             base.invalid_reason = "invalid_quantity"
@@ -989,9 +1077,18 @@ def compute_price(
             base.detail = "rebate_exceeds_item_price"
             return base
         partial_unit = float(partial_net / std_units)
-        if not _in_range(partial_unit, range_key):
+        if custom_cfg is not None:
+            low, high = _custom_range(custom_cfg)
+            in_range = math.isfinite(partial_unit) and low <= partial_unit <= high
+        else:
+            low, high = _UNIT_PRICE_RANGES[range_key]
+            in_range = _in_range(partial_unit, range_key)
+        if not in_range:
             base.invalid_reason = "out_of_range"
-            base.detail = f"partial {partial_unit:.4f} {label} not in range"
+            base.detail = (
+                f"partial {partial_unit:.4f} {label} not in range "
+                f"[{low}, {high}]"
+            )
             return base
         base.ok = True
         base.invalid_reason = "missing_quantity"
@@ -1049,13 +1146,20 @@ def compute_price(
         return base
 
     total_base_qty = unit_value * Decimal(pairs)
-    conv = _standard_conversion(group, unit, total_base_qty)
+    if custom_cfg is not None:
+        conv = _custom_standard_conversion(
+            str(custom_cfg.get("unit_mode")), unit, total_base_qty
+        )
+    else:
+        conv = _standard_conversion(group, unit, total_base_qty)
     if conv is None:
         base.invalid_reason = "unit_incompatible"
         base.detail = f"group={group}, unit={unit}"
         return base
     label, suffix, std_units, range_key, total_display, display_only_unit = conv
-    if category in _UNIT_PRICE_RANGES:
+    if custom_cfg is not None:
+        range_key = f"custom:{category}"
+    elif category in _UNIT_PRICE_RANGES:
         range_key = category
     if std_units <= 0:
         base.invalid_reason = "invalid_quantity"
@@ -1063,12 +1167,15 @@ def compute_price(
     eff_unit = order_effective / std_units
     cash_unit = order_cash / std_units
     eff_float = float(eff_unit)
-    if not _in_range(eff_float, range_key):
+    if custom_cfg is not None:
+        low, high = _custom_range(custom_cfg)
+        in_range = math.isfinite(eff_float) and low <= eff_float <= high
+    else:
+        low, high = _UNIT_PRICE_RANGES[range_key]
+        in_range = _in_range(eff_float, range_key)
+    if not in_range:
         base.invalid_reason = "out_of_range"
-        base.detail = (
-            f"{eff_float:.4f} {label} not in "
-            f"[{_UNIT_PRICE_RANGES[range_key][0]}, {_UNIT_PRICE_RANGES[range_key][1]}]"
-        )
+        base.detail = f"{eff_float:.4f} {label} not in [{low}, {high}]"
         return base
     cash_cents = _cents(order_cash)
     rebate_cents = _cents(order_rebate)

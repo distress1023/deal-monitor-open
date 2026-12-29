@@ -26,6 +26,7 @@ from app.benchmark import (
     query_cohort_local_stats,
     query_local_stats,
     spec_warning_key,
+    verified_brand_tier,
 )
 from app.calculator import (
     CALC_VERSION,
@@ -34,6 +35,7 @@ from app.calculator import (
     CalcResult,
     compute_price,
 )
+from app.categories import valid_custom_categories
 from app.config import RuleSet
 from app.cards import (
     build_card_snapshot_data,
@@ -62,10 +64,13 @@ from app.notifications import (
     is_region_excluded,
 )
 from app.prefilter import (
+    UNKNOWN_BRAND_VALUES,
     _is_negated,
     any_brand_token_matches,
+    brand_field_matches_tokens,
     brand_token_matches,
     expand_allowed_brand_tokens,
+    is_whitelisted_brand_for_category,
     normalize_brand_text,
 )
 
@@ -73,55 +78,37 @@ logger = logging.getLogger("deal_monitor.pipeline")
 
 _DROP_AMOUNT_RE = re.compile(r"较上次降\s*([0-9]+(?:\.[0-9]+)?)\s*元")
 _STRONG_SIGNAL_WORDS = ("历史低价", "史低", "神价", "漏洞", "绝对值", "新低", "bug", "Bug")
-_UNKNOWN_BRAND_VALUES = frozenset(
-    {"", "unknown", "none", "null", "n/a", "na", "无", "未知", "其他"}
-)
-_BRAND_FIELD_SEPARATORS_RE = re.compile(r"[\s·•/|+,_-]+")
+_UNKNOWN_BRAND_VALUES = UNKNOWN_BRAND_VALUES
+# Compatibility alias for callers importing the old private helper from pipeline.
+_brand_field_matches_tokens = brand_field_matches_tokens
 
 
-def _tokens_cover_brand_field(normalized_tokens: tuple[str, ...], field: str) -> bool:
-    """True when the brand field is fully composed of allowed tokens (plus separators)."""
-    text = _BRAND_FIELD_SEPARATORS_RE.sub(" ", field).strip()
-    if not text:
-        return False
-    n = len(text)
-    reachable = [False] * (n + 1)
-    reachable[0] = True
-    for index in range(n):
-        if not reachable[index]:
-            continue
-        if text[index] == " ":
-            reachable[index + 1] = True
-            continue
-        for token in normalized_tokens:
-            if token and text.startswith(token, index):
-                reachable[index + len(token)] = True
-    return reachable[n]
+def _resolved_custom_categories(
+    rules: RuleSet | None, custom_categories: dict[str, Any] | None
+) -> dict[str, dict[str, Any]]:
+    if custom_categories is not None:
+        return valid_custom_categories(custom_categories)
+    if rules is not None:
+        return valid_custom_categories(getattr(rules, "custom_categories", {}))
+    return {}
 
 
-def _brand_field_matches_tokens(expanded_tokens: tuple[str, ...], brand_cf: str) -> bool:
-    """Strict Stage-2 brand-field match.
-
-    Allows exact/allowed bilingual composites (Tempo得宝/德亚Weidendorf/澳洲a2纯牛奶)
-    and pure-token concatenations while rejecting qualifier/prefix junk such as
-    平替维达 or a shorter unrelated company suffix like 日清食品.
-    """
-    field = normalize_brand_text(brand_cf)
-    if not field:
-        return False
-    normalized_tokens = tuple(
-        dict.fromkeys(t for t in (normalize_brand_text(item) for item in expanded_tokens) if t)
+def _is_effective_head_brand(
+    analysis: Any,
+    category: str,
+    rules: RuleSet | None,
+    custom_categories: dict[str, dict[str, Any]],
+) -> bool:
+    brand = str(getattr(analysis, "brand", "") or "")
+    declared = str(getattr(analysis, "brand_tier", "unknown") or "unknown")
+    tier = verified_brand_tier(
+        brand,
+        category,
+        declared_tier=declared,
+        rules=rules,
+        custom_categories=custom_categories,
     )
-    if not normalized_tokens:
-        return False
-    if field in normalized_tokens:
-        return True
-    ascii_tokens = tuple(
-        token for token in normalized_tokens if any(ch.isascii() and ch.isalnum() for ch in token)
-    )
-    if ascii_tokens and any_brand_token_matches(ascii_tokens, field):
-        return True
-    return _tokens_cover_brand_field(normalized_tokens, field)
+    return tier == "head"
 
 
 @dataclass
@@ -186,10 +173,12 @@ def _record_memory_compare(
     calc: CalcResult,
     now: int,
     event_id: int | None = None,
+    custom_categories: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     try:
         result = record_price_memory_observation(
-            db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id,
+            custom_categories=custom_categories,
         )
     except Exception:
         logger.debug("同款价格记忆记录失败（已忽略）", exc_info=True)
@@ -200,11 +189,18 @@ def _record_memory_compare(
 
 
 def _preview_memory_compare(
-    db_path: str, *, deal: RawDeal, analysis: LLMAnalysis, calc: CalcResult, now: int
+    db_path: str,
+    *,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    calc: CalcResult,
+    now: int,
+    custom_categories: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     try:
         return preview_price_memory_drop(
-            db_path, deal=deal, analysis=analysis, calc=calc, now=now
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now,
+            custom_categories=custom_categories,
         )
     except Exception:
         logger.debug("同款价格记忆预览失败（已忽略）", exc_info=True)
@@ -222,6 +218,8 @@ def persist_analysis_side_effects(
     card_id: str | None = None,
     conn: Any = None,
     raise_on_error: bool = False,
+    rules: RuleSet | None = None,
+    custom_categories: dict[str, Any] | None = None,
 ) -> AnalysisOutcome:
     """Persist memory observation + strict price_history ONCE for the final chosen version.
 
@@ -233,10 +231,12 @@ def persist_analysis_side_effects(
     calc = outcome.calc
     if calc is None:
         return outcome
+    resolved_custom = _resolved_custom_categories(rules, custom_categories)
     try:
         record_price_memory_observation(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now,
             event_id=event_id, card_id=card_id, conn=conn,
+            custom_categories=resolved_custom,
         )
     except Exception:
         if raise_on_error:
@@ -251,7 +251,8 @@ def persist_analysis_side_effects(
         try:
             action, price_id = append_price_history_quote(
                 db_path, calc=calc, analysis=analysis, deal=deal, now=now,
-                event_id=event_id, conn=conn,
+                event_id=event_id, conn=conn, rules=rules,
+                custom_categories=resolved_custom,
             )
             outcome.ledger_action = action
             outcome.price_history_id = price_id
@@ -406,12 +407,16 @@ async def evaluate_analysis(
     cold_start_baselines: dict[str, float] | None = None,
     dairy_import_only: bool = False,
     rules: RuleSet | None = None,
+    custom_categories: dict[str, Any] | None = None,
+    prompt_version: str | None = None,
 ) -> AnalysisOutcome:
     llm_json = analysis.model_dump_json()
+    resolved_custom = _resolved_custom_categories(rules, custom_categories)
+    effective_prompt_version = str(prompt_version or PROMPT_VERSION)
     meta = dict(
         llm_json=llm_json,
         llm_model=llm_model,
-        prompt_version=PROMPT_VERSION,
+        prompt_version=effective_prompt_version,
         calc_version=CALC_VERSION,
         analysis=analysis,
     )
@@ -424,7 +429,7 @@ async def evaluate_analysis(
         return AnalysisOutcome(decision=DECISION_DROPPED_NON_TARGET, reason="non_target", **meta)
 
     category = (analysis.category or "").strip()
-    if category not in CONTROLLED_CATEGORIES:
+    if category not in CONTROLLED_CATEGORIES and category not in resolved_custom:
         return AnalysisOutcome(
             decision=DECISION_DROPPED_NON_TARGET,
             reason=f"category_invalid:{category or 'empty'}",
@@ -502,7 +507,11 @@ async def evaluate_analysis(
             )
 
     calc = compute_price(
-        analysis, title=deal.title, summary=deal.summary, dairy_import_only=dairy_import_only
+        analysis,
+        title=deal.title,
+        summary=deal.summary,
+        dairy_import_only=dairy_import_only,
+        custom_categories=resolved_custom,
     )
     if calc.invalid_reason == "non_import":
         return AnalysisOutcome(
@@ -517,11 +526,13 @@ async def evaluate_analysis(
     # reprice version is chosen; only the selected final version writes once.
     if persist:
         memory_compare = _record_memory_compare(
-            db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id,
+            custom_categories=resolved_custom,
         )
     else:
         memory_compare = _preview_memory_compare(
-            db_path, deal=deal, analysis=analysis, calc=calc, now=now
+            db_path, deal=deal, analysis=analysis, calc=calc, now=now,
+            custom_categories=resolved_custom,
         )
 
     if not calc.ok:
@@ -680,9 +691,12 @@ async def evaluate_analysis(
 
     # Compare-before-write: local stats come only from COMPLETED Beijing days before today.
     local_stats = query_local_stats(db_path, calc=calc, now=now)
-    # Layer 2 only applies to head brands when exact same-product local days <3.
+    # Layer 2 only applies to effective head brands (model declaration + verification,
+    # including strict per-category whitelist promotion) when exact local days <3.
     cohort_stats = LocalStats()
-    if local_stats.days < 3 and str(analysis.brand_tier or "").strip().lower() == "head":
+    if local_stats.days < 3 and _is_effective_head_brand(
+        analysis, category, rules, resolved_custom
+    ):
         try:
             cohort_stats = query_cohort_local_stats(db_path, calc=calc, now=now)
         except Exception:
@@ -710,12 +724,14 @@ async def evaluate_analysis(
     classification = classify_alert(
         calc=calc, benchmark=benchmark, analysis=analysis, history_low=deal.history_low,
         category_mode=category_mode, cold_start_baselines=cold_start_baselines,
+        rules=rules, custom_categories=resolved_custom,
     )
     # Append immutable snapshot only in immediate-persist mode; deferred mode writes once
     # after the final candidate is chosen (persist_analysis_side_effects).
     if persist:
         ledger_action, price_history_id = append_price_history_quote(
-            db_path, calc=calc, analysis=analysis, deal=deal, now=now, event_id=event_id
+            db_path, calc=calc, analysis=analysis, deal=deal, now=now, event_id=event_id,
+            rules=rules, custom_categories=resolved_custom,
         )
     else:
         # Deferred: commit_event_outcome writes inside its transaction and rewrites the reason.

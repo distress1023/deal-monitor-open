@@ -1282,11 +1282,21 @@ def _webhook_item(
 def _resolve_rules(rules: Any) -> RuleSet:
     if isinstance(rules, RuleSet):
         return rules
-    try:
-        from app.config import DEFAULT_RULES_EXAMPLE, load_rules
-        return load_rules(DEFAULT_RULES_EXAMPLE)
-    except Exception:
-        return RuleSet()
+    if callable(rules):
+        # Zero-arg live getter (main injects one); errors propagate rather than
+        # silently falling back to the example rules.
+        resolved = rules()
+        if isinstance(resolved, RuleSet):
+            return resolved
+        raise TypeError("rules getter did not return RuleSet")
+    if rules is None:
+        try:
+            from app.config import DEFAULT_RULES_EXAMPLE, load_rules
+            return load_rules(DEFAULT_RULES_EXAMPLE)
+        except Exception:
+            return RuleSet()
+    # Duck-typed rule object (tests may provide a compatible stub).
+    return rules
 
 
 def _is_blocked_local(db_path: str, title: str, summary: str, rules: Any) -> str:

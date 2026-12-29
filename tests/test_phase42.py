@@ -1,4 +1,4 @@
-"""v1.1.9/v1.1.11 WeCom self-built app outbound notification tests (synthetic/mock data only)."""
+"""v1.1.9/v1.1.12 WeCom self-built app outbound notification tests (synthetic/mock data only)."""
 from __future__ import annotations
 
 import asyncio
@@ -328,7 +328,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         if not compose_path.is_file() or not env_path.is_file():
             # Container test sandbox mounts only app/tests/config; verify version there.
             import app
-            self.assertEqual(app.__version__, "1.1.11")
+            self.assertEqual(app.__version__, "1.1.12")
             return
         compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
         core_env = compose["services"]["deal-monitor"]["environment"]
@@ -340,7 +340,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         env_example = env_path.read_text(encoding="utf-8")
         for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USERS", "WECOM_PROXY_URL"):
             self.assertIn(f"{key}=\n", env_example)
-        self.assertIn('deal-monitor:1.1.11', json.dumps(compose, ensure_ascii=False))
+        self.assertIn('deal-monitor:1.1.12', json.dumps(compose, ensure_ascii=False))
 
     def test_public_url_validation_and_link_priority(self):
         valid = [
@@ -2071,7 +2071,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(logging.NullHandler())
-        self.assertEqual(data["version"], "1.1.11")
+        self.assertEqual(data["version"], "1.1.12")
         self.assertEqual(
             set(data["wecom"].keys()),
             {"configured", "partially_configured", "ready", "allowed", "recipients", "custom_proxy", "reason"},

@@ -1,4 +1,4 @@
-"""v1.1.11 regression tests: config-driven category disabling, strict brand whitelist,
+"""v1.1.12 regression tests: config-driven category disabling, strict brand whitelist,
 paper sub-buckets, flour exemption, verified head brands, parse-cache gates and reminders.
 
 All brands/rules here are synthetic test fixtures; NAS production whitelist lives only
@@ -111,7 +111,7 @@ def _analysis(**overrides) -> LLMAnalysis:
 
 
 def _stage1_rules() -> RuleSet:
-    """Compact synthetic fixture mirroring v1.1.11 production mechanics."""
+    """Compact synthetic fixture mirroring v1.1.12 production mechanics."""
     return RuleSet(
         gate_blocklist=["面包机", "面包糠", "面包", "吐司"],
         paper_keywords=[
@@ -371,9 +371,10 @@ class Stage1GateTests(unittest.TestCase):
             _deal(title="今日好物 超值推荐", summary="", price_raw="9.9"), disabled_rules
         ))
         empty_enabled = RuleSet(strict_brand_whitelist=True)
-        self.assertIsNone(evaluate_gates(
+        # v1.1.12: empty valid whitelist must fail closed rather than silently opening strict gate.
+        self.assertEqual(evaluate_gates(
             _deal(title="今日好物 超值推荐", summary="", price_raw="9.9"), empty_enabled
-        ))
+        ), "brand_not_in_whitelist")
 
     def test_stage1_chencu_gate_negation_and_non_target_off_table(self):
         rules = _stage1_rules()

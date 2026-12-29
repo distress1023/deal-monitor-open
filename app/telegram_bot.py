@@ -42,7 +42,8 @@ from app.cards import (
     render_card_plain,
 )
 from app.calculator import compute_price
-from app.config import CARD_LAYOUT_COMPACT, _normalize_card_layout
+from app.categories import valid_custom_categories
+from app.config import CARD_LAYOUT_COMPACT, _normalize_card_layout, summarize_rules
 from app.watches import (
     add_watch,
     call_public_search,
@@ -94,7 +95,7 @@ from app.db import (
     update_purchase_fields,
 )
 from app.health import HeartbeatMonitor
-from app.llm_parser import LLMCapExceeded, LLMConfigError, LLMParseError, is_config_llm_error
+from app.llm_parser import LLMCapExceeded, LLMConfigError, LLMParseError, call_deepseek_analyze, is_config_llm_error
 from app.media_fetcher import MediaFetcher
 from app.models import RawDeal
 from app.reports import (
@@ -193,11 +194,12 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "blocks", "description": "黑名单：查看当前动态黑名单"},
     {"command": "unblock", "description": "解封 关键词：移出动态黑名单"},
     {"command": "status", "description": "状态：运行状态、24小时过滤与DeepSeek用量"},
+    {"command": "reload", "description": "重载规则：主人私聊安全重载 config/rules.yaml（失败保留原规则）"},
     {"command": "ping", "description": "连通性检查并返回当前北京时间"},
 ]
 
 HELP_TEXT = (
-    "💡 <b>deal-monitor 使用帮助（v1.1.11）</b>\n\n"
+    "💡 <b>deal-monitor 使用帮助（v1.1.12）</b>\n\n"
     "<b>【日常逛车】</b>\n"
     "<b>最近 [条数]</b>（<code>/recent 5</code>）：查看最新入站好价，默认 5 条、最多 10 条。\n"
     "<b>热榜 [今日|3小时]</b>（<code>/hot</code>）：线报酷公开热榜，默认 1 小时榜，可切今日或 3 小时榜。\n"
@@ -222,6 +224,7 @@ HELP_TEXT = (
     "<b>解封 关键词</b>（<code>/unblock 关键词</code>）：把关键词移出动态黑名单。\n\n"
     "<b>【系统状态】</b>\n"
     "<b>状态</b>（<code>/status</code>）：运行模式、24 小时收信/本地拦截/DeepSeek 用量、账本与推送情况。\n"
+    "<b>重载规则</b>（<code>/reload</code> 或「重载规则」）：仅主人私聊可用；完整保存 config/rules.yaml 后安全重载，失败继续使用原规则。\n"
     "<b>帮助 / 菜单</b>（<code>/help</code>）：查看本帮助。\n"
     "<b>ping</b>（<code>/ping</code>）：检查连通性并返回当前北京时间。\n\n"
     "<i>中文指令可直接发送，无需斜杠；卡片默认首屏优先展示价格明细图（无则主图）、买法步骤直接展开；按钮精简为 2 排：直达购买↗+看原文↗（无直达链则通栏去原文↗）/ 🛒 我买了、🚫 买不到、❌ 算错了。</i>"
@@ -396,6 +399,7 @@ def format_status_message(
     observability: dict[str, Any] | None = None,
     rules_warning: str | None = None,
     wecom_status: dict[str, Any] | None = None,
+    rules_info: dict[str, Any] | None = None,
 ) -> str:
     mode_text = "干跑采样（完成解析/算价/入账，不发商品推送）" if dry_run else "实时响铃推送"
     db_text = f"正常（{(journal_mode or 'wal').upper()}）" if db_ok else "异常"
@@ -426,6 +430,8 @@ def format_status_message(
     ]
     if rules_warning:
         lines.append(f"⚠️ <b>规则告警</b>：{_escape(str(rules_warning))}")
+    if isinstance(rules_info, dict) and rules_info.get("summary"):
+        lines.append(f"规则：{_escape(str(rules_info.get('summary')))}")
     lines.extend([
             f"运行模式：<b>{mode_text}</b>",
             f"运行时长：{format_uptime(uptime_seconds)}",
@@ -865,6 +871,9 @@ class TelegramBot:
         rules: Any = None,
         rules_warning: str | None = None,
         wecom_status: dict[str, Any] | None = None,
+        rules_getter: Any = None,
+        rules_warning_getter: Any = None,
+        reload_rules_fn: Any = None,
     ) -> None:
         self._token = token
         self._allowed_chat_id = int(allowed_chat_id)
@@ -890,6 +899,11 @@ class TelegramBot:
         self._owns_xianbao_public = False
         self._rules = rules
         self._rules_warning = rules_warning
+        self._rules_getter = rules_getter if callable(rules_getter) else None
+        self._rules_warning_getter = (
+            rules_warning_getter if callable(rules_warning_getter) else None
+        )
+        self._reload_rules_fn = reload_rules_fn if callable(reload_rules_fn) else None
         self._wecom_status = dict(wecom_status) if isinstance(wecom_status, dict) else wecom_status
         self.last_message_id: int | None = None
         self._bot_username: str | None = None
@@ -903,6 +917,21 @@ class TelegramBot:
         self._task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------ helpers
+    def _current_rules(self) -> Any:
+        """Read the current rules snapshot once for one status/report/buy action."""
+        if self._rules_getter is not None:
+            rules = self._rules_getter()
+            self._rules = rules
+            return rules
+        return self._rules
+
+    def _current_rules_warning(self) -> str | None:
+        if self._rules_warning_getter is not None:
+            warning = self._rules_warning_getter()
+            self._rules_warning = warning
+            return warning
+        return self._rules_warning
+
     def _redact(self, text: Any) -> str:
         value = str(text)
         if self._token:
@@ -912,8 +941,8 @@ class TelegramBot:
     @property
     def startup_text(self) -> str:
         if self._dry_run:
-            return "✅ deal-monitor v1.1.11 已启动（实时监控 · 干跑采样模式）"
-        return "✅ deal-monitor v1.1.11 已启动（实时响铃推送模式）"
+            return "✅ deal-monitor v1.1.12 已启动（实时监控 · 干跑采样模式）"
+        return "✅ deal-monitor v1.1.12 已启动（实时响铃推送模式）"
 
     # ------------------------------------------------------------------ public
     async def start(self) -> None:
@@ -1396,6 +1425,16 @@ class TelegramBot:
             last_notify = max(
                 int(last_notify or 0), int(observability["last_product_delivered_ts"])
             )
+        rules_warning: str | None = None
+        rules_info: dict[str, Any] | None = None
+        try:
+            current_rules = self._current_rules()
+            rules_warning = self._current_rules_warning()
+            if current_rules is not None:
+                rules_info = summarize_rules(current_rules, warnings=[])
+        except Exception:
+            # Never fall back to example rules; keep status honest without raw errors.
+            rules_warning = "当前规则暂不可用"
         text = format_status_message(
             stats=stats,
             uptime_seconds=now - self._started_at,
@@ -1407,8 +1446,9 @@ class TelegramBot:
             llm_calls=int(usage.get("calls", 0)),
             daily_llm_cap=self._daily_llm_cap,
             observability=observability,
-            rules_warning=self._rules_warning,
+            rules_warning=rules_warning,
             wecom_status=self._wecom_status,
+            rules_info=rules_info,
         )
         await self.send_message(text)
 
@@ -2176,8 +2216,13 @@ class TelegramBot:
             await self.send_message("月份格式不对，请发送「月报」或「月报 2026-11」（YYYY-MM）。")
             return
         year, month = parsed_month
+        try:
+            current_rules = self._current_rules()
+        except Exception:
+            await self.send_message("⚠️ 当前规则暂不可用，未生成月报（继续保留原规则）。")
+            return
         report = await asyncio.to_thread(
-            build_monthly_report, self._db_path, year, month, now=now, rules=self._rules
+            build_monthly_report, self._db_path, year, month, now=now, rules=current_rules
         )
         for message in format_monthly_report_messages(report):
             await self.send_message(message)
@@ -2258,13 +2303,26 @@ class TelegramBot:
         day_str = datetime.fromtimestamp(now, tz=BJ_TZ).strftime("%Y-%m-%d")
         cap = int(self._daily_llm_cap)
         db_path = self._db_path
+        try:
+            current_rules = self._current_rules()
+        except Exception:
+            await self.send_message("⚠️ 当前规则暂不可用，未记账（继续保留原规则）。")
+            return
+        custom_categories = valid_custom_categories(
+            getattr(current_rules, "custom_categories", {}) or {}
+        )
 
         def quota_check() -> tuple[bool, int, int, bool]:
             return reserve_llm_call(db_path, day_str, cap, now)
 
         deal = RawDeal(source="manual", title=content[:300], summary=content[:1000])
         try:
-            analysis = await deepseek.analyze(deal, quota_check=quota_check)
+            analysis = await call_deepseek_analyze(
+                deepseek,
+                deal,
+                custom_categories=custom_categories,
+                quota_check=quota_check,
+            )
         except LLMCapExceeded as exc:
             await self.send_message(
                 f"⚠️ 今日智能记账额度已用完（{int(exc.used)}/{int(exc.cap)}），明日自动恢复；"
@@ -2289,7 +2347,9 @@ class TelegramBot:
             logger.warning("记账调用异常：%s", type(exc).__name__)
             await self.send_message("⚠️ 智能记账暂时不可用，未写入账本。请稍后重试。")
             return
-        calc = compute_price(analysis, title=content, summary="")
+        calc = compute_price(
+            analysis, title=content, summary="", custom_categories=custom_categories
+        )
         if not (
             getattr(calc, "ok", False)
             and getattr(calc, "order_total_known", False)
@@ -2299,7 +2359,9 @@ class TelegramBot:
         ):
             await self.send_message(self._manual_invalid_message(analysis, calc))
             return
-        item_key = build_item_match_key(analysis, calc, deal)
+        item_key = build_item_match_key(
+            analysis, calc, deal, custom_categories=custom_categories
+        )
         snapshot = build_card_snapshot_data(
             card_id=None,
             event_id=None,
@@ -2433,6 +2495,121 @@ class TelegramBot:
         await self.send_message(hint, chat_id=self._allowed_chat_id)
         return True
 
+    @staticmethod
+    def _clean_reload_text(value: Any, limit: int = 200) -> str:
+        text = str(value or "")
+        text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+        for token in ("prefilter:", "reason=", "dropped_"):
+            text = re.sub(re.escape(token), "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:limit]
+
+    @staticmethod
+    def _escape_clipped(value: Any, limit: int, max_encoded: int) -> str:
+        plain = TelegramBot._clean_reload_text(value, limit)
+        if not plain:
+            return ""
+        escaped = _escape(plain)
+        if len(escaped) <= max_encoded:
+            return escaped
+        lo, hi = 0, len(plain)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(_escape(plain[:mid])) + 1 <= max_encoded:
+                lo = mid
+            else:
+                hi = mid - 1
+        return _escape(plain[:lo]) + "…"
+
+    async def _send_reload_result(self, result: Any) -> None:
+        data = result if isinstance(result, dict) else {"ok": False}
+        if data.get("ok"):
+            lines = ["✅ <b>规则重载成功</b>"]
+            summary_esc = self._escape_clipped(data.get("summary") or "", 200, 300)
+            if summary_esc:
+                lines.append(summary_esc)
+            warnings = data.get("warnings") or []
+            if isinstance(warnings, list) and warnings:
+                lines.append("⚠️ 告警：")
+                shown = 0
+                for item in warnings[:10]:
+                    lines.append("· " + self._escape_clipped(item, 120, 260))
+                    shown += 1
+                try:
+                    total = int(data.get("warnings_total") or len(warnings))
+                except (TypeError, ValueError):
+                    total = len(warnings)
+                remaining = max(0, total - shown)
+                if remaining > 0:
+                    lines.append(f"· …另有 {remaining} 条告警未显示")
+            text = "\n".join(lines)
+        else:
+            reason_esc = self._escape_clipped(
+                data.get("error") or data.get("reason") or "未知原因", 160, 300
+            )
+            lines = ["❌ <b>重载失败，继续使用原规则</b>"]
+            if reason_esc:
+                lines.append("原因：" + reason_esc)
+            text = "\n".join(lines)
+        await self.send_message(text)
+
+    async def _try_handle_reload_command(
+        self, message: dict[str, Any], text: str
+    ) -> bool:
+        stripped = (text or "").strip()
+        is_cn_attempt = stripped.startswith("重载规则")
+        is_slash_attempt = stripped.lower().startswith("/reload")
+        if not (is_cn_attempt or is_slash_attempt):
+            return False
+        # Any reload-like message is consumed here (never falls through to help/edit
+        # session); unauthorized/ambiguous attempts are silently ignored.
+        chat = message.get("chat")
+        from_user = message.get("from")
+        if not isinstance(chat, dict) or not isinstance(from_user, dict):
+            return True
+        if str(chat.get("type") or "").lower() != "private":
+            return True
+        try:
+            chat_id = int(chat.get("id"))
+            from_id = int(from_user.get("id"))
+        except (TypeError, ValueError):
+            return True
+        if (
+            chat_id != self._allowed_chat_id
+            or from_id != self._allowed_chat_id
+            or chat_id != from_id
+        ):
+            return True
+        valid = False
+        if is_cn_attempt:
+            valid = stripped == "重载规则"
+        elif stripped.lower() == "/reload":
+            valid = True
+        else:
+            match = re.fullmatch(r"/reload@([A-Za-z0-9_]+)", stripped, re.IGNORECASE)
+            if match:
+                target = match.group(1).lower()
+                try:
+                    username = await self._ensure_bot_username()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    username = None
+                valid = bool(username and target == str(username).lower())
+        if not valid:
+            return True
+        if self._reload_rules_fn is None:
+            result: dict[str, Any] = {"ok": False, "error": "未配置重载能力"}
+        else:
+            try:
+                result = await self._reload_rules_fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                result = {"ok": False, "error": f"重载异常（{type(exc).__name__}）"}
+        await self._send_reload_result(result)
+        return True
+
     async def _handle_update(self, update: dict[str, Any]) -> None:
         if isinstance(update, dict) and isinstance(update.get("callback_query"), dict):
             await self._handle_callback_query(update["callback_query"])
@@ -2453,6 +2630,8 @@ class TelegramBot:
             return
         text = message.get("text")
         if not isinstance(text, str):
+            return
+        if await self._try_handle_reload_command(message, text):
             return
         reply_to = None
         reply_msg = message.get("reply_to_message")

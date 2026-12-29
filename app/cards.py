@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app.benchmark import beijing_day_bounds
-from app.calculator import PROCESSED_MEAT_RISK_FLAG
+from app.calculator import CONTROLLED_CATEGORIES, PROCESSED_MEAT_RISK_FLAG, normalize_unit_for_category
 from app.config import CARD_LAYOUT_COMPACT, CARD_LAYOUT_MINIMAL, _normalize_card_layout
 from app.db import (
     get_card_snapshot,
@@ -122,7 +122,9 @@ def _detect_flavors(text: str) -> list[str]:
     return sorted(set(found))
 
 
-def build_item_match_key(analysis: Any, calc: Any, deal: Any = None) -> str:
+def build_item_match_key(
+    analysis: Any, calc: Any, deal: Any = None, *, custom_categories: Any = None
+) -> str:
     """规范品牌 + 细分类 + 系列/核心属性(馅料) + 单包规格 + 纸品层数/尺寸 + 组合包数（单列）。"""
     brand = normalize_field_text(_get(analysis, "brand", "") or getattr(calc, "brand", ""))
     category = str(_get(analysis, "category", "") or getattr(calc, "category", "") or "").strip()
@@ -132,7 +134,12 @@ def build_item_match_key(analysis: Any, calc: Any, deal: Any = None) -> str:
     flavors = _detect_flavors(f"{series} {title}")
     flavor_part = ",".join(flavors) if flavors else "-"
     unit_value = getattr(calc, "unit_spec_value", None)
-    unit_unit = str(getattr(calc, "unit_spec_unit", "") or "").strip().lower()
+    raw_unit = str(getattr(calc, "unit_spec_unit", "") or "").strip()
+    if custom_categories and category not in set(CONTROLLED_CATEGORIES):
+        norm_unit = normalize_unit_for_category(raw_unit, category, custom_categories)
+        if norm_unit:
+            raw_unit = norm_unit
+    unit_unit = raw_unit.lower()
     unit_part = "unit_unknown"
     if unit_value is not None and unit_unit:
         try:
@@ -151,7 +158,7 @@ def build_item_match_key(analysis: Any, calc: Any, deal: Any = None) -> str:
     packs_part = f"p{int(packs)}" if isinstance(packs, int) and packs > 0 else "p_unknown"
     layers_part = "-"
     size_part = "-"
-    if category.startswith("纸品-"):
+    if category in set(CONTROLLED_CATEGORIES) and category.startswith("纸品-"):
         layers = getattr(calc, "tissue_layers", None)
         if layers is None:
             layers = _get(analysis, "tissue_layers", None)
@@ -161,7 +168,7 @@ def build_item_match_key(analysis: Any, calc: Any, deal: Any = None) -> str:
         ):
             size = getattr(calc, "tissue_size", None) or None
             size_part = str(size) if size else "size_unknown"
-    if category.startswith("进口-牙膏"):
+    if category in set(CONTROLLED_CATEGORIES) and category.startswith("进口-牙膏"):
         # Weight (g) vs volume (ml) must never collide even with equal numeric values.
         unit_part = f"{_fmt_num(unit_value)}{unit_unit}" if unit_value is not None else unit_part
     parts = [brand or "brand_unknown", category or "cat_unknown", series_norm or "series_unknown", flavor_part, unit_part, layers_part, size_part, packs_part]

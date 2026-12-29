@@ -23,8 +23,12 @@ from app.calculator import (
     _dec,
     _normalize_price_scope,
     _unit_key,
+    compute_price,
     normalize_tissue_size,
+    normalize_unit_for_category,
+    validate_import_evidence,
 )
+from app.categories import custom_category_config, valid_custom_categories
 from app.db import connect
 from app.prefilter import normalize_field_text
 
@@ -152,16 +156,47 @@ def _explicit_price_cents(analysis: Any, calc: Any, buy: int | None) -> int | No
 
 
 def build_price_memory_observation(
-    *, deal: Any, analysis: Any, calc: Any
+    *,
+    deal: Any,
+    analysis: Any,
+    calc: Any,
+    custom_categories: dict[str, Any] | None = None,
 ) -> PriceMemoryObservation | None:
     """Create a normalized observation from a gated target quote with a clear price."""
     if not _has_gate_evidence(analysis):
         return None
     category = str(_get(analysis, "category", "") or "").strip()
-    if category not in CONTROLLED_CATEGORIES:
+    custom_cfg = (
+        custom_category_config(category, custom_categories)
+        if category not in CONTROLLED_CATEGORIES
+        else None
+    )
+    if category not in CONTROLLED_CATEGORIES and custom_cfg is None:
         return None
-    if calc is not None and getattr(calc, "invalid_reason", "") == "non_import":
+    if custom_cfg is not None and calc is None:
+        calc = compute_price(
+            analysis,
+            title=str(getattr(deal, "title", "") or ""),
+            summary=str(getattr(deal, "summary", "") or ""),
+            custom_categories=custom_categories,
+        )
+    invalid_reason = str(getattr(calc, "invalid_reason", "") or "") if calc is not None else ""
+    if invalid_reason == "non_import":
         return None
+    if custom_cfg is not None:
+        # Custom memory only accepts fully valid/display-partial quotes after unit,
+        # range and import validation (never unit conflicts / out-of-range / failed import).
+        if calc is None or not getattr(calc, "ok", False):
+            return None
+        if bool(custom_cfg.get("import_only", False)):
+            title = str(getattr(deal, "title", "") or "")
+            summary = str(getattr(deal, "summary", "") or "")
+            if getattr(calc, "is_import_verified", False):
+                pass
+            else:
+                ok_import, _why = validate_import_evidence(analysis, title, summary)
+                if not ok_import:
+                    return None
     brand_raw = str(_get(analysis, "brand", "") or getattr(calc, "brand", "") or "").strip()
     series_raw = str(
         _get(analysis, "series_or_product", "") or getattr(calc, "series_or_product", "") or ""
@@ -185,7 +220,10 @@ def build_price_memory_observation(
     unit_raw = getattr(calc, "unit_spec_unit", None) if calc is not None else None
     if not unit_raw:
         unit_raw = _get(analysis, "unit_spec_unit", "")
-    unit_norm = _unit_key(unit_raw)
+    if custom_cfg is not None:
+        unit_norm = normalize_unit_for_category(unit_raw, category, custom_categories)
+    else:
+        unit_norm = _unit_key(unit_raw)
     packs = _positive_int(getattr(calc, "packs_per_item", None)) if calc is not None else None
     if packs is None:
         packs = _positive_int(_get(analysis, "packs_per_item"))
@@ -216,7 +254,7 @@ def build_price_memory_observation(
 
     tissue_size = ""
     tissue_layers: int | None = None
-    if category.startswith("纸品-"):
+    if category in CONTROLLED_CATEGORIES and category.startswith("纸品-"):
         raw_size = getattr(calc, "tissue_size", None) if calc is not None else None
         if not raw_size:
             raw_size = _get(analysis, "tissue_size")
@@ -228,6 +266,10 @@ def build_price_memory_observation(
         if tissue_layers is not None and tissue_layers > 100:
             tissue_layers = None
         spec_hint += f"|L{tissue_layers or 'unknown'}|{tissue_size or 'size_unknown'}"
+    if custom_cfg is not None:
+        # Isolate custom memory buckets across unit_mode / standard-label changes without
+        # rewriting or deleting historical observations/ledger rows.
+        spec_hint += f"|custom_unit:{custom_cfg.get('unit_mode')}|{getattr(calc, 'standard_unit_label', '') or ''}"
     risk_flags = []
     for source_flags in (
         _get(analysis, "risk_flags", []) or [],
@@ -404,9 +446,12 @@ def preview_price_memory_drop(
     analysis: Any,
     calc: Any,
     now: int,
+    custom_categories: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Read-only preview used by evaluate_analysis(persist=False); never writes."""
-    obs = build_price_memory_observation(deal=deal, analysis=analysis, calc=calc)
+    obs = build_price_memory_observation(
+        deal=deal, analysis=analysis, calc=calc, custom_categories=custom_categories
+    )
     if obs is None:
         return None
     with closing(connect(db_path)) as conn:
@@ -428,6 +473,7 @@ def record_price_memory_observation(
     event_id: int | None = None,
     card_id: str | None = None,
     conn: Any = None,
+    custom_categories: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Record one observation; derive aggregate recent/min values from active observations.
 
@@ -436,7 +482,9 @@ def record_price_memory_observation(
     lookup uses the non-unique ``idx_pmo_event_id`` index so old DBs with duplicate
     historical event ids never fail migration.
     """
-    obs = build_price_memory_observation(deal=deal, analysis=analysis, calc=calc)
+    obs = build_price_memory_observation(
+        deal=deal, analysis=analysis, calc=calc, custom_categories=custom_categories
+    )
     if obs is None:
         return None
     timestamp = int(now)

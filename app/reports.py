@@ -19,9 +19,37 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.categories import CONTROLLED_CATEGORIES, valid_custom_categories
 from app.db import connect, get_effective_category_state, update_purchase_reference
 
 logger = logging.getLogger("deal_monitor.reports")
+
+_REPORT_CUSTOM_STRIP_RE = re.compile(r"[<>{}`【】]")
+_REPORT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _resolve_rules_once(rules: Any) -> Any:
+    """Resolve an object or zero-arg getter exactly once; getter errors propagate."""
+    if callable(rules):
+        return rules()
+    return rules
+
+
+def _custom_categories_from_rules(rules: Any) -> dict[str, dict[str, Any]]:
+    if rules is None:
+        return {}
+    if isinstance(rules, dict):
+        raw = rules.get("custom_categories", {})
+    else:
+        raw = getattr(rules, "custom_categories", {})
+    return valid_custom_categories(raw)
+
+
+def _custom_report_group_name(value: Any) -> str:
+    text = _REPORT_CONTROL_RE.sub(" ", str(value or ""))
+    text = _REPORT_CUSTOM_STRIP_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:24] if text else "其他自定义"
 
 BJ_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 CASH_WINDOW_DAYS = 90
@@ -111,13 +139,20 @@ def parse_month_argument(args: Any, now: int | float | None = None) -> tuple[int
     return int(match.group(1)), int(match.group(2))
 
 
-def category_group(category: Any) -> str:
+def category_group(
+    category: Any, custom_categories: dict[str, dict[str, Any]] | None = None
+) -> str:
     cat = str(category or "").strip()
-    for name, prefixes in REPORT_GROUPS:
-        if name == "其他":
-            continue
-        if any(cat.startswith(prefix) for prefix in prefixes):
-            return name
+    if cat in set(CONTROLLED_CATEGORIES):
+        for name, prefixes in REPORT_GROUPS:
+            if name == "其他":
+                continue
+            if any(cat.startswith(prefix) for prefix in prefixes):
+                return name
+        return "其他"
+    valid_custom = valid_custom_categories(custom_categories)
+    if cat in valid_custom:
+        return _custom_report_group_name(valid_custom[cat].get("report_group"))
     return "其他"
 
 
@@ -304,6 +339,7 @@ def _build_reminders(
         for item in (getattr(rules, "disabled_categories", ()) or ())
         if str(item).strip()
     } if rules is not None else set()
+    builtin_categories = set(CONTROLLED_CATEGORIES)
     with closing(connect(db_path)) as conn:
         rows = conn.execute(
             "SELECT * FROM purchase_history WHERE is_deleted = 0 ORDER BY bought_at DESC, id DESC"
@@ -312,7 +348,12 @@ def _build_reminders(
     reminders: list[dict[str, Any]] = []
     for key, group_label, prefixes in NEED_GROUPS:
         latest = next(
-            (p for p in purchases if any(str(p.get("category") or "").startswith(pref) for pref in prefixes)),
+            (
+                p
+                for p in purchases
+                if str(p.get("category") or "").strip() in builtin_categories
+                and any(str(p.get("category") or "").startswith(pref) for pref in prefixes)
+            ),
             None,
         )
         if latest is None:
@@ -361,6 +402,8 @@ def build_monthly_report(
     rules: Any = None,
     thresholds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    resolved_rules = _resolve_rules_once(rules)
+    custom_categories = _custom_categories_from_rules(resolved_rules)
     current = _now_ts(now)
     start_ts, end_ts = month_bounds(year, month)
     with closing(connect(db_path)) as conn:
@@ -378,7 +421,9 @@ def build_monthly_report(
     comparable_count = 0
     below_reference_total = 0.0
     above_reference_total = 0.0
-    group_stats = {name: {"name": name, "count": 0, "cash_cents": 0} for name, _ in REPORT_GROUPS}
+    fixed_group_names = [name for name, _ in REPORT_GROUPS]
+    group_stats = {name: {"name": name, "count": 0, "cash_cents": 0} for name in fixed_group_names}
+    dynamic_group_names: set[str] = set()
     details: list[dict[str, Any]] = []
     for p in purchases:
         cash_cents = _purchase_cash_cents(p)
@@ -387,7 +432,17 @@ def build_monthly_report(
             rebate_expected_cents += max(0, int(p.get("rebate_expected_cents") or 0))
         except (TypeError, ValueError):
             pass
-        group_name = category_group(p.get("category"))
+        raw_cat = str(p.get("category") or "").strip()
+        if raw_cat in set(CONTROLLED_CATEGORIES):
+            group_name = category_group(raw_cat)
+        elif raw_cat in custom_categories:
+            group_name = category_group(raw_cat, custom_categories)
+        else:
+            group_name = "其他"
+        if group_name not in group_stats:
+            group_stats[group_name] = {"name": group_name, "count": 0, "cash_cents": 0}
+            if group_name not in fixed_group_names:
+                dynamic_group_names.add(group_name)
         group_stats[group_name]["count"] += 1
         group_stats[group_name]["cash_cents"] += cash_cents
         ref = get_or_freeze_purchase_reference(db_path, p)
@@ -441,8 +496,12 @@ def build_monthly_report(
             "savings": round(below, 2),
             "above_reference": round(above, 2),
         })
-    thresholds_map = repurchase_thresholds(rules, thresholds)
-    reminders = _build_reminders(db_path, current, thresholds_map, rules)
+    thresholds_map = repurchase_thresholds(resolved_rules, thresholds)
+    reminders = _build_reminders(db_path, current, thresholds_map, resolved_rules)
+    ordered_group_names = [
+        *fixed_group_names,
+        *sorted(name for name in dynamic_group_names if name not in fixed_group_names),
+    ]
     return {
         "year": int(year),
         "month": int(month),
@@ -459,7 +518,7 @@ def build_monthly_report(
         "below_reference_total": round(below_reference_total, 2),
         "above_reference_total": round(above_reference_total, 2),
         "reference_algo_version": REFERENCE_ALGO_VERSION,
-        "groups": [group_stats[name] for name, _ in REPORT_GROUPS],
+        "groups": [group_stats[name] for name in ordered_group_names],
         "reminders": reminders,
         "thresholds": thresholds_map,
         "purchases": details,
@@ -558,8 +617,9 @@ async def maybe_send_monthly_report(
     key = _marker_key(prev_year, prev_month)
     if _has_marker(db_path, key):
         return "already_sent"
+    resolved_rules = _resolve_rules_once(rules)
     report = build_monthly_report(
-        db_path, prev_year, prev_month, now=current, rules=rules, thresholds=thresholds
+        db_path, prev_year, prev_month, now=current, rules=resolved_rules, thresholds=thresholds
     )
     if int(report.get("purchase_count") or 0) == 0:
         _write_marker(db_path, key, current)

@@ -16,11 +16,13 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import sys
 import time
 import urllib.parse
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field, replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -32,7 +34,18 @@ from app import __version__
 from app.adapters.xianbao import parse_xianbao_payload
 from app.benchmark import XianbaoPriceClient, beijing_day
 from app.calculator import CALC_VERSION, CONTROLLED_CATEGORIES, SPEC_WARNING_REASONS
-from app.config import BASE_DIR, RuleSet, Settings, load_rules, load_settings
+from app.categories import valid_category_set, valid_custom_categories
+from app.config import (
+    BASE_DIR,
+    RuleSet,
+    Settings,
+    _safe_rule_error,
+    load_rules,
+    load_rules_with_meta,
+    load_settings,
+    parse_rules_text,
+    summarize_rules,
+)
 from app.db import (
     DECISION_ANALYZED,
     DECISION_DROPPED_DEDUP,
@@ -54,6 +67,7 @@ from app.db import (
     get_parse_observability,
     ingest_webhook_deal,
     init_db,
+    list_dynamic_blocklist,
     put_parse_cache,
     reserve_llm_call,
     reset_processing_events,
@@ -67,6 +81,8 @@ from app.llm_parser import (
     LLMParseError,
     PROMPT_VERSION,
     build_parse_cache_key_for_deal,
+    call_deepseek_analyze,
+    effective_prompt_version,
     llm_error_reason,
     parse_analysis_json,
 )
@@ -75,7 +91,13 @@ from app.media_fetcher import CardMedia, MediaFetcher, validate_article_url
 from app.models import RawDeal, WebhookResponse
 from app.notifications import NotificationDispatcher
 from app.pipeline import evaluate_analysis, persist_analysis_side_effects
-from app.prefilter import build_fingerprint_key, evaluate, evaluate_gates
+from app.prefilter import (
+    build_fingerprint_key,
+    evaluate,
+    evaluate_gates,
+    find_dynamic_block,
+    strict_whitelist_brand_tokens,
+)
 from app.reports import monthly_report_loop
 from app.telegram_bot import TelegramBot
 from app.watches import (
@@ -209,49 +231,386 @@ def _parse_payload(raw_text: str, content_type: str | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Lifespan helpers
 # ---------------------------------------------------------------------------
-def _load_rules_with_fallback(settings: Settings) -> tuple[RuleSet, str, str | None]:
+@dataclass(frozen=True)
+class RuntimeRulesSnapshot:
+    """Immutable per-event rules snapshot (references are never mutated after publish)."""
+
+    rules: RuleSet
+    dairy_import_only: bool
+    custom_categories: dict[str, dict[str, Any]]
+    cold_start_baselines: dict[str, float]
+    prompt_version: str
+    rules_used: str
+    rules_warning: str | None
+    rules_info: dict[str, Any]
+    warnings: tuple[str, ...] = ()
+    source: str = "rules"
+    metadata: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+
+def _load_rules_for_startup(
+    settings: Settings,
+) -> tuple[RuleSet, dict[str, Any], str, str | None]:
+    target = Path(settings.rules_path)
+    example = BASE_DIR / "config" / "rules.example.yaml"
     try:
-        return load_rules(settings.rules_path), settings.rules_path, None
+        rules, meta = load_rules_with_meta(target)
+        return rules, meta, str(target), None
     except Exception as exc:
-        example = BASE_DIR / "config" / "rules.example.yaml"
+        safe = _safe_rule_error(exc)
         try:
-            same_file = Path(settings.rules_path).resolve() == example.resolve()
+            same_file = target.resolve() == example.resolve()
         except OSError:
             same_file = False
         if not same_file and example.is_file():
+            try:
+                ex_rules, ex_meta = load_rules_with_meta(example)
+            except Exception as ex2:
+                raise ValueError(_safe_rule_error(ex2)) from None
             warning = (
-                f"规则文件 {settings.rules_path} 解析失败：{exc}；"
-                f"当前已回退使用示例规则 {example}，请修正 config/rules.yaml 后重启。"
+                f"规则文件解析失败（{safe}）；已回退使用示例规则，"
+                "请修正 config/rules.yaml 后重载或重启。"
             )
-            logger.error(warning)
-            return load_rules(example), str(example), warning
-        raise
+            logger.error("规则回退：%s", warning)
+            return ex_rules, ex_meta, str(example), warning
+        raise ValueError(safe) from None
 
 
-def _warn_unknown_rule_categories(rules: RuleSet) -> list[str]:
-    """Warn (never block startup) on rule keys outside CONTROLLED_CATEGORIES."""
-    controlled = set(CONTROLLED_CATEGORIES)
-    unknown: list[str] = []
+def _load_rules_with_fallback(settings: Settings) -> tuple[RuleSet, str, str | None]:
+    rules, _meta, used, warning = _load_rules_for_startup(settings)
+    return rules, used, warning
+
+
+def _collect_rule_warnings(rules: RuleSet) -> list[str]:
+    legal = set(CONTROLLED_CATEGORIES) | set(
+        valid_custom_categories(getattr(rules, "custom_categories", {})).keys()
+    )
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for item in getattr(rules, "custom_category_warnings", []) or []:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            warnings.append(text)
     for field_name in ("disabled_categories",):
         values = getattr(rules, field_name, []) or []
         if isinstance(values, (list, tuple)):
             for item in values:
                 name = str(item or "").strip()
-                if name and name not in controlled and f"{field_name}:{name}" not in unknown:
-                    unknown.append(f"{field_name}:{name}")
+                label = f"{field_name}:{name}"
+                if name and name not in legal and label not in seen:
+                    seen.add(label)
+                    warnings.append(label)
     for field_name in ("category_allowed_brands", "category_blocked_terms"):
         mapping = getattr(rules, field_name, {}) or {}
         if isinstance(mapping, dict):
             for key in mapping.keys():
                 name = str(key or "").strip()
-                if name and name not in controlled and f"{field_name}:{name}" not in unknown:
-                    unknown.append(f"{field_name}:{name}")
-    if unknown:
+                label = f"{field_name}:{name}"
+                if name and name not in legal and label not in seen:
+                    seen.add(label)
+                    warnings.append(label)
+    return warnings
+
+
+def _warn_unknown_rule_categories(rules: RuleSet) -> list[str]:
+    """Warn (never block) on unknown category keys + custom parser warnings."""
+    warnings = _collect_rule_warnings(rules)
+    if warnings:
+        shown = "；".join(warnings[:20])
+        if len(warnings) > 20:
+            shown += f"；…另 {len(warnings) - 20} 条"
         logger.warning(
-            "规则文件包含不在 CONTROLLED_CATEGORIES 中的品类键（请核对拼写；已忽略，不阻断启动）：%s",
-            ", ".join(unknown),
+            "规则文件告警（请核对拼写/配置；未阻断启动）：%s",
+            shown,
         )
-    return unknown
+    return warnings
+
+
+def _rules_source_label(used_path: str, warning: str | None) -> str:
+    if warning:
+        return "example_fallback"
+    try:
+        if Path(used_path).resolve() == (BASE_DIR / "config" / "rules.example.yaml").resolve():
+            return "example"
+    except OSError:
+        pass
+    return "rules"
+
+
+def _resolve_reload_target(settings: Settings) -> Path:
+    env_explicit = bool((os.environ.get("RULES_PATH") or "").strip())
+    settings_path = Path(settings.rules_path)
+    if env_explicit:
+        return settings_path
+    runtime = (BASE_DIR / "config" / "rules.yaml").resolve()
+    example = (BASE_DIR / "config" / "rules.example.yaml").resolve()
+    try:
+        resolved = settings_path.resolve()
+    except OSError:
+        return settings_path
+    if resolved not in {runtime, example}:
+        return settings_path
+    if resolved == runtime:
+        return settings_path
+    # Auto-selected example (implicit default): reload must target the real
+    # config/rules.yaml rather than re-reading the example fallback.
+    return BASE_DIR / "config" / "rules.yaml"
+
+
+def _make_rules_snapshot(
+    rules: RuleSet,
+    *,
+    rules_used: str,
+    rules_warning: str | None,
+    meta: dict[str, Any],
+    warnings: list[str] | None = None,
+    source: str = "rules",
+) -> RuntimeRulesSnapshot:
+    custom = valid_custom_categories(getattr(rules, "custom_categories", {}))
+    warning_list = list(warnings or [])
+    info = summarize_rules(rules, warnings=warning_list, source=source)
+    return RuntimeRulesSnapshot(
+        rules=rules,
+        dairy_import_only=bool(getattr(rules, "dairy_import_only", False)),
+        custom_categories=custom,
+        cold_start_baselines=dict(getattr(rules, "cold_start_baselines", {}) or {}),
+        prompt_version=effective_prompt_version(custom),
+        rules_used=rules_used,
+        rules_warning=rules_warning,
+        rules_info=info,
+        warnings=tuple(warning_list),
+        source=source,
+        metadata=dict(meta or {}),
+    )
+
+
+def _publish_rules_snapshot(
+    app: FastAPI,
+    snapshot: RuntimeRulesSnapshot,
+    *,
+    meta: dict[str, Any] | None = None,
+    target: Path | None = None,
+) -> None:
+    """Single synchronous no-await publication of all legacy + new runtime fields."""
+    app.state.rules = snapshot.rules
+    app.state.rules_snapshot = snapshot
+    app.state.dairy_import_only = snapshot.dairy_import_only
+    app.state.rules_used = snapshot.rules_used
+    app.state.rules_warning = snapshot.rules_warning
+    app.state.rules_info = snapshot.rules_info
+    app.state.custom_categories = snapshot.custom_categories
+    if meta is not None:
+        app.state.rules_meta = meta
+    if target is not None:
+        app.state.rules_reload_target = target
+
+
+def _valid_category_map_keys(
+    rules: RuleSet, field_name: str, valid_categories: set[str]
+) -> set[str]:
+    mapping = getattr(rules, field_name, {}) or {}
+    if not isinstance(mapping, dict):
+        return set()
+    out: set[str] = set()
+    for raw_cat, values in mapping.items():
+        cat = str(raw_cat or "").strip()
+        if cat in valid_categories and isinstance(values, (list, tuple)) and any(
+            str(v).strip() for v in values
+        ):
+            out.add(cat)
+    return out
+
+
+def _validate_reload_transition(
+    old_snapshot: RuntimeRulesSnapshot | None,
+    old_meta: dict[str, Any],
+    new_rules: RuleSet,
+    new_meta: dict[str, Any],
+    settings: Settings,
+) -> None:
+    new_present = set(new_meta.get("present_keys") or set())
+    if new_rules.strict_brand_whitelist and not strict_whitelist_brand_tokens(new_rules):
+        raise ValueError("严格品牌白名单已开启但有效白名单为空")
+    if old_snapshot is None:
+        return
+    old_rules = old_snapshot.rules
+    old_valid = valid_category_set(getattr(old_rules, "custom_categories", {}))
+    new_valid = valid_category_set(getattr(new_rules, "custom_categories", {}))
+    old_custom = valid_custom_categories(getattr(old_rules, "custom_categories", {}))
+    new_custom = valid_custom_categories(getattr(new_rules, "custom_categories", {}))
+
+    if old_custom:
+        if not new_meta.get("custom_present"):
+            raise ValueError(
+                "关键字段缺失：custom_categories（已使用自定义配置时显式清空请写 custom_categories: {}）"
+            )
+        if new_meta.get("custom_non_mapping"):
+            raise ValueError("关键字段类型错误：custom_categories 需为映射")
+        invalid_new = set(new_meta.get("invalid_custom_keys") or set())
+        if invalid_new & set(old_custom.keys()):
+            raise ValueError("自定义品类配置错误导致原有有效品类被跳过，已拒绝切换")
+        new_warning_codes = new_meta.get("custom_warning_codes") or {}
+        new_presence = new_meta.get("custom_field_presence") or {}
+        for old_key in old_custom:
+            if old_key not in new_custom:
+                continue
+            codes = set(new_warning_codes.get(old_key) or ())
+            # Invalid baseline is ignored (not a restriction); malformed range or
+            # import_only on an existing category is a format error and rejected.
+            fatal_codes = codes - {"baseline"}
+            if fatal_codes:
+                raise ValueError("自定义品类字段格式错误：原有有效品类字段非法或格式错误")
+            old_cfg = old_custom.get(old_key) or {}
+            if bool(old_cfg.get("import_only", False)) and not bool(
+                new_custom[old_key].get("import_only", False)
+            ):
+                fields = set(new_presence.get(old_key) or ())
+                if "import_only" not in fields:
+                    raise ValueError(
+                        "关键字段缺失：custom_categories 自定义品类的 import_only（原先已开启）"
+                    )
+
+    if (
+        old_rules.strict_brand_whitelist
+        and not new_rules.strict_brand_whitelist
+        and "strict_brand_whitelist" not in new_present
+    ):
+        raise ValueError("关键开关缺失：strict_brand_whitelist（原先已开启）")
+
+    if (
+        settings.dairy_import_only is None
+        and bool(old_rules.dairy_import_only)
+        and not bool(new_rules.dairy_import_only)
+        and "dairy_import_only" not in new_present
+    ):
+        raise ValueError("关键开关缺失：dairy_import_only（原先已开启）")
+
+    guarded_fields = (
+        "gate_blocklist", "paper_keywords", "paper_allowed_brands",
+        "kitchen_paper_allowed_brands", "wash_keywords", "wash_domestic_brands",
+        "wash_import_brands", "wash_import_clues",
+        "hard_blacklist", "whitelist", "dairy_keywords", "dairy_domestic_brands",
+        "dairy_import_brands", "dairy_import_clues", "cold_start_baselines",
+        "category_hints", "brand_aliases", "controlled_categories",
+    )
+    for field_name in guarded_fields:
+        if not bool(getattr(old_rules, field_name, None)):
+            continue
+        if bool(getattr(new_rules, field_name, None)):
+            continue
+        if field_name not in new_present:
+            raise ValueError(
+                f"关键字段缺失：{field_name}（原先已启用的限制不能因漏写而消失）"
+            )
+
+    old_disabled = {
+        c for c in (getattr(old_rules, "disabled_categories", []) or []) if c in old_valid
+    }
+    new_disabled = {
+        c for c in (getattr(new_rules, "disabled_categories", []) or []) if c in new_valid
+    }
+    if old_disabled and not new_disabled:
+        if "disabled_categories" not in new_present:
+            raise ValueError("关键字段缺失：disabled_categories（原先停用品类不能因漏写而消失）")
+        if getattr(new_rules, "disabled_categories", None):
+            raise ValueError("名单类型错误：disabled_categories 中没有有效的已注册品类")
+
+    for field_name in ("category_allowed_brands", "category_blocked_terms"):
+        old_keys = _valid_category_map_keys(old_rules, field_name, old_valid)
+        old_still_valid = old_keys & new_valid
+        if not old_still_valid:
+            continue
+        new_keys = _valid_category_map_keys(new_rules, field_name, new_valid)
+        if new_keys:
+            continue
+        if field_name not in new_present:
+            raise ValueError(
+                f"关键字段缺失：{field_name}（原先已启用的限制不能因漏写而消失）"
+            )
+        if getattr(new_rules, field_name, None):
+            raise ValueError(f"名单类型错误：{field_name} 的有效品类限制全部消失")
+
+
+def _read_reload_candidate(
+    target: Path,
+    old_snapshot: RuntimeRulesSnapshot | None,
+    old_meta: dict[str, Any],
+    settings: Settings,
+) -> tuple[RuleSet, dict[str, Any], list[str]]:
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"规则文件读取失败（{type(exc).__name__}）") from None
+    rules, meta = parse_rules_text(text, strict_types=True)
+    _validate_reload_transition(old_snapshot, old_meta, rules, meta, settings)
+    warnings = _collect_rule_warnings(rules)
+    return rules, meta, warnings
+
+
+async def reload_runtime_rules(app: FastAPI) -> dict[str, Any]:
+    """Serialized safe reload of ONE file into a fresh immutable runtime snapshot."""
+    lock = getattr(app.state, "rules_reload_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        app.state.rules_reload_lock = lock
+    async with lock:
+        settings: Settings = app.state.settings
+        old_snapshot = getattr(app.state, "rules_snapshot", None)
+        old_meta = getattr(app.state, "rules_meta", {}) or {}
+        if old_snapshot is None and getattr(app.state, "rules", None) is not None:
+            legacy_rules = app.state.rules
+            old_snapshot = _make_rules_snapshot(
+                legacy_rules,
+                rules_used=str(getattr(app.state, "rules_used", "") or ""),
+                rules_warning=getattr(app.state, "rules_warning", None),
+                meta=old_meta,
+                source="legacy",
+            )
+        target = getattr(app.state, "rules_reload_target", None)
+        if target is None:
+            target = _resolve_reload_target(settings)
+        target = Path(target)
+        try:
+            new_rules, new_meta, warnings = await asyncio.to_thread(
+                _read_reload_candidate, target, old_snapshot, old_meta, settings
+            )
+            # Apply non-None env override to the new object BEFORE publishing (new
+            # object is not shared yet; old snapshot is never mutated).
+            if settings.dairy_import_only is not None:
+                new_rules.dairy_import_only = bool(settings.dairy_import_only)
+            snapshot = _make_rules_snapshot(
+                new_rules,
+                rules_used=str(target),
+                rules_warning=None,
+                meta=new_meta,
+                warnings=warnings,
+                source="rules",
+            )
+            _publish_rules_snapshot(app, snapshot, meta=new_meta, target=target)
+        except Exception as exc:
+            reason = _safe_rule_error(exc)
+            logger.warning("规则重载失败（已保留原规则）：%s", reason)
+            old_info = (
+                old_snapshot.rules_info if old_snapshot is not None else {}
+            ) or {}
+            return {
+                "ok": False,
+                "error": reason,
+                "reason": reason,
+                "summary": f"重载失败，继续使用原规则（{reason}）",
+                "builtin_enabled": old_info.get("builtin_enabled", 0),
+                "custom_enabled": old_info.get("custom_enabled", 0),
+                "warnings_total": old_info.get("warnings_total", 0),
+                "warnings": [],
+            }
+        if warnings:
+            _warn_unknown_rule_categories(new_rules)
+        logger.info("规则重载成功：%s", snapshot.rules_info.get("summary"))
+        result = dict(snapshot.rules_info)
+        result["ok"] = True
+        result["reloaded"] = True
+        return result
 
 
 async def _maybe_close(obj: Any) -> None:
@@ -431,10 +790,87 @@ async def _send_llm_config_alert(app: FastAPI, *, status_code: int | None, event
         logger.warning("DeepSeek 配置异常提醒发送失败")
 
 
-async def _process_pending_event(app: FastAPI, event_id: int) -> None:
+def _current_app_rules_snapshot(app: FastAPI) -> RuntimeRulesSnapshot | None:
+    snapshot = getattr(app.state, "rules_snapshot", None)
+    if isinstance(snapshot, RuntimeRulesSnapshot):
+        return snapshot
+    rules = getattr(app.state, "rules", None)
+    if rules is None:
+        return None
+    state_dairy = getattr(app.state, "dairy_import_only", None)
+    if state_dairy is not None and bool(getattr(rules, "dairy_import_only", False)) != bool(state_dairy):
+        rules = replace(rules, dairy_import_only=bool(state_dairy))
+    used = str(getattr(app.state, "rules_used", "") or "")
+    warning = getattr(app.state, "rules_warning", None)
+    warnings = _collect_rule_warnings(rules)
+    return _make_rules_snapshot(
+        rules,
+        rules_used=used,
+        rules_warning=warning,
+        meta=getattr(app.state, "rules_meta", {}) or {},
+        warnings=warnings,
+        source="legacy",
+    )
+
+
+async def _drop_recovered_pending_event(
+    app: FastAPI,
+    *,
+    event_id: int,
+    decision: str,
+    reason: str,
+    snapshot: RuntimeRulesSnapshot,
+    runtime: Settings,
+    watch_direct: dict[str, Any] | None = None,
+) -> None:
+    """Finalize a recovered pending event dropped by re-checked gates (no LLM quota)."""
+    db_path = runtime.db_path
+    now = int(time.time())
+    if decision == DECISION_DROPPED_GATE and watch_direct is not None:
+        try:
+            result = await asyncio.to_thread(
+                commit_event_outcome,
+                db_path,
+                event_id=event_id,
+                decision=decision,
+                reason=reason,
+                now=now,
+                prompt_version=snapshot.prompt_version,
+                calc_version=CALC_VERSION,
+                watch_direct=watch_direct,
+            )
+            watch_result = result.get("watch_result") or {}
+            if watch_result.get("queued"):
+                dispatcher = getattr(app.state, "dispatcher", None)
+                if dispatcher is not None:
+                    dispatcher.wake()
+        except Exception:
+            logger.exception("恢复事件 #%s 门禁落盘失败", event_id)
+        return
+    await asyncio.to_thread(
+        update_event_result,
+        db_path,
+        event_id,
+        decision=decision,
+        reason=reason,
+        now=now,
+        prompt_version=snapshot.prompt_version,
+        calc_version=CALC_VERSION,
+    )
+
+
+async def _process_pending_event(
+    app: FastAPI,
+    event_id: int,
+    rules_snapshot: RuntimeRulesSnapshot | None = None,
+) -> None:
     """Background worker: cache reuse / DeepSeek -> pricing -> ledger -> atomic enqueue."""
     settings: Settings = app.state.settings
     db_path = settings.db_path
+    snapshot_map = getattr(app.state, "event_rules_snapshots", None)
+    pre_snapshot = rules_snapshot
+    if pre_snapshot is None and isinstance(snapshot_map, dict):
+        pre_snapshot = snapshot_map.get(int(event_id))
     try:
         row = await asyncio.to_thread(claim_pending_event, db_path, event_id)
     except asyncio.CancelledError:
@@ -442,8 +878,30 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
     except Exception:
         logger.exception("领取待处理事件 #%s 失败", event_id)
         return
+    if isinstance(snapshot_map, dict):
+        snapshot_map.pop(int(event_id), None)
     if row is None:
         return
+
+    recovery_mode = pre_snapshot is None
+    snapshot = pre_snapshot
+    if snapshot is None:
+        # Restart/legacy path: no inbound snapshot survived; take current rules ONCE after claim.
+        snapshot = _current_app_rules_snapshot(app)
+    if snapshot is None:
+        snapshot = _make_rules_snapshot(
+            RuleSet(),
+            rules_used="",
+            rules_warning=None,
+            meta={},
+            warnings=[],
+            source="legacy",
+        )
+    prompt_version = snapshot.prompt_version
+    runtime_rules = snapshot.rules
+    custom_categories = snapshot.custom_categories
+    cold_start_baselines = snapshot.cold_start_baselines
+    effective_dairy_import_only = bool(snapshot.dairy_import_only)
 
     try:
         deal = _deal_from_event_row(row)
@@ -456,11 +914,66 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             decision=DECISION_SAMPLED,
             reason="llm_error:payload_rebuild",
             now=int(time.time()),
+            prompt_version=prompt_version,
+            calc_version=CALC_VERSION,
         )
         return
 
-    fallback_reason = f"prefilter:{_prefilter_tag_from_pending_reason(row.get('reason') or '')}"
     runtime: Settings = settings
+    chat_id = (
+        int(runtime.tg_allowed_chat_id)
+        if runtime.tg_enabled and runtime.tg_allowed_chat_id is not None
+        else None
+    )
+    if recovery_mode:
+        # Re-apply necessary local gates BEFORE spending model quota. Never re-run raw
+        # ingestion/dedup/side effects; event is already claimed uniquely.
+        try:
+            dynamic_keywords = await asyncio.to_thread(list_dynamic_blocklist, db_path)
+        except Exception:
+            dynamic_keywords = []
+        dynamic_hit = find_dynamic_block(deal.title, deal.summary, dynamic_keywords) if dynamic_keywords else ""
+        if dynamic_hit:
+            await _drop_recovered_pending_event(
+                app, event_id=event_id, decision=DECISION_DROPPED_DYNAMIC_BLOCK,
+                reason=f"dynamic_block:{dynamic_hit}", snapshot=snapshot, runtime=runtime,
+            )
+            return
+        prefilter_result = evaluate(deal, runtime_rules)
+        if prefilter_result.blacklist_hits:
+            await _drop_recovered_pending_event(
+                app, event_id=event_id, decision=DECISION_DROPPED_RULE,
+                reason="blacklist:" + ",".join(prefilter_result.blacklist_hits),
+                snapshot=snapshot, runtime=runtime,
+            )
+            return
+        gate_reason = evaluate_gates(deal, runtime_rules)
+        if gate_reason:
+            watch_direct = {
+                "title": deal.title,
+                "url": deal.url,
+                "price_raw": deal.price_raw,
+                "summary": deal.summary,
+                "content": deal.content,
+                "source": deal.source,
+                "rules": runtime_rules,
+                "dry_run": runtime.dry_run,
+                "owner_chat_id": runtime.tg_allowed_chat_id,
+                "broadcast_chat_ids": runtime.tg_broadcast_chat_ids,
+                "watch_broadcast_enabled": bool(runtime.watch_broadcast_enabled),
+                "wecom_context": watch_outlet_context(
+                    runtime, getattr(app.state, "wecom_client", None)
+                ),
+                "now": int(time.time()),
+            }
+            await _drop_recovered_pending_event(
+                app, event_id=event_id, decision=DECISION_DROPPED_GATE,
+                reason=f"gate:{gate_reason}", snapshot=snapshot, runtime=runtime,
+                watch_direct=watch_direct,
+            )
+            return
+
+    fallback_reason = f"prefilter:{_prefilter_tag_from_pending_reason(row.get('reason') or '')}"
     deepseek = getattr(app.state, "deepseek", None)
     llm_model = str(getattr(deepseek, "model", "") or runtime.deepseek_model) if deepseek is not None else runtime.deepseek_model
     if deepseek is None:
@@ -472,7 +985,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             reason=fallback_reason,
             now=int(time.time()),
             llm_model=llm_model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             calc_version=CALC_VERSION,
         )
         return
@@ -481,7 +994,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
     cache_key = build_parse_cache_key_for_deal(
         deal,
         llm_model=llm_model,
-        prompt_version=PROMPT_VERSION,
+        prompt_version=prompt_version,
         calc_version=CALC_VERSION,
     )
     analysis = None
@@ -507,7 +1020,12 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             return reserve_llm_call(db_path, beijing_day(int(time.time())), runtime.daily_llm_cap)
 
         try:
-            analysis = await deepseek.analyze(deal, quota_check=quota_check)
+            analysis = await call_deepseek_analyze(
+                deepseek,
+                deal,
+                custom_categories=custom_categories,
+                quota_check=quota_check,
+            )
         except asyncio.CancelledError:
             raise
         except LLMCapExceeded as exc:
@@ -529,7 +1047,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 reason="llm_cap_reached",
                 now=int(time.time()),
                 llm_model=llm_model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=prompt_version,
                 calc_version=CALC_VERSION,
             )
             return
@@ -545,7 +1063,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 reason=reason,
                 now=int(time.time()),
                 llm_model=llm_model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=prompt_version,
                 calc_version=CALC_VERSION,
             )
             return
@@ -569,7 +1087,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 reason=reason,
                 now=int(time.time()),
                 llm_model=llm_model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=prompt_version,
                 calc_version=CALC_VERSION,
             )
             return
@@ -584,7 +1102,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 reason=reason,
                 now=int(time.time()),
                 llm_model=llm_model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=prompt_version,
                 calc_version=CALC_VERSION,
             )
             return
@@ -601,7 +1119,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 cache_key,
                 llm_json=llm_json,
                 llm_model=llm_model,
-                prompt_version=PROMPT_VERSION,
+                prompt_version=prompt_version,
                 calc_version=CALC_VERSION,
                 now=int(time.time()),
             )
@@ -613,12 +1131,6 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
     chat_id = (
         int(runtime.tg_allowed_chat_id)
         if runtime.tg_enabled and runtime.tg_allowed_chat_id is not None
-        else None
-    )
-    runtime_rules = getattr(app.state, "rules", None)
-    cold_start_baselines = (
-        dict(getattr(runtime_rules, "cold_start_baselines", {}) or {})
-        if runtime_rules is not None
         else None
     )
     try:
@@ -637,8 +1149,10 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             persist=False,
             event_id=event_id,
             cold_start_baselines=cold_start_baselines,
-            dairy_import_only=bool(getattr(app.state, "dairy_import_only", False)),
+            dairy_import_only=effective_dairy_import_only,
             rules=runtime_rules,
+            custom_categories=custom_categories,
+            prompt_version=prompt_version,
         )
     except asyncio.CancelledError:
         raise
@@ -653,7 +1167,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             now=int(time.time()),
             llm_json=llm_json,
             llm_model=llm_model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             calc_version=CALC_VERSION,
             cache_hit=cache_hit,
         )
@@ -725,7 +1239,12 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                     db_path, beijing_day(int(time.time())), runtime.daily_llm_cap
                 )
 
-            second_analysis = await deepseek.analyze(steps_deal, quota_check=reprice_quota_check)
+            second_analysis = await call_deepseek_analyze(
+                deepseek,
+                steps_deal,
+                custom_categories=custom_categories,
+                quota_check=reprice_quota_check,
+            )
             second_outcome = await evaluate_analysis(
                 db_path=db_path,
                 deal=steps_deal,
@@ -741,8 +1260,10 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 persist=False,
                 event_id=event_id,
                 cold_start_baselines=cold_start_baselines,
-                dairy_import_only=bool(getattr(app.state, "dairy_import_only", False)),
+                dairy_import_only=effective_dairy_import_only,
                 rules=runtime_rules,
+                custom_categories=custom_categories,
+                prompt_version=prompt_version,
             )
             if _reprice_improved(second_outcome):
                 outcome = second_outcome
@@ -912,7 +1433,6 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
     # v1.1.7 custom watches (all persisted inside commit_event_outcome's single transaction):
     #  - regular product card triggered => mark matching watches seen (never double-send);
     #  - dropped_non_target or analyzed without a regular push notification => direct watch alerts.
-    runtime_rules = getattr(app.state, "rules", None)
     watch_seen_for_deal: dict[str, Any] | None = None
     watch_direct: dict[str, Any] | None = None
     watch_broadcast_ids = runtime.tg_broadcast_chat_ids
@@ -954,7 +1474,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             card_snapshot=card_snapshot,
             llm_json=outcome.llm_json or llm_json,
             llm_model=llm_model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             calc_version=CALC_VERSION,
             cache_hit=cache_hit,
             persist_side_effects={
@@ -964,6 +1484,8 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 "now": finished_at,
                 "event_id": event_id,
                 "card_id": str(event_id),
+                "rules": runtime_rules,
+                "custom_categories": custom_categories,
             },
             watch_seen_for_deal=watch_seen_for_deal,
             watch_direct=watch_direct,
@@ -1083,8 +1605,8 @@ async def lifespan(app: FastAPI):
     app.state.background_tasks = set()
 
     init_db(settings.db_path)
-    rules, rules_used, rules_warning = _load_rules_with_fallback(settings)
-    _warn_unknown_rule_categories(rules)
+    rules, rules_meta, rules_used, rules_warning = _load_rules_for_startup(settings)
+    rule_warnings = _warn_unknown_rule_categories(rules)
     effective_dairy_import_only = (
         settings.dairy_import_only
         if settings.dairy_import_only is not None
@@ -1092,10 +1614,20 @@ async def lifespan(app: FastAPI):
     )
     # Env override (DAIRY_IMPORT_ONLY) takes precedence over rules.yaml for both gate and stage-2.
     rules.dairy_import_only = bool(effective_dairy_import_only)
-    app.state.rules = rules
-    app.state.rules_used = rules_used
-    app.state.rules_warning = rules_warning
-    app.state.dairy_import_only = bool(effective_dairy_import_only)
+    rules_snapshot = _make_rules_snapshot(
+        rules,
+        rules_used=rules_used,
+        rules_warning=rules_warning,
+        meta=rules_meta,
+        warnings=rule_warnings,
+        source=_rules_source_label(rules_used, rules_warning),
+    )
+    reload_target = _resolve_reload_target(settings)
+    app.state.rules_reload_lock = asyncio.Lock()
+    app.state.event_rules_snapshots = {}
+    _publish_rules_snapshot(
+        app, rules_snapshot, meta=rules_meta, target=reload_target
+    )
 
     deepseek = app.state.injected_deepseek
     if deepseek is _AUTO:
@@ -1136,7 +1668,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.11 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.12 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -1193,13 +1725,8 @@ async def lifespan(app: FastAPI):
             "缺少有效 TG 私聊配置（TG_BOT_TOKEN / TG_ALLOWED_CHAT_ID），不产生新的企业微信任务"
         )
     logger.info(
-        "规则：%s（黑名单 %d / 白名单 %d / 门禁词 %d / 纸品白名单品牌 %d / 洗护国产拦截 %d）",
-        rules_used,
-        len(rules.hard_blacklist),
-        len(rules.whitelist),
-        len(rules.gate_blocklist),
-        len(rules.paper_allowed_brands),
-        len(rules.wash_domestic_brands),
+        "规则摘要：%s",
+        rules_snapshot.rules_info.get("summary", ""),
     )
     logger.info(
         "乳品进口门禁：DAIRY_IMPORT_ONLY=%s（%s；纯牛奶/酸奶严格仅收原装进口，面包/吐司等烘焙主商品豁免）",
@@ -1253,6 +1780,9 @@ async def lifespan(app: FastAPI):
                 deepseek=deepseek,
                 rules=rules,
                 rules_warning=rules_warning,
+                rules_getter=lambda: app.state.rules,
+                rules_warning_getter=lambda: getattr(app.state, "rules_warning", None),
+                reload_rules_fn=lambda: reload_runtime_rules(app),
                 wecom_status=wecom_summary,
             )
             monitor.sender = bot
@@ -1332,7 +1862,7 @@ async def lifespan(app: FastAPI):
         watch_poll_loop(
             settings.db_path,
             xianbao_public,
-            rules=rules,
+            rules=lambda: app.state.rules,
             dry_run=settings.dry_run,
             owner_chat_id=settings.tg_allowed_chat_id,
             broadcast_chat_ids=settings.tg_broadcast_chat_ids,
@@ -1346,7 +1876,7 @@ async def lifespan(app: FastAPI):
     monthly_task: asyncio.Task[Any] | None = None
     if settings.enable_monthly_report and bot is not None:
         monthly_task = asyncio.create_task(
-            monthly_report_loop(settings.db_path, bot, rules=rules),
+            monthly_report_loop(settings.db_path, bot, rules=lambda: app.state.rules),
             name="monthly-report-loop",
         )
     app.state.cleanup_task = cleanup_task
@@ -1408,7 +1938,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.11: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.12: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
@@ -1427,7 +1957,14 @@ def create_app(
         x_webhook_token: str | None = Header(default=None, alias="X-Webhook-Token"),
     ) -> Any:
         runtime: Settings = request.app.state.settings
-        rules: RuleSet = request.app.state.rules
+        rules_snapshot = getattr(request.app.state, "rules_snapshot", None)
+        if not isinstance(rules_snapshot, RuntimeRulesSnapshot):
+            rules_snapshot = _current_app_rules_snapshot(request.app)
+        if rules_snapshot is None:
+            rules_snapshot = _make_rules_snapshot(
+                RuleSet(), rules_used="", rules_warning=None, meta={}, warnings=[], source="legacy"
+            )
+        rules: RuleSet = rules_snapshot.rules
         remote = request.client.host if request.client else "-"
 
         # 1) Token auth (fail closed; never log secrets)
@@ -1528,8 +2065,17 @@ def create_app(
                 deal.source,
                 _one_line(deal.title, 60) or "（无标题）",
             )
+            snapshot_map = getattr(request.app.state, "event_rules_snapshots", None)
+            if not isinstance(snapshot_map, dict):
+                snapshot_map = {}
+                request.app.state.event_rules_snapshots = snapshot_map
+            snapshot_map[int(outcome.event_id)] = rules_snapshot
             _schedule_background(
-                request.app, _process_pending_event(request.app, outcome.event_id), name=f"process-event-{outcome.event_id}"
+                request.app,
+                _process_pending_event(
+                    request.app, outcome.event_id, rules_snapshot=rules_snapshot
+                ),
+                name=f"process-event-{outcome.event_id}",
             )
         else:
             logger.info(
@@ -1586,6 +2132,7 @@ def create_app(
                 runtime.webhook_token_configured and not runtime.webhook_token_is_placeholder
             ),
             "rules_warning": getattr(request.app.state, "rules_warning", None),
+            "rules_info": getattr(request.app.state, "rules_info", None),
             "telegram": {
                 "configured": runtime.tg_enabled,
                 "bot_started": getattr(request.app.state, "bot", None) is not None,

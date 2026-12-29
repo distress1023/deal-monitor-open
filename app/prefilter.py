@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
+from app.categories import CONTROLLED_CATEGORIES, valid_custom_categories
 from app.config import RuleSet
 from app.models import RawDeal
 
@@ -459,6 +460,164 @@ def _has_flour_clue(title_cf: str) -> bool:
     return bool(_FLOUR_GRADE_RE.search(normalized))
 
 
+# ---------------------------------------------------------------------------
+# v1.1.12 strict brand-field matching / category whitelist head lookup
+# ---------------------------------------------------------------------------
+UNKNOWN_BRAND_VALUES = frozenset(
+    {"", "unknown", "none", "null", "n/a", "na", "无", "未知", "其他"}
+)
+_BRAND_QUALIFIER_REJECT = (
+    "平替", "高仿", "仿品", "仿冒", "山寨", "假冒", "假货", "同款", "替代", "副牌", "贴牌",
+)
+_BRAND_COMPANY_SUFFIX_RE = re.compile(
+    r"(?:食品|公司|集团|实业|贸易|商贸|有限(?:公司)?|企业|工厂|国际)$"
+)
+_BRAND_FIELD_SEPARATORS_RE = re.compile(r"[\s·•/|+,_-]+")
+
+
+def _tokens_cover_brand_field(normalized_tokens: tuple[str, ...], field: str) -> bool:
+    """True when the brand field is fully composed of allowed tokens (plus separators)."""
+    text = _BRAND_FIELD_SEPARATORS_RE.sub(" ", field).strip()
+    if not text:
+        return False
+    n = len(text)
+    reachable = [False] * (n + 1)
+    reachable[0] = True
+    for index in range(n):
+        if not reachable[index]:
+            continue
+        if text[index] == " ":
+            reachable[index + 1] = True
+            continue
+        for token in normalized_tokens:
+            if token and text.startswith(token, index):
+                reachable[index + len(token)] = True
+    return reachable[n]
+
+
+def brand_field_matches_tokens(expanded_tokens: tuple[str, ...], brand_value: Any) -> bool:
+    """Strict actual-brand-field match with qualifier/company-suffix/number protections.
+
+    Used for Stage-2 brand gating and head-brand verification. Title fallback, unknown
+    brands, abbreviation fallback and cross-category lists are intentionally NOT handled
+    here.
+    """
+    field = normalize_brand_text(brand_value)
+    if not field:
+        return False
+    if any(bad in field for bad in _BRAND_QUALIFIER_REJECT):
+        return False
+    normalized_tokens = tuple(
+        dict.fromkeys(t for t in (normalize_brand_text(x) for x in expanded_tokens) if t)
+    )
+    if not normalized_tokens:
+        return False
+    if field in normalized_tokens:
+        return True
+    if _BRAND_COMPANY_SUFFIX_RE.search(field):
+        return False
+    ascii_tokens = tuple(
+        token for token in normalized_tokens if any(ch.isascii() and ch.isalnum() for ch in token)
+    )
+    if ascii_tokens and any_brand_token_matches(ascii_tokens, field):
+        return True
+    return _tokens_cover_brand_field(normalized_tokens, field)
+
+
+def strict_whitelist_brand_tokens(rules: Any) -> tuple[str, ...]:
+    """Aggregate Stage-1 strict whitelist tokens for valid categories only."""
+    category_allowed = getattr(rules, "category_allowed_brands", {}) or {}
+    valid_categories = set(CONTROLLED_CATEGORIES) | set(
+        valid_custom_categories(getattr(rules, "custom_categories", {})).keys()
+    )
+    whitelist_brands: list[str] = []
+    if isinstance(category_allowed, dict):
+        for cat, brands in category_allowed.items():
+            if str(cat or "").strip() not in valid_categories:
+                continue
+            if isinstance(brands, (list, tuple)):
+                whitelist_brands.extend(
+                    str(item) for item in brands if item is not None and str(item).strip()
+                )
+    for field_name in (
+        "paper_allowed_brands",
+        "kitchen_paper_allowed_brands",
+        "dairy_import_brands",
+        "wash_import_brands",
+    ):
+        values = getattr(rules, field_name, []) or []
+        if isinstance(values, (list, tuple)):
+            whitelist_brands.extend(
+                str(item) for item in values if item is not None and str(item).strip()
+            )
+    return expand_allowed_brand_tokens(
+        whitelist_brands, getattr(rules, "brand_aliases", {}) or {}
+    )
+
+
+def is_whitelisted_brand_for_category(
+    brand: Any,
+    category: Any = "",
+    category_allowed_brands: dict[str, list[str]] | None = None,
+    brand_aliases: dict[str, list[str]] | None = None,
+    custom_categories: Any = None,
+    rules: Any = None,
+) -> bool:
+    """Strict per-category brand whitelist check used for head-brand promotion.
+
+    Only the current valid category's own ``category_allowed_brands`` plus positive
+    aliases are accepted. Unknown brands, title-only/abbreviation fallbacks, other
+    categories and paper/wash/dairy broad lists never promote a brand.
+    """
+    if (
+        rules is None
+        and category_allowed_brands is not None
+        and not isinstance(category_allowed_brands, dict)
+        and (
+            hasattr(category_allowed_brands, "category_allowed_brands")
+            or hasattr(category_allowed_brands, "brand_aliases")
+        )
+    ):
+        rules = category_allowed_brands
+        category_allowed_brands = None
+    if rules is not None:
+        if category_allowed_brands is None:
+            category_allowed_brands = getattr(rules, "category_allowed_brands", {}) or {}
+        if brand_aliases is None:
+            brand_aliases = getattr(rules, "brand_aliases", {}) or {}
+        if custom_categories is None:
+            custom_categories = getattr(rules, "custom_categories", {}) or {}
+    # Tolerate callers passing (category, brand, ...) positionally.
+    if (
+        isinstance(brand, str)
+        and isinstance(category, str)
+        and category_allowed_brands is not None
+        and isinstance(category_allowed_brands, dict)
+    ):
+        custom_keys = set(valid_custom_categories(custom_categories).keys())
+        known_cats = set(CONTROLLED_CATEGORIES) | custom_keys | {
+            str(k).strip() for k in category_allowed_brands.keys()
+        }
+        if brand.strip() in known_cats and category.strip() not in known_cats:
+            brand, category = category, brand
+    cat = str(category or "").strip()
+    custom_keys = set(valid_custom_categories(custom_categories).keys())
+    if cat not in set(CONTROLLED_CATEGORIES) and cat not in custom_keys:
+        return False
+    if not isinstance(category_allowed_brands, dict):
+        return False
+    allowed = category_allowed_brands.get(cat)
+    if not isinstance(allowed, (list, tuple)) or not allowed:
+        return False
+    brand_norm = normalize_brand_text(brand)
+    if not brand_norm or brand_norm in UNKNOWN_BRAND_VALUES:
+        return False
+    tokens = expand_allowed_brand_tokens(allowed, brand_aliases or {})
+    if not tokens:
+        return False
+    return brand_field_matches_tokens(tokens, brand_norm)
+
+
 def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
     """Return a gate-failure reason (without ``gate:`` prefix) or None to pass.
 
@@ -609,36 +768,17 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
         if not (import_brand or import_clue):
             return "wash_import_required"
 
-    # v1.1.11 Stage 1 unified strict brand whitelist (only when explicitly enabled).
+    # v1.1.11/v1.1.12 Stage 1 unified strict brand whitelist (only when explicitly enabled).
     if bool(getattr(rules, "strict_brand_whitelist", False)):
-        whitelist_brands: list[str] = []
-        category_allowed = getattr(rules, "category_allowed_brands", {}) or {}
-        if isinstance(category_allowed, dict):
-            for brands_in_category in category_allowed.values():
-                if isinstance(brands_in_category, (list, tuple)):
-                    whitelist_brands.extend(
-                        str(item) for item in brands_in_category if item is not None and str(item).strip()
-                    )
-        for field_name in (
-            "paper_allowed_brands",
-            "kitchen_paper_allowed_brands",
-            "dairy_import_brands",
-            "wash_import_brands",
-        ):
-            values = getattr(rules, field_name, []) or []
-            if isinstance(values, (list, tuple)):
-                whitelist_brands.extend(
-                    str(item) for item in values if item is not None and str(item).strip()
-                )
-        whitelist_tokens = expand_allowed_brand_tokens(
-            whitelist_brands, getattr(rules, "brand_aliases", {}) or {}
-        )
-        if whitelist_tokens:
-            haystack = f"{deal.title or ''}\n{deal.summary or ''}"
-            # Strip URLs / bare shortlinks first so tokens like a2/gmp in links never match.
-            haystack = _URL_RE.sub(" ", haystack)
-            haystack = _BARE_SHORTLINK_RE.sub(" ", haystack)
-            if not any_brand_token_matches(whitelist_tokens, haystack):
-                return "brand_not_in_whitelist"
+        whitelist_tokens = strict_whitelist_brand_tokens(rules)
+        # Never silently open a strict gate because valid tokens became empty.
+        if not whitelist_tokens:
+            return "brand_not_in_whitelist"
+        haystack = f"{deal.title or ''}\n{deal.summary or ''}"
+        # Strip URLs / bare shortlinks first so tokens like a2/gmp in links never match.
+        haystack = _URL_RE.sub(" ", haystack)
+        haystack = _BARE_SHORTLINK_RE.sub(" ", haystack)
+        if not any_brand_token_matches(whitelist_tokens, haystack):
+            return "brand_not_in_whitelist"
 
     return None

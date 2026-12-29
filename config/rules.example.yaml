@@ -861,3 +861,4 @@ category_allowed_brands: {}
 category_blocked_terms: {}
 kitchen_paper_allowed_brands: []
 strict_brand_whitelist: false
+custom_categories: {}

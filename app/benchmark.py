@@ -43,9 +43,21 @@ from app.calculator import (
     PROCESSED_MEAT_MARKER,
     PROCESSED_MEAT_RISK_FLAG,
     normalize_tissue_size,
+    validate_import_evidence,
+)
+from app.categories import (
+    BUILTIN_CATEGORY_SET,
+    CONTROLLED_CATEGORIES,
+    CUSTOM_UNIT_MODE_INFO,
+    custom_category_config,
+    valid_custom_categories,
 )
 from app.db import connect
-from app.prefilter import any_brand_token_matches, normalize_field_text
+from app.prefilter import (
+    brand_field_matches_tokens,
+    is_whitelisted_brand_for_category,
+    normalize_field_text,
+)
 from app.xianbao_public import (
     SlidingWindowLimiter,
     extract_xianbao_article_id,
@@ -482,19 +494,28 @@ class BenchmarkSnapshot:
 
 
 def _is_size_sensitive(calc: CalcResult) -> bool:
-    """Only 抽纸-like paper priced per 100抽 uses tissue size + layers buckets."""
+    """Only built-in 抽纸-like paper priced per 100抽 uses tissue size + layers buckets."""
     from app.calculator import is_tissue_size_sensitive
 
     return bool(
-        calc.group == "抽纸"
+        calc.category in BUILTIN_CATEGORY_SET
+        and calc.group == "抽纸"
         and calc.standard_unit_label == "元/100抽"
         and is_tissue_size_sensitive(calc.category, calc.standard_unit_label)
     )
 
 
-def _baseline_allowed_units(category: str) -> set[str]:
+def _baseline_allowed_units(
+    category: str, custom_categories: Any = None
+) -> set[str]:
     """Standard unit labels a category's cold-start baseline is valid for."""
     cat = str(category or "").strip()
+    if cat not in CONTROLLED_CATEGORIES:
+        cfg = custom_category_config(cat, custom_categories)
+        if cfg is None:
+            return set()
+        info = CUSTOM_UNIT_MODE_INFO.get(str(cfg.get("unit_mode") or "").strip())
+        return set(info["labels"]) if info else set()
     if cat == "进口-洗衣液":
         return {"元/L", "元/斤"}
     if cat == "进口-洗衣凝珠":
@@ -527,23 +548,28 @@ def cold_start_baseline_for(
     baselines: Any = None,
     *,
     processed: bool = False,
+    custom_categories: Any = None,
 ) -> float | None:
     """Return the category/unit cold-start baseline threshold, or None.
 
-    ``进口-洗衣液`` is configured in 元/L (16.00); when a quote is priced in
-    元/斤 the requirement matches it at 8.00 (baseline / 2). An explicit
-    ``"<category>|<unit>"`` key always wins over the derived value.
-    Processed-meat quotes (``processed=True``) may ONLY use an explicit
-    ``"<category>|调理拼接肉"`` dedicated line and never fall back to the generic
-    original-cut category baseline.
+    Order: explicit ``"<category>|<unit>"`` > ``cold_start_baselines[category]`` >
+    custom category ``baseline``. Built-in semantics (including 进口-洗衣液 元/斤
+    halving and processed-meat dedicated keys) stay unchanged.
     """
-    if not isinstance(baselines, dict) or not baselines:
-        return None
     cat = str(category or "").strip()
     label = str(standard_unit_label or "").strip()
-    if not cat or not label or label not in _baseline_allowed_units(cat):
+    if not cat or not label or label not in _baseline_allowed_units(cat, custom_categories):
         return None
+    custom_cfg = (
+        custom_category_config(cat, custom_categories)
+        if cat not in CONTROLLED_CATEGORIES
+        else None
+    )
+    explicit_key = f"{cat}|{label}"
+    has_baselines = isinstance(baselines, dict) and bool(baselines)
     if processed:
+        if not has_baselines:
+            return None
         raw = baselines.get(f"{cat}|{PROCESSED_MEAT_RISK_FLAG}")
         if raw is None or isinstance(raw, bool):
             return None
@@ -554,22 +580,37 @@ def cold_start_baseline_for(
         if not math.isfinite(value) or value <= 0:
             return None
         return value
-    explicit_key = f"{cat}|{label}"
-    raw = baselines.get(explicit_key)
-    is_explicit = raw is not None
-    if raw is None:
-        raw = baselines.get(cat)
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(value) or value <= 0:
-        return None
-    if cat == "进口-洗衣液" and label == "元/斤" and not is_explicit:
-        value = value / 2.0
-    return value
+    raw = None
+    is_explicit = False
+    if has_baselines:
+        raw = baselines.get(explicit_key)
+        is_explicit = raw is not None
+        if raw is None:
+            raw = baselines.get(cat)
+    if raw is not None:
+        if isinstance(raw, bool):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        if cat == "进口-洗衣液" and label == "元/斤" and not is_explicit:
+            value = value / 2.0
+        return value
+    if custom_cfg is not None:
+        custom_baseline = custom_cfg.get("baseline")
+        if custom_baseline is None or isinstance(custom_baseline, bool):
+            return None
+        try:
+            value = float(custom_baseline)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return value
+    return None
 
 
 def query_local_stats(
@@ -915,6 +956,26 @@ def _norm_brand_key(value: Any) -> str:
     return _VERIFIED_BRAND_ALIASES.get(text, text)
 
 
+def _resolve_brand_context(
+    rules: Any = None,
+    custom_categories: Any = None,
+    category_allowed_brands: Any = None,
+    brand_aliases: Any = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], dict[str, list[str]]]:
+    if rules is not None:
+        if custom_categories is None:
+            custom_categories = getattr(rules, "custom_categories", {}) or {}
+        if category_allowed_brands is None:
+            category_allowed_brands = getattr(rules, "category_allowed_brands", {}) or {}
+        if brand_aliases is None:
+            brand_aliases = getattr(rules, "brand_aliases", {}) or {}
+    return (
+        valid_custom_categories(custom_categories),
+        category_allowed_brands if isinstance(category_allowed_brands, dict) else {},
+        brand_aliases if isinstance(brand_aliases, dict) else {},
+    )
+
+
 def _brand_matches_set(brand: Any, brands: frozenset[str]) -> bool:
     key = _norm_brand_key(brand)
     if not key:
@@ -925,27 +986,81 @@ def _brand_matches_set(brand: Any, brands: frozenset[str]) -> bool:
     for alias, canonical in _VERIFIED_BRAND_ALIASES.items():
         if canonical in brands:
             tokens.append(alias)
-    return any_brand_token_matches(tuple(tokens), key)
+    return brand_field_matches_tokens(tuple(tokens), key)
 
 
-def is_verified_head_brand(brand: Any, category: Any = "") -> bool:
-    """Built-in per-category head-brand verification (never trusts a bare LLM head claim)."""
+def is_verified_head_brand(
+    brand: Any,
+    category: Any = "",
+    rules: Any = None,
+    *,
+    custom_categories: Any = None,
+    category_allowed_brands: Any = None,
+    brand_aliases: Any = None,
+) -> bool:
+    """Per-category head-brand verification; custom categories use their own whitelist only."""
     key = _norm_brand_key(brand)
     if not key:
         return False
+    if isinstance(rules, dict) and not hasattr(rules, "category_allowed_brands"):
+        if custom_categories is None and rules and all(
+            isinstance(v, dict) for v in rules.values()
+        ):
+            custom_categories = rules
+        elif category_allowed_brands is None:
+            category_allowed_brands = rules
+        rules = None
+    custom_map, allowed_map, aliases = _resolve_brand_context(
+        rules, custom_categories, category_allowed_brands, brand_aliases
+    )
     cat = str(category or "").strip()
-    group = ""
-    for prefix, name in _CATEGORY_HEAD_GROUP:
-        if cat.startswith(prefix):
-            group = name
-            break
-    if not group:
-        return any(_brand_matches_set(brand, brands) for brands in _HEAD_BRAND_SETS.values())
-    return _brand_matches_set(brand, _HEAD_BRAND_SETS.get(group, frozenset()))
+    if cat:
+        if cat in BUILTIN_CATEGORY_SET or cat in custom_map:
+            # Strict per-category whitelist hit is authoritative for BOTH builtins
+            # and registered custom categories (no custom required).
+            if is_whitelisted_brand_for_category(
+                brand,
+                cat,
+                category_allowed_brands=allowed_map,
+                brand_aliases=aliases,
+                custom_categories=custom_map,
+            ):
+                return True
+        if cat in BUILTIN_CATEGORY_SET:
+            group = ""
+            for prefix, name in _CATEGORY_HEAD_GROUP:
+                if cat.startswith(prefix):
+                    group = name
+                    break
+            if not group:
+                return False
+            return _brand_matches_set(brand, _HEAD_BRAND_SETS.get(group, frozenset()))
+        if cat in custom_map:
+            return False
+        return False
+    # Only an empty category may search all built-in groups (never custom whitelists).
+    return any(_brand_matches_set(brand, brands) for brands in _HEAD_BRAND_SETS.values())
 
 
-def verified_brand_tier(analysis_or_brand: Any, category: Any = "", declared_tier: Any = None) -> str:
-    """Return a safe brand tier: unverified LLM 'head' claims downgrade to 'other'."""
+def verified_brand_tier(
+    analysis_or_brand: Any,
+    category: Any = "",
+    declared_tier: Any = None,
+    rules: Any = None,
+    *,
+    custom_categories: Any = None,
+    category_allowed_brands: Any = None,
+    brand_aliases: Any = None,
+) -> str:
+    """Return safe brand tier: strict per-category whitelist hit promotes to 'head'."""
+    if isinstance(rules, dict) and not hasattr(rules, "category_allowed_brands"):
+        if custom_categories is None and rules and all(
+            isinstance(v, dict) for v in rules.values()
+        ):
+            custom_categories = rules
+        elif category_allowed_brands is None:
+            category_allowed_brands = rules
+        rules = None
     if not isinstance(analysis_or_brand, str) and (
         isinstance(analysis_or_brand, dict) or hasattr(analysis_or_brand, "brand") or hasattr(analysis_or_brand, "brand_tier")
     ):
@@ -963,10 +1078,30 @@ def verified_brand_tier(analysis_or_brand: Any, category: Any = "", declared_tie
     else:
         brand = str(analysis_or_brand or "")
         declared = declared_tier
+    custom_map, allowed_map, aliases = _resolve_brand_context(
+        rules, custom_categories, category_allowed_brands, brand_aliases
+    )
+    cat = str(category or "").strip()
+    # Whitelist promotion is checked before any raw declared tier can block it.
+    if cat and is_whitelisted_brand_for_category(
+        brand,
+        cat,
+        category_allowed_brands=allowed_map,
+        brand_aliases=aliases,
+        custom_categories=custom_map,
+    ):
+        return "head"
     tier = str(declared or "").strip().lower() if declared is not None else ""
+    verified_builtin = is_verified_head_brand(
+        brand,
+        cat,
+        custom_categories=custom_map,
+        category_allowed_brands=allowed_map,
+        brand_aliases=aliases,
+    )
     if not tier:
-        return "head" if is_verified_head_brand(brand, category) else "other"
-    if tier == "head" and not is_verified_head_brand(brand, category):
+        return "head" if verified_builtin else "other"
+    if tier == "head" and not verified_builtin:
         return "other"
     return tier
 
@@ -984,6 +1119,10 @@ def classify_alert(
     has_personal_purchase: bool = False,
     category_mode: str = "normal",
     cold_start_baselines: dict[str, float] | None = None,
+    rules: Any = None,
+    custom_categories: Any = None,
+    category_allowed_brands: Any = None,
+    brand_aliases: Any = None,
 ) -> AlertClassification:
     """Tier the quote via 3 layers + Phase 3.1 category mode (low/muted/normal).
 
@@ -1003,9 +1142,19 @@ def classify_alert(
     size_missing = bool(size_sensitive and not calc.tissue_size)
     brand_name = str(getattr(analysis, "brand", "") or "")
     category_name = str(getattr(calc, "category", "") or getattr(analysis, "category", "") or "")
+    custom_map, allowed_map, alias_map = _resolve_brand_context(
+        rules, custom_categories, category_allowed_brands, brand_aliases
+    )
     is_head = (
-        str(getattr(analysis, "brand_tier", "") or "").strip().lower() == "head"
-        and is_verified_head_brand(brand_name, category_name)
+        verified_brand_tier(
+            brand_name,
+            category_name,
+            declared_tier=str(getattr(analysis, "brand_tier", "unknown") or "unknown"),
+            custom_categories=custom_map,
+            category_allowed_brands=allowed_map,
+            brand_aliases=alias_map,
+        )
+        == "head"
     )
     calc_flags = list(getattr(calc, "risk_flags", []) or [])
     processed_quote = (
@@ -1027,7 +1176,7 @@ def classify_alert(
     baseline_unit = (
         cold_start_baseline_for(
             calc.category, calc.standard_unit_label, cold_start_baselines,
-            processed=processed_quote,
+            processed=processed_quote, custom_categories=custom_map,
         )
         if cold_start_baselines is not None
         else None
@@ -1209,6 +1358,10 @@ def append_price_history_quote(
     now: int,
     event_id: int | None = None,
     conn: Any = None,
+    rules: Any = None,
+    custom_categories: Any = None,
+    category_allowed_brands: Any = None,
+    brand_aliases: Any = None,
 ) -> tuple[str, int | None]:
     """Append one immutable quote snapshot. Returns (action, inserted_price_history_id).
 
@@ -1218,10 +1371,16 @@ def append_price_history_quote(
     """
     if not calc.ok or not calc.order_total_known or not calc.ledger_eligible or calc.display_only:
         return "skipped_not_eligible", None
+    custom_map, allowed_map, alias_map = _resolve_brand_context(
+        rules, custom_categories, category_allowed_brands, brand_aliases
+    )
     brand_tier = verified_brand_tier(
         analysis,
         calc.category or str(getattr(analysis, "category", "") or ""),
         str(getattr(analysis, "brand_tier", "unknown") or "unknown"),
+        custom_categories=custom_map,
+        category_allowed_brands=allowed_map,
+        brand_aliases=alias_map,
     )
     platform = str(getattr(analysis, "platform", "") or "")
     rebate_desc = str(getattr(analysis, "rebate_desc", "") or "")
@@ -1232,11 +1391,31 @@ def append_price_history_quote(
         total_amount_text += f"，返后{calc.effective_total:.2f}元"
     elif calc.points_text:
         total_amount_text += f"，另返{calc.points_text}(未折现)"
-    is_import = (
-        1
-        if calc.category.startswith("进口-") and getattr(analysis, "is_genuine_import", False) is True
-        else 0
+    custom_cfg = (
+        custom_category_config(calc.category, custom_map)
+        if calc.category not in CONTROLLED_CATEGORIES
+        else None
     )
+    if custom_cfg is not None:
+        if bool(custom_cfg.get("import_only", False)):
+            if getattr(calc, "is_import_verified", False):
+                is_import = 1
+            else:
+                ok_import, _why = validate_import_evidence(
+                    analysis,
+                    str(getattr(deal, "title", "") or ""),
+                    str(getattr(deal, "summary", "") or ""),
+                )
+                is_import = 1 if ok_import else 0
+        else:
+            is_import = 0
+    else:
+        is_import = (
+            1
+            if calc.category.startswith("进口-")
+            and getattr(analysis, "is_genuine_import", False) is True
+            else 0
+        )
     evidence_json = json.dumps(calc.evidence_quotes, ensure_ascii=False)
     source_url = str(getattr(deal, "url", "") or "")
     xianbao_post_id = extract_xianbao_article_id(source_url)
