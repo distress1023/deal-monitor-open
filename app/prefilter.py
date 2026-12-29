@@ -618,6 +618,53 @@ def is_whitelisted_brand_for_category(
     return brand_field_matches_tokens(tokens, brand_norm)
 
 
+# v1.1.13: optional final spec-unit gate (hot-reloadable, default off).
+_SPEC_UNIT_NUMERIC_RE = re.compile(
+    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:kg|Kg|KG|kG|ml|mL|Ml|ML|g|L|l|"
+    r"克|千克|公斤|斤|毫升|升|抽|颗|粒|卷)(?![A-Za-z])"
+)
+_SPEC_UNIT_CN_QTY_RE = re.compile(
+    r"(?<![A-Za-z0-9])[一二两三四五六七八九十半]+\s*(?:斤|公斤|千克|升|克|毫升)"
+)
+_SPEC_UNIT_CUSTOM_PIECE_RE = re.compile(
+    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:片|只|支|枚|把|条|根|颗|卷)(?![A-Za-z])"
+)
+_SPEC_UNIT_ORDER_PREFIX_RE = re.compile(r"(?:下单|拍|买|购|来|要|加购|抢)\s*$")
+
+
+def _has_enabled_per_piece_custom(rules: RuleSet) -> bool:
+    disabled = {
+        str(c).strip() for c in (getattr(rules, "disabled_categories", []) or [])
+    }
+    custom = valid_custom_categories(getattr(rules, "custom_categories", {}) or {})
+    for name, cfg in custom.items():
+        if str(cfg.get("unit_mode") or "").strip() != "per_piece":
+            continue
+        if name and name not in disabled:
+            return True
+    return False
+
+
+def _has_spec_unit_signal(deal: RawDeal, rules: RuleSet) -> bool:
+    raw = f"{deal.title or ''}\n{deal.summary or ''}"
+    text = unicodedata.normalize("NFKC", raw)
+    text = _URL_RE.sub(" ", text)
+    text = _BARE_SHORTLINK_RE.sub(" ", text)
+    # Treat 500mlx24 / 1kg*2 as quantity multiplication, not a model suffix.
+    text = re.sub(r"(?<=[0-9A-Za-z\u4e00-\u9fff])\s*[xX*]\s*(?=\d)", "×", text)
+    if _SPEC_UNIT_NUMERIC_RE.search(text):
+        return True
+    if _SPEC_UNIT_CN_QTY_RE.search(text):
+        return True
+    if _has_enabled_per_piece_custom(rules):
+        for match in _SPEC_UNIT_CUSTOM_PIECE_RE.finditer(text):
+            prefix = text[max(0, match.start() - 8):match.start()]
+            if _SPEC_UNIT_ORDER_PREFIX_RE.search(prefix):
+                continue
+            return True
+    return False
+
+
 def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
     """Return a gate-failure reason (without ``gate:`` prefix) or None to pass.
 
@@ -780,5 +827,9 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
         haystack = _BARE_SHORTLINK_RE.sub(" ", haystack)
         if not any_brand_token_matches(whitelist_tokens, haystack):
             return "brand_not_in_whitelist"
+
+    if bool(getattr(rules, "require_spec_unit_in_gate", False)):
+        if not _has_spec_unit_signal(deal, rules):
+            return "missing_spec_unit"
 
     return None

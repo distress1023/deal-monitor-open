@@ -113,7 +113,7 @@ class DairyImportOnlyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("伊利", rules.dairy_domestic_brands)
         self.assertIn("德亚", rules.dairy_import_brands)
         self.assertIn("原装进口", rules.dairy_import_clues)
-        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20261229-3")
+        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20261229-4")
         for needle in ("乳品-*", "进口奶源", "澳洲奶源", "进口菌种", "原装进口"):
             self.assertIn(needle, SYSTEM_PROMPT)
 

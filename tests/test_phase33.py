@@ -583,12 +583,12 @@ class GeneralizationV11Tests(unittest.TestCase):
         if not compose_path.is_file():
             # Container test sandbox mounts only app/tests/config; verify version there.
             import app
-            self.assertEqual(app.__version__, "1.1.12")
+            self.assertEqual(app.__version__, "1.1.13")
             return
         text = compose_path.read_text(encoding="utf-8")
         self.assertNotIn("phase1", text)
         self.assertNotIn("env_file", text)
-        self.assertIn("deal-monitor:1.1.12", text)
+        self.assertIn("deal-monitor:1.1.13", text)
         data = yaml.safe_load(text)
         core = data["services"]["deal-monitor"]
         self.assertNotIn("XB_CLIENTS", core["environment"])

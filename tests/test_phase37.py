@@ -573,7 +573,7 @@ class ColdBaselinePipelineTests(unittest.IsolatedAsyncioTestCase):
 class PromptConfidenceTests(unittest.TestCase):
     def test_prompt_version_bumped_and_title_only_high_confidence_rule_present(self):
         self.assertNotEqual(PROMPT_VERSION, "p2.1-llm-20261228-1")
-        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20261229-3")
+        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20261229-4")
         self.assertIn("仅含标题与类目摘要", SYSTEM_PROMPT)
         self.assertIn("不要仅因为缺少长正文", SYSTEM_PROMPT)
         self.assertIn("parse_confidence 为 high", SYSTEM_PROMPT)

@@ -862,3 +862,61 @@ category_blocked_terms: {}
 kitchen_paper_allowed_brands: []
 strict_brand_whitelist: false
 custom_categories: {}
+
+# ---------------------------------------------------------------------------
+# v1.1.13 规格单位门禁 + 大漏雷达 + 低于安全下限异常卡（默认安全关闭；可按需热重载）
+# ---------------------------------------------------------------------------
+require_spec_unit_in_gate: false
+below_lower_bound_broadcast: false
+below_lower_bound_daily_public_cap: 3
+steal_radar:
+  enabled: false
+  webhook_enabled: true
+  poll_interval_seconds: 180
+  rank_limit: 20
+  daily_eval_cap: 120
+  daily_push_cap: 15
+  broadcast_tg: false
+  broadcast_wecom: false
+  exclude_keywords: []
+  trigger_keywords:
+    - bug
+    - 漏洞
+    - 神价
+    - 大漏
+    - 骨折
+    - 手慢无
+    - 速撸
+    - 速冲
+    - 反薅
+    - 大毛
+    - 拍错
+    - 标错
+    - 破价
+    - 神车
+  noise_blocklist:
+    - 求购
+    - 求车
+    - 求带
+    - 求问
+    - 问下
+    - 请问
+    - 出个
+    - 收个
+    - 收一张
+    - 有没有
+    - 拼单吗
+    - 开车吗
+    - 互助
+    - 助力
+    - 砍价
+    - 签到
+    - 1分钱
+    - 0.01元
+    - 已黄
+    - 黄了
+    - 结束
+    - 过期
+    - 广告
+    - 抽奖
+    - 开奖

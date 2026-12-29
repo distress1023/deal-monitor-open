@@ -42,7 +42,10 @@ WECOM_FORMAT_VERSION = "1"
 WECOM_PRODUCT_KINDS = frozenset({"hot", "normal", "price_drop", "spec_warning"})
 WECOM_PRODUCT_QUEUE_KINDS = frozenset(f"wecom:{k}" for k in WECOM_PRODUCT_KINDS)
 WECOM_WATCH_KIND = "wecom:watch_alert"
-WECOM_QUEUE_KINDS = frozenset(WECOM_PRODUCT_QUEUE_KINDS | {WECOM_WATCH_KIND})
+WECOM_STEAL_KIND = "wecom:steal_alert"
+WECOM_QUEUE_KINDS = frozenset(
+    WECOM_PRODUCT_QUEUE_KINDS | {WECOM_WATCH_KIND, WECOM_STEAL_KIND}
+)
 WECOM_TITLE_MAX_BYTES = 128
 WECOM_DESC_MAX_BYTES = 512
 WECOM_URL_MAX_BYTES = 2048
@@ -226,6 +229,32 @@ def watch_outlet_context(settings: Any, client: Any = None) -> dict[str, Any] | 
     }
 
 
+def steal_wecom_context(
+    settings: Any, client: Any = None, enabled: bool = True
+) -> dict[str, Any] | None:
+    """Independent steal-radar WeCom context (NOT tied to WATCH_BROADCAST_ENABLED)."""
+    if not bool(enabled):
+        return None
+    if not bool(getattr(settings, "tg_enabled", False)):
+        return None
+    if client is not None:
+        if not wecom_allowed_to_send(settings, client):
+            return None
+    else:
+        # Independent context helper may be called without a live client (e.g. tests
+        # or startup preview); require complete configured + non-dry-run settings.
+        if not bool(getattr(settings, "wecom_configured", False)):
+            return None
+        if bool(getattr(settings, "dry_run", True)):
+            return None
+    return {
+        "to_users": list(getattr(settings, "wecom_to_users", ()) or ()),
+        "binding": wecom_binding_fingerprint(
+            getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Public URL validation + plain text layout
 # ---------------------------------------------------------------------------
@@ -299,7 +328,14 @@ def select_wecom_link(snapshot: Any) -> str | None:
             return False
         return not any(ord(ch) <= 32 or ch.isspace() or ord(ch) == 127 for ch in value)
 
-    buy_raw = get("buy_url")
+    # Below-lower-bound warning cards must link to the source page only, never buy.
+    if (
+        str(get("card_kind") or "").strip().lower() == "below_lower_bound"
+        or str(get("tier") or "").strip().lower() == "below_lower_bound"
+    ):
+        buy_raw = None
+    else:
+        buy_raw = get("buy_url")
     if buy_raw:
         if not _raw_clean(buy_raw):
             buy = None
@@ -454,6 +490,13 @@ _WECOM_BUY_PREFIX_BYTES = len(_WECOM_BUY_PREFIX.encode("utf-8"))
 _WECOM_LINE5_MIN_BODY_BYTES = 9
 
 
+def _is_below_lower_bound(snapshot: Any) -> bool:
+    return (
+        str(_snapshot_get(snapshot, "card_kind") or "").strip().lower() == "below_lower_bound"
+        or str(_snapshot_get(snapshot, "tier") or "").strip().lower() == "below_lower_bound"
+    )
+
+
 def _normalize_product_kind(snapshot: Any, kind: str | None = None) -> str | None:
     """Normalize product WeCom kind; price_reference is always strictly excluded."""
     card_kind = str(_snapshot_get(snapshot, "card_kind") or "").strip().lower()
@@ -461,6 +504,8 @@ def _normalize_product_kind(snapshot: Any, kind: str | None = None) -> str | Non
         return None
     tier = str(_snapshot_get(snapshot, "tier") or "").strip().lower()
     explicit = str(kind or "").strip().lower()
+    if _is_below_lower_bound(snapshot):
+        return "spec_warning"
     if explicit == "spec" or card_kind == "spec_warning" or tier in {"spec", "spec_warning"}:
         return "spec_warning"
     if explicit in WECOM_PRODUCT_KINDS:
@@ -473,11 +518,14 @@ def _normalize_product_kind(snapshot: Any, kind: str | None = None) -> str | Non
 
 
 def _product_title(snapshot: Any, kind: str | None, name: str, price_text: str) -> str:
-    badge = _WECOM_TITLE_BADGES.get(str(kind or ""))
-    if badge:
-        raw = f"{badge}｜{name or '好价商品'}"
+    if _is_below_lower_bound(snapshot):
+        raw = f"⚠️ 疑似神漏｜请核对单位｜{name or '好价商品'}"
     else:
-        raw = " ".join(p for p in (price_text, name) if p) or name or "好价商品"
+        badge = _WECOM_TITLE_BADGES.get(str(kind or ""))
+        if badge:
+            raw = f"{badge}｜{name or '好价商品'}"
+        else:
+            raw = " ".join(p for p in (price_text, name) if p) or name or "好价商品"
     return truncate_utf8(raw, WECOM_TITLE_MAX_BYTES)
 
 
@@ -499,6 +547,12 @@ def _desc_line1(snapshot: Any) -> str | None:
 
 
 def _desc_line2(snapshot: Any, kind: str | None) -> str | None:
+    if _is_below_lower_bound(snapshot):
+        price = _positive_finite(_snapshot_get(snapshot, "partial_unit_price"))
+        suffix = _unit_suffix(snapshot)
+        if price is not None:
+            return f"折算约 ¥{price:.2f}/{suffix} · 低于安全下限"
+        return "价格待核对 · 低于安全下限"
     if kind == "spec_warning":
         return None
     cash = _finite_float(_snapshot_get(snapshot, "cash_total_cents"))
@@ -555,6 +609,8 @@ def _desc_line2(snapshot: Any, kind: str | None) -> str | None:
 
 
 def _desc_line3(snapshot: Any, kind: str | None, benchmark: Any = None) -> str | None:
+    if _is_below_lower_bound(snapshot):
+        return None
     suffix = _unit_suffix(snapshot)
     suffix_text = f"/{suffix}" if suffix else ""
 
@@ -606,7 +662,9 @@ def _desc_line4(snapshot: Any, kind: str | None) -> str | None:
         warnings.append("⚠️ 调理拼接肉")
     if _snapshot_get(snapshot, "size_missing_warning"):
         warnings.append("⚠️ 未标抽纸尺寸，请点开确认大小")
-    if kind == "spec_warning":
+    if _is_below_lower_bound(snapshot):
+        warnings.append("请核对原文总价和规格，本条未计入历史行情")
+    elif kind == "spec_warning":
         warnings.append("⚠️ 规格/到手价证据不足，请点开核对")
     region_text = truncate_utf8(
         _wecom_plain(_snapshot_get(snapshot, "region_text") or ""),
@@ -1453,6 +1511,93 @@ class WeComClient:
 # ---------------------------------------------------------------------------
 # Synthetic sanitized previews (explicitly marked mock data; not sent)
 # ---------------------------------------------------------------------------
+def render_wecom_steal_card(
+    alert: dict[str, Any], *, url: str | None = None
+) -> dict[str, Any] | None:
+    """Build fixed textcard for steal_alert: title <=128B, plain description <=512B."""
+    if not isinstance(alert, dict):
+        return None
+    link = validate_wecom_url(url if url is not None else alert.get("url"))
+    if not link:
+        return None
+    deal_type = str(alert.get("deal_type") or "brand_steal")
+    badge = {
+        "brand_steal": "🚨 全品类大漏",
+        "bug_price": "⚠️ 疑似标错价",
+        "big_coupon": "🎟 大额优惠券",
+    }.get(deal_type, "🚨 全品类大漏")
+    name_parts = [
+        _wecom_plain(alert.get("brand") or ""),
+        _wecom_plain(alert.get("item_name") or alert.get("title") or ""),
+    ]
+    name = " ".join(p for p in name_parts if p) or "好价线索"
+    category_tag = _wecom_plain(alert.get("category_tag") or "")
+    title_plain = badge + "｜" + (f"{category_tag} · " if category_tag else "") + name
+    title = truncate_utf8(title_plain, WECOM_TITLE_MAX_BYTES)
+    lines: list[str] = []
+    price_text = _wecom_plain(alert.get("price_highlight") or "")
+    if price_text:
+        lines.append("价格亮点：" + price_text)
+    why_text = _wecom_plain(alert.get("why_worth") or "")
+    if why_text:
+        lines.append("值得看：" + why_text)
+    buy_text = _wecom_plain(alert.get("how_to_buy") or "")
+    if buy_text:
+        lines.append("买法：" + buy_text)
+    source_parts = [
+        _wecom_plain(alert.get("source_label") or ""),
+        _wecom_plain(alert.get("published_text") or ""),
+    ]
+    source_text = "｜".join(p for p in source_parts if p)
+    if source_text:
+        lines.append("来源：" + source_text)
+    lines.append("状态以页面为准")
+    description = truncate_utf8("\n".join(lines), WECOM_DESC_MAX_BYTES)
+    return {
+        "version": WECOM_FORMAT_VERSION,
+        "msgtype": "textcard",
+        "title": title,
+        "description": description,
+        "url": link,
+    }
+
+
+def build_wecom_steal_notification(
+    alert: dict[str, Any],
+    settings: Any,
+    *,
+    url: str | None = None,
+    to_users: Iterable[str] | None = None,
+    binding: str | None = None,
+    source_article_id: str | None = None,
+) -> dict[str, Any] | None:
+    if not bool(getattr(settings, "wecom_configured", False)):
+        return None
+    if bool(getattr(settings, "dry_run", True)):
+        return None
+    configured_users = list(getattr(settings, "wecom_to_users", ()) or ())
+    requested = list(to_users) if to_users is not None else configured_users
+    # Recipients only shrink against the current configured allowlist; @all never passes.
+    users = intersect_recipients(requested, configured_users)
+    if not users:
+        return None
+    bind = binding or wecom_binding_fingerprint(
+        getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
+    )
+    card = render_wecom_steal_card(alert, url=url)
+    if card is None:
+        return None
+    meta = _make_public_meta(card, to_users=users, binding=bind)
+    if validate_wecom_meta(meta) is None:
+        return None
+    return {
+        "kind": WECOM_STEAL_KIND,
+        "html_text": _plain_preview(card),
+        "reply_markup_json": json.dumps({"wecom": meta}, ensure_ascii=False),
+        "source_article_id": source_article_id,
+    }
+
+
 def mock_preview_cards() -> dict[str, dict[str, Any]]:
     """Return both card types built from synthetic data, marked as mock previews."""
     summary = {

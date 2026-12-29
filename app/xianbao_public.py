@@ -41,6 +41,7 @@ XIANBAO_HOSTS = frozenset({"new.xianbao.fun", "www.xianbao.fun", "xianbao.fun"})
 RANK_ENDPOINT = "/api/v1/rank"
 SEARCH_ENDPOINT = "/api/v1/search"
 SHENGHUO_ENDPOINT = "/api/v1/shenghuo"
+ARTICLE_ENDPOINT = "/api/v1/article"
 MCP_ENDPOINT = "/api/mcp"
 MCP_TOOL_STATUS = "xianbao_status_summary"
 
@@ -586,7 +587,10 @@ class XianbaoPublicClient:
         self._limiters: dict[str, SlidingWindowLimiter] = {
             name: SlidingWindowLimiter(rate_limit, rate_window, clock) for name in endpoints
         }
+        # Dedicated article-detail limiter: 10 requests/min (background yields at 80%).
+        self._limiters["article"] = SlidingWindowLimiter(10, rate_window, clock)
         self._consensus_cache: dict[str, _CacheEntry] = {}
+        self._consensus_tech: dict[str, bool] = {}
         self._rpc_id = 0
         self.requests_made: collections.Counter[str] = collections.Counter()
         # v1.1.7: distinguishes "background request skipped by limiter" from a real empty result.
@@ -604,9 +608,11 @@ class XianbaoPublicClient:
         expired = [k for k, entry in self._consensus_cache.items() if now >= entry.expires_at]
         for k in expired:
             self._consensus_cache.pop(k, None)
+            self._consensus_tech.pop(k, None)
         while len(self._consensus_cache) > 1000:
             oldest = min(self._consensus_cache, key=lambda k: self._consensus_cache[k].expires_at)
             self._consensus_cache.pop(oldest, None)
+            self._consensus_tech.pop(oldest, None)
 
     def _acquire(self, endpoint: str, *, background: bool = False) -> bool:
         limiter = self._limiters[endpoint]
@@ -631,6 +637,7 @@ class XianbaoPublicClient:
         json_body: dict[str, Any] | None = None,
         timeout: float | None = None,
         background: bool = False,
+        max_bytes: int | None = None,
     ) -> dict[str, Any] | None:
         """Returns decoded JSON dict (or None if background skipped). Raises on HTTP/API errors."""
         acquired = self._acquire(endpoint, background=background)
@@ -651,6 +658,15 @@ class XianbaoPublicClient:
         except Exception as exc:
             raise XianbaoPublicError("线报酷公开接口调用失败，请稍后再试。", kind="error") from exc
 
+        if max_bytes is not None:
+            try:
+                body_bytes = len(response.content or b"")
+            except Exception:
+                body_bytes = 0
+            if body_bytes > int(max_bytes):
+                raise XianbaoPublicError(
+                    "线报酷公开接口响应体过大", kind="too_large", status=response.status_code
+                )
         if response.status_code == 429:
             retry_after = parse_retry_after(response.headers.get("retry-after"), default=60)
             limit.block(retry_after)
@@ -679,24 +695,135 @@ class XianbaoPublicClient:
         return payload
 
     # ------------------------------------------------------------------ REST
-    async def fetch_rank(self, act: str = "yixiaoshi", limit: int = 10) -> list[dict[str, Any]]:
+    async def fetch_rank(
+        self, act: str = "yixiaoshi", limit: int = 20, *, background: bool = False
+    ) -> list[dict[str, Any]]:
         act_value = str(act or "yixiaoshi").strip() or "yixiaoshi"
+        lim = max(1, min(30, int(limit)))
         try:
             payload = await self._request_json(
-                "GET", RANK_ENDPOINT, endpoint="rank", params={"act": act_value, "limit": max(1, min(30, int(limit)))}
+                "GET", RANK_ENDPOINT, endpoint="rank",
+                params={"act": act_value, "limit": lim}, background=background,
             )
         except XianbaoPublicError as exc:
-            # Public API actual valid act for "today" is "jintian" (meta), while UX/prompt uses today.
-            # One graceful fallback only when the server explicitly reports unknown act; never a retry storm.
+            # Public API actual valid act for "today" is "jintian" (meta), while
+            # UX/prompt uses today. One graceful fallback only; never a retry storm.
             if act_value == "today" and exc.kind in {"http", "api"}:
                 payload = await self._request_json(
-                    "GET", RANK_ENDPOINT, endpoint="rank", params={"act": "jintian", "limit": max(1, min(30, int(limit)))}
+                    "GET", RANK_ENDPOINT, endpoint="rank",
+                    params={"act": "jintian", "limit": lim}, background=background,
                 )
             else:
                 raise
+        if payload is None:
+            return []
         data = payload.get("data") if isinstance(payload, dict) else None
         items = data.get("items") if isinstance(data, dict) else None
         return normalize_rank_items(items)
+
+    async def fetch_rank_result(
+        self, act: str = "yixiaoshi", limit: int = 20, *, background: bool = False
+    ) -> dict[str, Any]:
+        """Independent per-request rank result (no shared mutable flag).
+
+        status: ok | empty | skipped | rate_limited | malformed | error
+        """
+        act_value = str(act or "yixiaoshi").strip() or "yixiaoshi"
+        lim = max(1, min(30, int(limit)))
+        try:
+            try:
+                payload = await self._request_json(
+                    "GET", RANK_ENDPOINT, endpoint="rank",
+                    params={"act": act_value, "limit": lim}, background=background,
+                )
+            except XianbaoPublicError as exc:
+                if act_value == "today" and exc.kind in {"http", "api"}:
+                    payload = await self._request_json(
+                        "GET", RANK_ENDPOINT, endpoint="rank",
+                        params={"act": "jintian", "limit": lim}, background=background,
+                    )
+                else:
+                    raise
+        except XianbaoRateLimitError as exc:
+            return {
+                "status": "rate_limited", "ok": False, "items": [],
+                "retry_after": int(exc.retry_after), "error_kind": "rate_limit",
+            }
+        except XianbaoPublicError as exc:
+            kind = "malformed" if exc.kind == "parse" else "error"
+            return {
+                "status": kind, "ok": False, "items": [],
+                "error_kind": str(exc.kind or "error"), "status_code": exc.status,
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {
+                "status": "error", "ok": False, "items": [],
+                "error_kind": type(exc).__name__,
+            }
+        if payload is None:
+            return {"status": "skipped", "ok": False, "items": [], "error_kind": "background_skip"}
+        data = payload.get("data") if isinstance(payload, dict) else None
+        raw_items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or not isinstance(raw_items, list):
+            return {"status": "malformed", "ok": False, "items": [], "error_kind": "missing_items"}
+        normalized = normalize_rank_items(raw_items)
+        if raw_items and not normalized:
+            return {"status": "malformed", "ok": False, "items": [], "error_kind": "truncated_items"}
+        if not normalized:
+            return {"status": "empty", "ok": True, "items": [], "error_kind": ""}
+        return {"status": "ok", "ok": True, "items": normalized, "error_kind": ""}
+
+    async def fetch_article(
+        self, article_id: Any, *, background: bool = False
+    ) -> dict[str, Any] | None:
+        """Fetch one xianbao article detail by strict ASCII numeric ID."""
+        raw_id = str(article_id or "").strip()
+        if not raw_id or not raw_id.isascii() or not raw_id.isdigit():
+            raise XianbaoPublicError("文章 ID 非法", kind="input")
+        try:
+            payload = await self._request_json(
+                "GET", ARTICLE_ENDPOINT, endpoint="article",
+                params={"id": raw_id}, background=background,
+                timeout=self._timeout, max_bytes=512 * 1024,
+            )
+        except XianbaoRateLimitError:
+            raise
+        except XianbaoPublicError as exc:
+            msg = str(exc)
+            if exc.status == 404 or any(tok in msg for tok in ("不存在", "已失效", "已删除", "失效")):
+                raise XianbaoPublicError("文章不存在或已失效", kind="not_found", status=exc.status or 404) from exc
+            raise
+        if payload is None:
+            return None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        article = data.get("article") if isinstance(data, dict) else None
+        if not isinstance(article, dict):
+            raise XianbaoPublicError("文章响应格式异常", kind="parse")
+        resp_id = str(article.get("id") or "").strip()
+        if resp_id != raw_id:
+            raise XianbaoPublicError("文章 ID 与请求不一致", kind="mismatch")
+        def _clamp(value: Any, limit: int = 600) -> str:
+            text = _safe_text(value)
+            if len(text) > limit:
+                return text[: max(0, limit - 1)].rstrip() + "…"
+            return text
+
+        cat = article.get("category")
+        category = _clamp(cat.get("name") if isinstance(cat, dict) else cat, 60)
+        return {
+            "id": resp_id,
+            "title": _clamp(article.get("title"), 240),
+            "url": _clamp(article.get("url"), 500),
+            "published_at": article.get("published_at")
+            if isinstance(article.get("published_at"), (int, float)) else None,
+            "published_text": _clamp(article.get("published_text"), 60),
+            "category": category,
+            "price": _safe_float(article.get("price")),
+            "summary": _clamp(article.get("excerpt") or article.get("summary"), 600),
+            "content": _clamp(article.get("content"), 600),
+        }
 
     async def fetch_search(
         self, keyword: str, limit: int = 10, *, background: bool = False
@@ -734,11 +861,79 @@ class XianbaoPublicClient:
         return normalize_shenghuo_items(items, now_ts=time.time())[:safe_size]
 
     # ------------------------------------------------------------------ MCP consensus
-    async def status_summary(self, ids: Any, *, background: bool = False) -> dict[str, dict[str, Any]]:
+    async def status_summary(
+        self,
+        ids: Any,
+        *,
+        background: bool = False,
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         """Batch query community expiry/sold-out consensus; degrades to unknown on any failure.
 
-        Only numeric xianbao site article IDs are accepted. Never raises.
+        Only numeric xianbao site article IDs are accepted. Never raises. ``force_refresh``
+        bypasses the 300s cache for pre-send verification.
         """
+        result, _tech = await self._status_summary_core(
+            ids, background=background, force_refresh=force_refresh
+        )
+        return result
+
+    async def status_summary_classified(
+        self,
+        ids: Any,
+        *,
+        background: bool = False,
+        force_refresh: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Three-state liveness for steal radar: dead / alive / no_votes_fresh / tech_error."""
+        result, tech = await self._status_summary_core(
+            ids, background=background, force_refresh=force_refresh
+        )
+        classified: dict[str, dict[str, Any]] = {}
+        for article_id, summary in result.items():
+            if tech.get(article_id):
+                classified[article_id] = {
+                    "state": "tech_error", "summary": summary, "tech_error": True,
+                }
+                continue
+            try:
+                total = int(summary.get("total") or 0)
+                raw_total = int(summary.get("raw_total", total) or 0)
+                result_v = int(summary.get("result") or 0)
+                burst = int(summary.get("burst") or 0)
+                dead = int(summary.get("dead") or 0)
+                alive = int(summary.get("alive") or 0)
+            except (TypeError, ValueError):
+                classified[article_id] = {
+                    "state": "tech_error", "summary": summary, "tech_error": True,
+                }
+                continue
+            is_dead = (
+                (total > 0 and result_v in (2, 3) and burst != 1)
+                or (dead >= 2 and dead > alive)
+            )
+            if is_dead:
+                state = "dead"
+            elif result_v == 1:
+                state = "alive"
+            elif (total == 0 and raw_total == 0) or result_v == 0:
+                state = "no_votes_fresh"
+            else:
+                state = "tech_error"
+            classified[article_id] = {
+                "state": state,
+                "summary": summary,
+                "tech_error": state == "tech_error",
+            }
+        return classified
+
+    async def _status_summary_core(
+        self,
+        ids: Any,
+        *,
+        background: bool = False,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
         if isinstance(ids, str):
             raw_ids = re.split(r"[,\s，]+", ids)
         elif isinstance(ids, (list, tuple, set)):
@@ -751,21 +946,22 @@ class XianbaoPublicClient:
             if text.isdigit() and text not in clean:
                 clean.append(text)
         result: dict[str, dict[str, Any]] = {}
+        tech: dict[str, bool] = {article_id: False for article_id in clean}
         now = float(self._clock())
         self._prune_consensus_cache(now)
         missing: list[str] = []
         for article_id in clean:
             cached = self._consensus_cache.get(article_id)
-            if cached is not None and now < cached.expires_at:
+            if not force_refresh and cached is not None and now < cached.expires_at:
                 result[article_id] = cached.value
+                tech[article_id] = bool(self._consensus_tech.get(article_id, False))
             else:
                 missing.append(article_id)
         if not missing:
-            return result
+            return result, tech
         unknown_all = {
             article_id: normalize_status_summary(article_id, None) for article_id in missing
         }
-        # Never call MCP for non-numeric IDs (e.g. smzdm numeric IDs are filtered by callers/extractors).
         for start in range(0, len(missing), 60):
             batch = missing[start : start + 60]
             try:
@@ -777,19 +973,32 @@ class XianbaoPublicClient:
                     "params": {"name": MCP_TOOL_STATUS, "arguments": {"ids": ",".join(batch)}},
                 }
                 payload = await self._request_json(
-                    "POST", MCP_ENDPOINT, endpoint="mcp", json_body=body, timeout=self._mcp_timeout, background=background
+                    "POST", MCP_ENDPOINT, endpoint="mcp", json_body=body,
+                    timeout=self._mcp_timeout, background=background,
                 )
                 if payload is None:
-                    # Background skipped due to rate priority -> unknown without caching.
+                    expires = float(self._clock()) + self._cache_ttl
                     for article_id in batch:
                         result[article_id] = unknown_all[article_id]
+                        tech[article_id] = True
+                        self._consensus_cache[article_id] = _CacheEntry(
+                            expires_at=expires, value=unknown_all[article_id]
+                        )
+                        self._consensus_tech[article_id] = True
                     continue
                 parsed = self._parse_mcp_summaries(payload)
                 for article_id in batch:
-                    summary = normalize_status_summary(article_id, parsed.get(article_id))
+                    raw_summary = parsed.get(article_id)
+                    if isinstance(raw_summary, dict):
+                        summary = normalize_status_summary(article_id, raw_summary)
+                        tech[article_id] = False
+                    else:
+                        summary = unknown_all[article_id]
+                        tech[article_id] = True
                     result[article_id] = summary
                     expires = float(self._clock()) + self._cache_ttl
                     self._consensus_cache[article_id] = _CacheEntry(expires_at=expires, value=summary)
+                    self._consensus_tech[article_id] = tech[article_id]
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -798,12 +1007,13 @@ class XianbaoPublicClient:
                 for article_id in batch:
                     unknown = unknown_all[article_id]
                     result[article_id] = unknown
-                    # Cache graceful unknown for 5 minutes too (avoids retry storms on failure).
+                    tech[article_id] = True
                     self._consensus_cache[article_id] = _CacheEntry(expires_at=expires, value=unknown)
+                    self._consensus_tech[article_id] = True
         self._prune_consensus_cache(float(self._clock()))
         for article_id in clean:
             result.setdefault(article_id, unknown_all.get(article_id) or normalize_status_summary(article_id, None))
-        return result
+        return result, tech
 
     @staticmethod
     def _parse_mcp_summaries(payload: dict[str, Any]) -> dict[str, Any]:

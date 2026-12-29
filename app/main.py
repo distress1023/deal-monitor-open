@@ -51,10 +51,14 @@ from app.db import (
     DECISION_DROPPED_DEDUP,
     DECISION_DROPPED_DYNAMIC_BLOCK,
     DECISION_DROPPED_GATE,
+    DECISION_DROPPED_NON_IMPORT,
     DECISION_DROPPED_NON_TARGET,
     DECISION_DROPPED_RULE,
     DECISION_SAMPLED,
+    cancel_below_lower_bound_public_tasks,
     cancel_removed_broadcasts,
+    cancel_steal_tasks,
+    mark_steal_seen,
     claim_pending_event,
     claim_system_alert,
     check_db_health,
@@ -91,6 +95,7 @@ from app.media_fetcher import CardMedia, MediaFetcher, validate_article_url
 from app.models import RawDeal, WebhookResponse
 from app.notifications import NotificationDispatcher
 from app.pipeline import evaluate_analysis, persist_analysis_side_effects
+from app.steal_radar import StealRadarManager, identity_from_deal
 from app.prefilter import (
     build_fingerprint_key,
     evaluate,
@@ -246,6 +251,10 @@ class RuntimeRulesSnapshot:
     warnings: tuple[str, ...] = ()
     source: str = "rules"
     metadata: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    require_spec_unit_in_gate: bool = False
+    steal_radar: dict[str, Any] = field(default_factory=dict)
+    below_lower_bound_broadcast: bool = False
+    below_lower_bound_daily_public_cap: int = 3
 
 
 def _load_rules_for_startup(
@@ -287,7 +296,10 @@ def _collect_rule_warnings(rules: RuleSet) -> list[str]:
     )
     warnings: list[str] = []
     seen: set[str] = set()
-    for item in getattr(rules, "custom_category_warnings", []) or []:
+    for item in (
+        list(getattr(rules, "custom_category_warnings", []) or [])
+        + list(getattr(rules, "steal_radar_warnings", []) or [])
+    ):
         text = str(item or "").strip()
         if text and text not in seen:
             seen.add(text)
@@ -370,6 +382,11 @@ def _make_rules_snapshot(
     custom = valid_custom_categories(getattr(rules, "custom_categories", {}))
     warning_list = list(warnings or [])
     info = summarize_rules(rules, warnings=warning_list, source=source)
+    radar_raw = getattr(rules, "steal_radar", {}) or {}
+    radar = dict(radar_raw) if isinstance(radar_raw, dict) else {}
+    for list_key in ("exclude_keywords", "trigger_keywords", "noise_blocklist"):
+        if isinstance(radar.get(list_key), (list, tuple)):
+            radar[list_key] = list(radar[list_key])
     return RuntimeRulesSnapshot(
         rules=rules,
         dairy_import_only=bool(getattr(rules, "dairy_import_only", False)),
@@ -382,6 +399,12 @@ def _make_rules_snapshot(
         warnings=tuple(warning_list),
         source=source,
         metadata=dict(meta or {}),
+        require_spec_unit_in_gate=bool(getattr(rules, "require_spec_unit_in_gate", False)),
+        steal_radar=radar,
+        below_lower_bound_broadcast=bool(getattr(rules, "below_lower_bound_broadcast", False)),
+        below_lower_bound_daily_public_cap=int(
+            getattr(rules, "below_lower_bound_daily_public_cap", 3) or 0
+        ),
     )
 
 
@@ -393,6 +416,7 @@ def _publish_rules_snapshot(
     target: Path | None = None,
 ) -> None:
     """Single synchronous no-await publication of all legacy + new runtime fields."""
+    old_radar = getattr(app.state, "steal_radar", None)
     app.state.rules = snapshot.rules
     app.state.rules_snapshot = snapshot
     app.state.dairy_import_only = snapshot.dairy_import_only
@@ -400,10 +424,55 @@ def _publish_rules_snapshot(
     app.state.rules_warning = snapshot.rules_warning
     app.state.rules_info = snapshot.rules_info
     app.state.custom_categories = snapshot.custom_categories
+    app.state.require_spec_unit_in_gate = snapshot.require_spec_unit_in_gate
+    app.state.steal_radar = snapshot.steal_radar
+    app.state.below_lower_bound_broadcast = snapshot.below_lower_bound_broadcast
+    app.state.below_lower_bound_daily_public_cap = snapshot.below_lower_bound_daily_public_cap
     if meta is not None:
         app.state.rules_meta = meta
     if target is not None:
         app.state.rules_reload_target = target
+    manager = getattr(app.state, "radar_manager", None)
+    if manager is not None:
+        try:
+            notify = getattr(manager, "notify_rules_reload", None)
+            if callable(notify):
+                notify(old_radar or {}, snapshot.steal_radar)
+        except Exception:
+            pass
+    # Cancel queued radar / BLB-public tasks on switch-off immediately (in addition to
+    # the dispatcher's per-tick cleanup), even before the dispatcher loop wakes.
+    try:
+        settings_obj = getattr(app.state, "settings", None)
+        db_path_obj = getattr(settings_obj, "db_path", None) if settings_obj is not None else None
+        if db_path_obj:
+            rules_obj = snapshot.rules
+            radar_obj = snapshot.steal_radar or {}
+            if not bool(radar_obj.get("enabled", False)):
+                cancel_steal_tasks(
+                    db_path_obj, reason="steal_radar_disabled", channel="all"
+                )
+            else:
+                if not bool(radar_obj.get("broadcast_tg", False)):
+                    cancel_steal_tasks(
+                        db_path_obj, reason="steal_broadcast_disabled", channel="broadcast"
+                    )
+                if not bool(radar_obj.get("broadcast_wecom", False)):
+                    cancel_steal_tasks(
+                        db_path_obj, reason="steal_broadcast_disabled", channel="wecom"
+                    )
+            if not bool(getattr(rules_obj, "below_lower_bound_broadcast", False)):
+                cancel_below_lower_bound_public_tasks(
+                    db_path_obj, reason="below_lower_bound_public_disabled"
+                )
+    except Exception:
+        pass
+    wake = getattr(app.state, "radar_wake", None)
+    if callable(wake):
+        try:
+            wake()
+        except Exception:
+            pass
 
 
 def _valid_category_map_keys(
@@ -470,6 +539,52 @@ def _validate_reload_transition(
                     raise ValueError(
                         "关键字段缺失：custom_categories 自定义品类的 import_only（原先已开启）"
                     )
+
+    # v1.1.13: protect enabled radar gate/radar switches/caps/keywords against
+    # accidental omission, while explicit false/empty/disable remains legal.
+    for field_name, default_value in (
+        ("require_spec_unit_in_gate", False),
+        ("below_lower_bound_broadcast", False),
+        ("below_lower_bound_daily_public_cap", 3),
+    ):
+        if field_name in new_present:
+            continue
+        if field_name not in set(old_meta.get("present_keys") or set()):
+            continue
+        old_value = getattr(old_rules, field_name, default_value)
+        if old_value != default_value:
+            raise ValueError(f"关键字段缺失：{field_name}（原先已设置的非默认限制不能因漏写而消失）")
+    old_radar = getattr(old_rules, "steal_radar", {}) or {}
+    new_radar = getattr(new_rules, "steal_radar", {}) or {}
+    if not isinstance(old_radar, dict):
+        old_radar = {}
+    if not isinstance(new_radar, dict):
+        new_radar = {}
+    old_steal_present = set(old_meta.get("steal_present_keys") or set())
+    new_steal_present = set(new_meta.get("steal_present_keys") or set())
+    old_steal_mapping = bool(old_meta.get("steal_mapping_present")) or bool(old_steal_present)
+    if old_steal_mapping:
+        if not new_meta.get("steal_mapping_present"):
+            raise ValueError(
+                "关键字段缺失：steal_radar（显式关闭请在映射中写 enabled: false）"
+            )
+        if "enabled" not in new_steal_present:
+            raise ValueError("关键字段缺失：steal_radar.enabled（原先已有雷达配置）")
+    new_explicit_off = (
+        "enabled" in new_steal_present and not bool(new_radar.get("enabled", False))
+    )
+    if (
+        bool(old_radar.get("enabled", False))
+        and not bool(new_radar.get("enabled", False))
+        and "enabled" not in new_steal_present
+    ):
+        raise ValueError("关键开关缺失：steal_radar.enabled（原先已开启）")
+    if old_steal_mapping and not new_explicit_off:
+        for key in sorted(old_steal_present):
+            if key not in new_steal_present:
+                raise ValueError(
+                    f"关键字段缺失：steal_radar.{key}（启用中不能因漏写放宽或丢失配置）"
+                )
 
     if (
         old_rules.strict_brand_whitelist
@@ -588,6 +703,15 @@ async def reload_runtime_rules(app: FastAPI) -> dict[str, Any]:
                 source="rules",
             )
             _publish_rules_snapshot(app, snapshot, meta=new_meta, target=target)
+            dispatcher = getattr(app.state, "dispatcher", None)
+            if dispatcher is not None:
+                try:
+                    cleanup = getattr(dispatcher, "_cleanup_rule_based_tasks", None)
+                    cancelled = cleanup(int(time.time())) if callable(cleanup) else 0
+                    if cancelled:
+                        dispatcher.wake()
+                except Exception:
+                    logger.debug("规则重载后清理雷达/异常卡任务失败（已忽略）", exc_info=True)
         except Exception as exc:
             reason = _safe_rule_error(exc)
             logger.warning("规则重载失败（已保留原规则）：%s", reason)
@@ -822,6 +946,7 @@ async def _drop_recovered_pending_event(
     snapshot: RuntimeRulesSnapshot,
     runtime: Settings,
     watch_direct: dict[str, Any] | None = None,
+    deal: Any = None,
 ) -> None:
     """Finalize a recovered pending event dropped by re-checked gates (no LLM quota)."""
     db_path = runtime.db_path
@@ -844,8 +969,17 @@ async def _drop_recovered_pending_event(
                 dispatcher = getattr(app.state, "dispatcher", None)
                 if dispatcher is not None:
                     dispatcher.wake()
+                if deal is not None:
+                    try:
+                        await asyncio.to_thread(
+                            mark_steal_seen, db_path, identity_from_deal(deal), now
+                        )
+                    except Exception:
+                        pass
         except Exception:
             logger.exception("恢复事件 #%s 门禁落盘失败", event_id)
+            return
+        _submit_recovered_radar_candidate(app, deal, decision=decision, reason=reason, snapshot=snapshot)
         return
     await asyncio.to_thread(
         update_event_result,
@@ -857,6 +991,34 @@ async def _drop_recovered_pending_event(
         prompt_version=snapshot.prompt_version,
         calc_version=CALC_VERSION,
     )
+    if decision == DECISION_DROPPED_GATE:
+        _submit_recovered_radar_candidate(app, deal, decision=decision, reason=reason, snapshot=snapshot)
+
+
+def _submit_recovered_radar_candidate(
+    app: FastAPI,
+    deal: Any,
+    *,
+    decision: str,
+    reason: str,
+    snapshot: RuntimeRulesSnapshot,
+) -> None:
+    """Post-commit radar handover for recovered dropped-gate events (no network)."""
+    if deal is None or decision != DECISION_DROPPED_GATE:
+        return
+    manager = getattr(app.state, "radar_manager", None)
+    if manager is None:
+        return
+    try:
+        manager.submit_webhook_candidate(
+            deal,
+            decision=decision,
+            reason=reason,
+            snapshot=snapshot,
+            origin="webhook",
+        )
+    except Exception:
+        logger.debug("恢复事件雷达候选提交失败（已忽略）", exc_info=True)
 
 
 async def _process_pending_event(
@@ -937,6 +1099,7 @@ async def _process_pending_event(
             await _drop_recovered_pending_event(
                 app, event_id=event_id, decision=DECISION_DROPPED_DYNAMIC_BLOCK,
                 reason=f"dynamic_block:{dynamic_hit}", snapshot=snapshot, runtime=runtime,
+                deal=deal,
             )
             return
         prefilter_result = evaluate(deal, runtime_rules)
@@ -944,7 +1107,7 @@ async def _process_pending_event(
             await _drop_recovered_pending_event(
                 app, event_id=event_id, decision=DECISION_DROPPED_RULE,
                 reason="blacklist:" + ",".join(prefilter_result.blacklist_hits),
-                snapshot=snapshot, runtime=runtime,
+                snapshot=snapshot, runtime=runtime, deal=deal,
             )
             return
         gate_reason = evaluate_gates(deal, runtime_rules)
@@ -969,7 +1132,7 @@ async def _process_pending_event(
             await _drop_recovered_pending_event(
                 app, event_id=event_id, decision=DECISION_DROPPED_GATE,
                 reason=f"gate:{gate_reason}", snapshot=snapshot, runtime=runtime,
-                watch_direct=watch_direct,
+                watch_direct=watch_direct, deal=deal,
             )
             return
 
@@ -1305,8 +1468,11 @@ async def _process_pending_event(
         reason = f"{reason};reprice=steps_ok"
     notification: dict[str, Any] | None = None
     card_snapshot: dict[str, Any] | None = None
+    blb_flag = False
+    event_rules_snapshot = snapshot
     if outcome.notification is not None:
         payload = outcome.notification
+        blb_flag = bool(getattr(payload, "below_lower_bound", False))
         notification = {
             "chat_id": payload.chat_id,
             "html_text": payload.html_text,
@@ -1489,6 +1655,11 @@ async def _process_pending_event(
             },
             watch_seen_for_deal=watch_seen_for_deal,
             watch_direct=watch_direct,
+            below_lower_bound=blb_flag,
+            blb_public_enabled=bool(getattr(runtime_rules, "below_lower_bound_broadcast", False)),
+            blb_public_cap=int(
+                getattr(runtime_rules, "below_lower_bound_daily_public_cap", 3) or 0
+            ),
         )
     except asyncio.CancelledError:
         raise
@@ -1497,6 +1668,7 @@ async def _process_pending_event(
         return
 
     watch_result = commit_result.get("watch_result") or {}
+    queue_status = commit_result.get("queue_status")
     if watch_result.get("queued"):
         dispatcher = getattr(app.state, "dispatcher", None)
         if dispatcher is not None:
@@ -1504,8 +1676,21 @@ async def _process_pending_event(
         logger.info(
             "关注直通车入队 event_id=%s queued=%s", event_id, watch_result.get("queued")
         )
+    # Cross-track dedup: only an ACTUALLY queued daily card / watch alert marks the
+    # radar identity seen; radar pushes never suppress daily processing.
+    daily_queued = bool(
+        notification
+        and queue_status in {"enqueued", "updated_lower", "pending_kept"}
+        and commit_result.get("notification_id")
+    )
+    if daily_queued or int(watch_result.get("queued") or 0) > 0:
+        try:
+            await asyncio.to_thread(
+                mark_steal_seen, db_path, identity_from_deal(deal), finished_at
+            )
+        except Exception:
+            logger.debug("标记雷达跨轨已见失败（已忽略）", exc_info=True)
 
-    queue_status = commit_result.get("queue_status")
     if notification and queue_status in {"enqueued", "updated_lower"}:
         dispatcher = getattr(app.state, "dispatcher", None)
         if dispatcher is not None:
@@ -1536,6 +1721,21 @@ async def _process_pending_event(
                 event_id,
                 queue_status,
             )
+    # Post-analysis radar entry: only committed dropped_non_target / dropped_non_import
+    # events are handed off, never dynamic/rule/dedup drops.
+    if outcome.decision in {DECISION_DROPPED_NON_TARGET, DECISION_DROPPED_NON_IMPORT}:
+        manager = getattr(app.state, "radar_manager", None)
+        if manager is not None:
+            try:
+                manager.submit_webhook_candidate(
+                    deal,
+                    decision=outcome.decision,
+                    reason=str(commit_result.get("reason") or reason),
+                    snapshot=event_rules_snapshot,
+                    origin="webhook",
+                )
+            except Exception:
+                logger.debug("分析后雷达候选提交失败（已忽略）", exc_info=True)
     logger.info(
         "事件处理完成 event_id=%s decision=%s source=%s | title=%s | reason=%s",
         event_id,
@@ -1668,7 +1868,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.12 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.13 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -1820,9 +2020,33 @@ async def lifespan(app: FastAPI):
         watch_broadcast_enabled=settings.watch_broadcast_enabled,
         wecom_client=wecom_client,
         wecom_settings=settings,
+        rules_getter=lambda: getattr(app.state, "rules", None),
     )
     app.state.dispatcher = dispatcher
     app.state.card_delivery = card_delivery
+
+    # v1.1.13 steal radar: bounded queue + patrol loop; never blocks webhook insertions.
+    radar_manager: StealRadarManager | None = None
+    try:
+        radar_manager = StealRadarManager(
+            db_path=settings.db_path,
+            settings=settings,
+            snapshot_getter=lambda: getattr(app.state, "rules_snapshot", None)
+            or _current_app_rules_snapshot(app),
+            deepseek=deepseek,
+            xianbao_public=xianbao_public,
+            wecom_client=wecom_client,
+            dispatcher=dispatcher,
+            clock=time.time,
+            enable_patrol=True,
+        )
+        app.state.radar_manager = radar_manager
+        app.state.radar_wake = radar_manager.wake
+        await radar_manager.start()
+    except Exception:
+        logger.warning("大漏雷达初始化失败（不影响主服务）", exc_info=True)
+        radar_manager = None
+        app.state.radar_manager = None
     # Startup cleanup: drop unsent/retrying broadcast rows whose target is no longer configured,
     # and cancel pending watch broadcasts when WATCH_BROADCAST_ENABLED=false.
     try:
@@ -1847,6 +2071,14 @@ async def lifespan(app: FastAPI):
             )
     except Exception:
         logger.debug("启动核验企业微信旧任务失败（已忽略）", exc_info=True)
+    try:
+        cancelled_rules = await asyncio.to_thread(
+            dispatcher._cleanup_rule_based_tasks, int(time.time())
+        )
+        if cancelled_rules:
+            logger.info("启动核验：已按当前规则取消 %d 条雷达/异常卡公开任务", cancelled_rules)
+    except Exception:
+        logger.debug("启动核验雷达/异常卡旧任务失败（已忽略）", exc_info=True)
 
     cleanup_task = asyncio.create_task(
         cleanup_loop(
@@ -1903,6 +2135,13 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         logger.info("deal-monitor 正在关闭…")
+        # Stop radar acceptance first, cancel queued waiters/workers, then shut down
+        # loops/background tasks and finally close network clients.
+        if radar_manager is not None:
+            try:
+                await radar_manager.stop()
+            except Exception:
+                logger.debug("停止大漏雷达失败（已忽略）", exc_info=True)
         loop_tasks = [dispatcher_task, cleanup_task, heartbeat_task, watch_task, pending_sweep_task]
         if monthly_task is not None:
             loop_tasks.append(monthly_task)
@@ -1938,7 +2177,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.12: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.13: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
@@ -2098,6 +2337,30 @@ def create_app(
                 "关注直通车入队 event_id=%s queued=%s",
                 outcome.event_id, watch_result.get("queued"),
             )
+            # Actual queued watch alert counts as cross-track delivery for radar dedup.
+            try:
+                await asyncio.to_thread(
+                    mark_steal_seen, db_path, identity_from_deal(deal), now
+                )
+            except Exception:
+                logger.debug("标记关注直通雷达跨轨已见失败（已忽略）", exc_info=True)
+
+        # v1.1.13 radar dual entry (Webhook post-commit only): dropped_gate candidates
+        # (including missing_spec_unit / brand_not_in_whitelist) are handed off without
+        # any network await in the request path. Dynamic/rule/dedup drops never enter.
+        if outcome.decision == DECISION_DROPPED_GATE and not outcome.deduped and not outcome.pending:
+            radar_manager = getattr(request.app.state, "radar_manager", None)
+            if radar_manager is not None:
+                try:
+                    radar_manager.submit_webhook_candidate(
+                        deal,
+                        decision=outcome.decision,
+                        reason=outcome.reason,
+                        snapshot=rules_snapshot,
+                        origin="webhook",
+                    )
+                except Exception:
+                    logger.debug("Webhook 雷达候选提交失败（已忽略）", exc_info=True)
         return WebhookResponse(ok=True, event_id=outcome.event_id, deduped=outcome.deduped)
 
     @app.get("/healthz")
@@ -2120,6 +2383,25 @@ def create_app(
         deepseek = getattr(request.app.state, "deepseek", None)
         usage = await asyncio.to_thread(get_llm_usage, runtime.db_path, beijing_day(now)) if db_ok else {"calls": 0}
         monitor = getattr(request.app.state, "heartbeat", None)
+        radar_manager = getattr(request.app.state, "radar_manager", None)
+        radar_status: dict[str, Any]
+        try:
+            if radar_manager is not None:
+                radar_status = radar_manager.status(now)
+            else:
+                radar_cfg = getattr(request.app.state, "steal_radar", {}) or {}
+                radar_status = {
+                    "enabled": bool(radar_cfg.get("enabled", False)),
+                    "webhook_enabled": bool(radar_cfg.get("webhook_enabled", True)),
+                    "broadcast_tg": bool(radar_cfg.get("broadcast_tg", False)),
+                    "broadcast_wecom": bool(radar_cfg.get("broadcast_wecom", False)),
+                    "running": False,
+                }
+        except Exception:
+            radar_status = {"enabled": False, "running": False, "error": "status_unavailable"}
+        radar_cfg_state = getattr(request.app.state, "steal_radar", {}) or {}
+        if not isinstance(radar_cfg_state, dict):
+            radar_cfg_state = {}
         body: dict[str, Any] = {
             "status": "ok" if db_ok else "error",
             "service": "deal-monitor",
@@ -2133,6 +2415,19 @@ def create_app(
             ),
             "rules_warning": getattr(request.app.state, "rules_warning", None),
             "rules_info": getattr(request.app.state, "rules_info", None),
+            "require_spec_unit_in_gate": bool(
+                getattr(request.app.state, "require_spec_unit_in_gate", False)
+            ),
+            "below_lower_bound": {
+                "broadcast": bool(
+                    getattr(request.app.state, "below_lower_bound_broadcast", False)
+                ),
+                "daily_public_cap": int(
+                    getattr(request.app.state, "below_lower_bound_daily_public_cap", 3) or 0
+                ),
+            },
+            "radar": radar_status,
+            "steal_radar": radar_status,
             "telegram": {
                 "configured": runtime.tg_enabled,
                 "bot_started": getattr(request.app.state, "bot", None) is not None,

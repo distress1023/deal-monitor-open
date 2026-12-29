@@ -32,7 +32,7 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-3"
+CALC_VERSION = "p2.1-calc-4"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
 
@@ -59,34 +59,35 @@ _GROUP_BY_PREFIX: tuple[tuple[str, str], ...] = (
 )
 
 # Sanity bounds for effective unit price (catches decimal/unit conversion blunders).
+# v1.1.13: all lower bounds above 0.5 are unified to 0.5; upper bounds unchanged.
 _UNIT_PRICE_RANGES: dict[str, tuple[float, float]] = {
     "面点": (0.3, 300.0),
     "米": (0.3, 100.0),
     "面粉": (0.3, 100.0),
-    "油": (2.0, 500.0),
+    "油": (0.5, 500.0),
     "调味": (0.2, 300.0),
     "抽纸": (0.05, 120.0),
     "卷纸_斤": (0.3, 100.0),
     "卷纸_卷": (0.05, 30.0),
-    "进口洗衣液_L": (1.0, 800.0),
+    "进口洗衣液_L": (0.5, 800.0),
     "进口洗衣液_斤": (0.5, 500.0),
     "进口凝珠": (0.05, 30.0),
     "进口牙膏": (0.2, 600.0),
-    "冻肉": (3.0, 160.0),
-    "半成品": (4.0, 100.0),
-    "乳品纯奶": (2.5, 45.0),
-    "乳品酸奶": (2.0, 35.0),
+    "冻肉": (0.5, 160.0),
+    "半成品": (0.5, 100.0),
+    "乳品纯奶": (0.5, 45.0),
+    "乳品酸奶": (0.5, 35.0),
     # v1.1.6 category-specific physical sanity bounds
-    "冻肉-鸡翅中鸡爪": (4.0, 80.0),
-    "冻肉-鸡腿鸡胸翅根": (3.0, 50.0),
-    "半成品-炸鸡翅鸡块鸡米花": (4.0, 80.0),
-    "半成品-烤肠培根肉制品": (5.0, 100.0),
-    "冻肉-牛肉卷肥牛牛腩": (10.0, 150.0),
-    "冻肉-牛腱子": (12.0, 150.0),
-    "冻肉-羊肉卷羊排": (12.0, 160.0),
-    "乳品-常规纯牛奶": (2.5, 30.0),
-    "乳品-高端纯奶低温奶": (4.0, 45.0),
-    "乳品-酸奶": (2.0, 35.0),
+    "冻肉-鸡翅中鸡爪": (0.5, 80.0),
+    "冻肉-鸡腿鸡胸翅根": (0.5, 50.0),
+    "半成品-炸鸡翅鸡块鸡米花": (0.5, 80.0),
+    "半成品-烤肠培根肉制品": (0.5, 100.0),
+    "冻肉-牛肉卷肥牛牛腩": (0.5, 150.0),
+    "冻肉-牛腱子": (0.5, 150.0),
+    "冻肉-羊肉卷羊排": (0.5, 160.0),
+    "乳品-常规纯牛奶": (0.5, 30.0),
+    "乳品-高端纯奶低温奶": (0.5, 45.0),
+    "乳品-酸奶": (0.5, 35.0),
 }
 
 PROCESSED_MEAT_RISK_FLAG = "调理拼接肉"
@@ -325,6 +326,9 @@ class CalcResult:
     partial_units_per_item: float = 0.0
     # v1.1.12: actual finished-product import verification result (custom import_only / builtin import)
     is_import_verified: bool = False
+    # v1.1.13: explicit range side / computed reference price for below-low alerts
+    out_of_range_side: str = ""
+    computed_unit_price: float | None = None
 
 
 def _get(analysis: Any, key: str, default: Any = None) -> Any:
@@ -788,6 +792,230 @@ def _in_range(value: float, range_key: str) -> bool:
     return math.isfinite(value) and low <= value <= high
 
 
+def _out_of_range_side(value: Any, low: float, high: float) -> str:
+    """Return explicit side only for a finite positive computed unit price."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if not math.isfinite(number) or number <= 0:
+        return ""
+    if number < float(low):
+        return "below_low"
+    if number > float(high):
+        return "above_high"
+    return ""
+
+
+_ROLL_WEIGHT_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(kg|千克|公斤|g|克|斤)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_ROLL_PER_ROLL_CONTEXT_RE = re.compile(r"(?:每卷|单卷|一卷|卷重|/\s*卷)")
+_ROLL_TOTAL_CONTEXT_RE = re.compile(r"(?:整提|整箱|整袋|整包|总重|净重|一提|一箱|共\s*\d)")
+_ROLL_MULTI_BUNDLE_RE = re.compile(r"(\d+|[一二两三四五六七八九十])\s*(提|箱)")
+_ROLL_MIXED_RE = re.compile(r"(?:混装|组合装|混搭)",
+                            re.IGNORECASE)
+_ROLL_COUNT_RE = re.compile(r"(\d+)\s*卷")
+
+
+def _roll_weight_grams(value: str, unit: str) -> Decimal:
+    amount = Decimal(value)
+    low = unit.casefold()
+    if low in {"kg", "千克", "公斤"}:
+        return amount * Decimal("1000")
+    if low == "斤":
+        return amount * Decimal("500")
+    return amount
+
+
+def _roll_paper_tokens(text: str) -> list[dict[str, Any]]:
+    tokens: list[dict[str, Any]] = []
+    for match in _ROLL_WEIGHT_TOKEN_RE.finditer(text or ""):
+        start, end = match.span()
+        before = text[max(0, start - 16):start]
+        after = text[end:min(len(text), end + 24)]
+        grams = _roll_weight_grams(match.group(1), match.group(2))
+        multiplier = None
+        is_bundle_mult = False
+        mult_match = re.match(
+            r"\s*[×xX*]\s*(\d+)\s*(卷|提|箱|件|组|包|袋|瓶|罐)?", after
+        )
+        if mult_match:
+            multiplier = int(mult_match.group(1))
+            munit = (mult_match.group(2) or "").strip()
+            is_bundle_mult = munit in {"提", "箱", "件", "组"}
+            is_roll_mult = munit in {"卷", ""}
+        else:
+            is_roll_mult = False
+        per_roll = bool(
+            _ROLL_PER_ROLL_CONTEXT_RE.search(before)
+            or _ROLL_PER_ROLL_CONTEXT_RE.search(after[:12])
+            or is_roll_mult
+        )
+        explicit_total = bool(_ROLL_TOTAL_CONTEXT_RE.search(before))
+        tokens.append({
+            "grams": grams,
+            "text": match.group(0),
+            "per_roll": per_roll,
+            "bundle_mult": is_bundle_mult,
+            "multiplier": multiplier,
+            "explicit_total": explicit_total,
+        })
+    return tokens
+
+
+def _resolve_roll_paper_spec(
+    *,
+    category: str,
+    title: str,
+    summary: str,
+    unit: str | None,
+    unit_value: Decimal | None,
+    packs: int,
+    buy: int | None,
+    price_scope: str,
+) -> tuple[str | None, Decimal | None, int, str]:
+    """Return (unit, unit_value, packs, error_detail) for 纸品-卷纸.
+
+    Whole-bundle total weight is treated as one weight package; explicit per-roll
+    weight×N and roll-count-only paths stay compatible. Ambiguous single-roll weight
+    is rejected rather than treated as a full bundle.
+    """
+    if category != "纸品-卷纸":
+        return unit, unit_value, packs, ""
+    _ = price_scope
+    combined = f"{title or ''}\n{summary or ''}"
+    tokens = _roll_paper_tokens(combined)
+    if _ROLL_MIXED_RE.search(combined) and tokens:
+        return unit, unit_value, packs, "roll_paper_mixed_pack_unclear"
+    if not tokens:
+        return unit, unit_value, packs, ""
+    _cn_counts = {
+        "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+        "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+    }
+
+    def _multi_bundle_ambiguous(explicit_total: bool) -> bool:
+        if explicit_total:
+            return False
+        if re.search(r"(?:每提|每箱|总重|净重|共\s*\d|一[提箱])", combined):
+            return False
+        for num, _bunit in _ROLL_MULTI_BUNDLE_RE.findall(combined):
+            raw = str(num)
+            try:
+                count = int(raw) if raw.isdigit() else _cn_counts.get(raw, 1)
+            except Exception:
+                count = 1
+            if count > 1:
+                return True
+        return False
+
+    if len({t["grams"] for t in tokens}) > 1:
+        return unit, unit_value, packs, "roll_paper_multiple_weights"
+    # A bundle multiplier next to a single weight token (e.g. 2kg×2提) only passes
+    # if the model captured the matching bundle count (otherwise ambiguous).
+    for tok in tokens:
+        if tok.get("bundle_mult"):
+            n = int(tok.get("multiplier") or 0)
+            if n > 0 and packs != n and (packs * int(buy or 1) != n):
+                return unit, unit_value, packs, "roll_paper_multi_bundle_unclear"
+    # Whole-bundle total weight: explicit total context or a non-per-roll weight >= 500g.
+    total_candidates = [
+        t for t in tokens
+        if t["explicit_total"]
+        or ((not t["per_roll"]) and t["grams"] >= Decimal("500"))
+    ]
+    if total_candidates:
+        token = total_candidates[0]
+        if _multi_bundle_ambiguous(bool(token["explicit_total"])):
+            return unit, unit_value, packs, "roll_paper_multi_bundle_unclear"
+        # Explicit/unique whole-bundle total weight: one weight package, never
+        # multiply by roll count (fixes 2000g + 12 rolls double multiplication).
+        return "g", token["grams"], 1, ""
+    if unit not in {"g", "kg", "斤", "卷"}:
+        return unit, unit_value, packs, ""
+    # Small/per-roll weight: only explicit weight×roll multiplier or an explicit roll
+    # count can establish a package; otherwise reject rather than guessing roll count.
+    has_roll_count = bool(_ROLL_COUNT_RE.search(combined))
+    has_per_roll_mult = any(t["per_roll"] and t.get("multiplier") for t in tokens)
+    if not (has_roll_count or has_per_roll_mult):
+        return unit, unit_value, packs, "roll_paper_missing_roll_count"
+    return unit, unit_value, packs, ""
+
+
+_QTY_MULT_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*"
+    r"(?:g|kg|ml|l|斤|克|千克|公斤|毫升|升|抽|颗|粒|片|卷|个|只|支|枚|把|条|根)"
+    r"\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*"
+    r"(?:盒|包|袋|瓶|罐|提|箱|件|组|个|支|桶|卷|颗|片)?",
+    re.IGNORECASE,
+)
+
+
+def _quantity_multiplier_conflict(
+    title: str, summary: str, packs: int, buy: int | None
+) -> str:
+    """Detect explicit `spec×N` title conflicts with model packs/buy quantities."""
+    combined = f"{title or ''}\n{summary or ''}"
+    for match in _QTY_MULT_RE.finditer(combined):
+        raw_n = match.group(2)
+        try:
+            dec = Decimal(raw_n)
+        except (InvalidOperation, ValueError):
+            continue
+        if dec <= 0 or dec != dec.to_integral_value() or dec > Decimal(MAX_PLAUSIBLE_QTY):
+            continue
+        n = int(dec)
+        if n <= 1:
+            continue
+        if packs == n:
+            continue
+        model_total = packs * int(buy or 1)
+        if model_total == n:
+            continue
+        # Under-counting a title multiplier computes a higher (less risky) unit price and
+        # has historically been tolerated; only over-counting (e.g. 250ml×24盒 extracted
+        # as 96 boxes) can manufacture an artificially low unit price.
+        if model_total < n:
+            continue
+        return f"pack_quantity_conflict:model_packs={packs},title_multiplier={n}"
+    return ""
+
+
+def pricing_uncertainties(analysis: Any, category: Any) -> list[str]:
+    """Parse analysis uncertainties and drop only unambiguous missing-roll-count notes."""
+    raw = _get(analysis, "uncertainties", []) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    try:
+        items = (
+            [str(x).strip() for x in raw if str(x).strip()]
+            if isinstance(raw, (list, tuple))
+            else (["uncertainties_invalid"] if raw else [])
+        )
+    except Exception:
+        items = ["uncertainties_invalid"]
+    if str(category or "").strip() != "纸品-卷纸":
+        return items
+    protected = re.compile(
+        r"(?:价|元|金额|重量|克|kg|g|斤|总重|套数|套|凑单|满减|返|券|优惠|数量|件数|提数|包装|规格|"
+        r"单卷|每卷|卷重|\d+(?:\.\d+)?\s*(?:g|kg|ml|l|斤|克|千克|公斤|毫升|升))",
+        re.IGNORECASE,
+    )
+    roll_only = re.compile(
+        r"(?:缺|未|无|没|不详|未标|未注|未说明|不清楚|未知|不明).{0,8}卷数"
+        r"|卷数.{0,8}(?:缺|未|无|没|不详|未知|不明)"
+        r"|几卷|多少卷"
+    )
+    filtered: list[str] = []
+    for item in items:
+        if roll_only.search(item) and not protected.search(item):
+            continue
+        filtered.append(item)
+    return filtered
+
+
 def _normalize_price_scope(analysis: Any) -> str:
     raw = str(_get(analysis, "price_scope", "") or "").strip().lower()
     if raw:
@@ -913,14 +1141,7 @@ def compute_price(
         if isinstance(evidence_raw, (list, tuple))
         else []
     )
-    uncertainties_raw = _get(analysis, "uncertainties", []) or []
-    if isinstance(uncertainties_raw, str):
-        uncertainties_raw = [uncertainties_raw]
-    uncertainty_list = (
-        [str(x).strip() for x in uncertainties_raw if str(x).strip()]
-        if isinstance(uncertainties_raw, (list, tuple))
-        else (["uncertainties_invalid"] if uncertainties_raw else [])
-    )
+    uncertainty_list = pricing_uncertainties(analysis, category)
 
     base = CalcResult(
         False,
@@ -1027,6 +1248,43 @@ def compute_price(
     base.unit_spec_value = float(unit_value)
     base.unit_spec_unit = unit
 
+    # v1.1.13: explicit title spec×N vs model quantity conflict (e.g. 250ml×24盒
+    # mistakenly extracted as 96 boxes) must go to manual-review branch, never ledger/memory.
+    qty_conflict = _quantity_multiplier_conflict(title, summary, packs, buy)
+    if qty_conflict:
+        base.invalid_reason = "quantity_conflict"
+        base.detail = qty_conflict
+        return base
+    if category == "纸品-卷纸":
+        resolved_unit, resolved_value, resolved_packs, roll_err = _resolve_roll_paper_spec(
+            category=category,
+            title=title,
+            summary=summary,
+            unit=unit,
+            unit_value=unit_value,
+            packs=packs,
+            buy=buy,
+            price_scope=price_scope,
+        )
+        if roll_err:
+            base.invalid_reason = (
+                "missing_spec" if roll_err == "roll_paper_missing_roll_count"
+                else "quantity_conflict"
+            )
+            base.detail = roll_err
+            return base
+        if (
+            resolved_unit != unit
+            or resolved_value != unit_value
+            or resolved_packs != packs
+        ):
+            unit = resolved_unit
+            unit_value = resolved_value
+            packs = resolved_packs
+            base.packs_per_item = packs
+            base.unit_spec_value = float(unit_value) if unit_value is not None else None
+            base.unit_spec_unit = unit
+
     # (4) Partial display-only unit price when buy_quantity is unknown (per_item / per_pack only).
     if buy is None:
         if price_scope == "per_item":
@@ -1089,7 +1347,21 @@ def compute_price(
                 f"partial {partial_unit:.4f} {label} not in range "
                 f"[{low}, {high}]"
             )
+            side = _out_of_range_side(partial_unit, low, high)
+            base.out_of_range_side = side
+            if math.isfinite(partial_unit):
+                base.computed_unit_price = partial_unit
+            if side == "below_low":
+                base.order_total_known = False
+                base.ledger_eligible = False
+                base.standard_unit_label = label
+                base.standard_unit_suffix = suffix
+                base.partial_unit_price = partial_unit
+                base.partial_unit_label = label
+                base.partial_unit_suffix = suffix
+                base.partial_spec_text = label_unit_basis
             return base
+        base.computed_unit_price = partial_unit
         base.ok = True
         base.invalid_reason = "missing_quantity"
         base.detail = "buy_quantity missing; display-only unit price"
@@ -1167,6 +1439,10 @@ def compute_price(
     eff_unit = order_effective / std_units
     cash_unit = order_cash / std_units
     eff_float = float(eff_unit)
+    spec_text = f"{_fmt_num(unit_value)}{_UNIT_DISPLAY[unit]}"
+    if pairs != 1:
+        spec_text += f" × {pairs}"
+    spec_text += f"，{total_display}"
     if custom_cfg is not None:
         low, high = _custom_range(custom_cfg)
         in_range = math.isfinite(eff_float) and low <= eff_float <= high
@@ -1176,6 +1452,17 @@ def compute_price(
     if not in_range:
         base.invalid_reason = "out_of_range"
         base.detail = f"{eff_float:.4f} {label} not in [{low}, {high}]"
+        side = _out_of_range_side(eff_float, low, high)
+        base.out_of_range_side = side
+        if math.isfinite(eff_float):
+            base.computed_unit_price = eff_float
+        if side == "below_low":
+            base.order_total_known = False
+            base.ledger_eligible = False
+            base.standard_unit_label = label
+            base.standard_unit_suffix = suffix
+            base.total_standard_units = float(std_units)
+            base.spec_text = spec_text
         return base
     cash_cents = _cents(order_cash)
     rebate_cents = _cents(order_rebate)
@@ -1183,13 +1470,9 @@ def compute_price(
     if cash_cents is None or rebate_cents is None or eff_cents is None:
         base.invalid_reason = "out_of_range"
         base.detail = "cents_overflow"
+        base.out_of_range_side = ""
         return base
-
-    spec_text = f"{_fmt_num(unit_value)}{_UNIT_DISPLAY[unit]}"
-    if pairs != 1:
-        spec_text += f" × {pairs}"
-    spec_text += f"，{total_display}"
-
+    base.computed_unit_price = eff_float
     base.ok = True
     base.standard_unit_label = label
     base.standard_unit_suffix = suffix

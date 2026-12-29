@@ -26,6 +26,7 @@ from app.calculator import (
     compute_price,
     normalize_tissue_size,
     normalize_unit_for_category,
+    pricing_uncertainties,
     validate_import_evidence,
 )
 from app.categories import custom_category_config, valid_custom_categories
@@ -108,7 +109,7 @@ def _canonical_unit_part(value: Decimal, unit: str) -> str:
     return f"{_fmt_num(value)}{unit}"
 
 
-def _has_gate_evidence(analysis: Any) -> bool:
+def _has_gate_evidence(analysis: Any, category: str = "") -> bool:
     """Same trust gates that guard the strict calculator ledger."""
     if _get(analysis, "is_target_deal", False) is not True:
         return False
@@ -120,10 +121,7 @@ def _has_gate_evidence(analysis: Any) -> bool:
         evidence_raw = [evidence_raw]
     if not isinstance(evidence_raw, (list, tuple)) or not any(str(x).strip() for x in evidence_raw):
         return False
-    uncertainty_raw = _get(analysis, "uncertainties", []) or []
-    if isinstance(uncertainty_raw, str):
-        uncertainty_raw = [uncertainty_raw]
-    if isinstance(uncertainty_raw, (list, tuple)) and any(str(x).strip() for x in uncertainty_raw):
+    if pricing_uncertainties(analysis, category):
         return False
     return True
 
@@ -163,9 +161,9 @@ def build_price_memory_observation(
     custom_categories: dict[str, Any] | None = None,
 ) -> PriceMemoryObservation | None:
     """Create a normalized observation from a gated target quote with a clear price."""
-    if not _has_gate_evidence(analysis):
-        return None
     category = str(_get(analysis, "category", "") or "").strip()
+    if not _has_gate_evidence(analysis, category):
+        return None
     custom_cfg = (
         custom_category_config(category, custom_categories)
         if category not in CONTROLLED_CATEGORIES
@@ -181,7 +179,11 @@ def build_price_memory_observation(
             custom_categories=custom_categories,
         )
     invalid_reason = str(getattr(calc, "invalid_reason", "") or "") if calc is not None else ""
-    if invalid_reason == "non_import":
+    if invalid_reason in {"non_import", "out_of_range", "quantity_conflict"}:
+        return None
+    if invalid_reason == "missing_spec" and str(getattr(calc, "detail", "") or "").startswith(
+        "roll_paper_"
+    ):
         return None
     if custom_cfg is not None:
         # Custom memory only accepts fully valid/display-partial quotes after unit,

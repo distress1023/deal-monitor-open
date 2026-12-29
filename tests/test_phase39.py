@@ -224,15 +224,26 @@ class FrozenMeatCalculationTests(unittest.TestCase):
         self.assertEqual(calc.standard_unit_label, "元/斤")
         self.assertAlmostEqual(calc.total_standard_units, 4.0)
         self.assertAlmostEqual(calc.effective_unit_price, 6.0)
-        # Below lower sanity bound (chicken leg 3元/斤) rejected.
-        low = _analysis(
+        # v1.1.13: lower bounds lowered to 0.5元/斤 -> 5元/1kg (2.5元/斤) now passes.
+        low_ok = _analysis(
             category="冻肉-鸡腿鸡胸翅根", brand="圣农", series_or_product="鸡腿",
             final_cash_price=5.0, unit_spec_value=1, unit_spec_unit="kg",
             evidence_quotes=["5元"],
         )
-        calc_low, _ = _calc(low, _deal(title="圣农 鸡腿 1kg 5元", price_raw="5"))
+        calc_low_ok, _ = _calc(low_ok, _deal(title="圣农 鸡腿 1kg 5元", price_raw="5"))
+        self.assertTrue(calc_low_ok.ok, calc_low_ok.invalid_reason)
+        self.assertAlmostEqual(calc_low_ok.effective_unit_price, 2.5, places=4)
+        # New lower-bound negative: 0.60元/1kg -> 0.30元/斤 (< 0.5) still rejected.
+        low = _analysis(
+            category="冻肉-鸡腿鸡胸翅根", brand="圣农", series_or_product="鸡腿",
+            final_cash_price=0.6, unit_spec_value=1, unit_spec_unit="kg",
+            evidence_quotes=["0.6元"],
+        )
+        calc_low, _ = _calc(low, _deal(title="圣农 鸡腿 1kg 0.6元", price_raw="0.6"))
         self.assertFalse(calc_low.ok)
         self.assertEqual(calc_low.invalid_reason, "out_of_range")
+        self.assertEqual(calc_low.out_of_range_side, "below_low")
+        self.assertAlmostEqual(calc_low.computed_unit_price, 0.3, places=4)
         # Above upper sanity bound for wings (80元/斤) rejected.
         high = _analysis(
             category="冻肉-鸡翅中鸡爪", brand="圣农", series_or_product="鸡翅中",
@@ -408,15 +419,26 @@ class DairyCalculationAndGateTests(unittest.TestCase):
                 )
                 self.assertIn(f"冷启动参考：低于品类常识好价线 ¥{baseline:.2f}/{suffix}", card)
 
-        # Physical range guard: 1.5元/L is below 2.5–30; 40元/L is above 30.
-        low = _analysis(
+        # v1.1.13: lower bound 0.5元/L -> 9元/(250ml×24盒)=1.5元/L now passes.
+        low_ok = _analysis(
             category="乳品-常规纯牛奶", brand="伊利", series_or_product="纯牛奶",
             final_cash_price=9.0, unit_spec_value=250, unit_spec_unit="ml",
             packs_per_item=24, buy_quantity=1, evidence_quotes=["9元"],
         )
-        calc_low, _ = _calc(low, _deal(title="伊利 纯牛奶 250ml×24盒 9元", price_raw="9"))
+        calc_low_ok, _ = _calc(low_ok, _deal(title="伊利 纯牛奶 250ml×24盒 9元", price_raw="9"))
+        self.assertTrue(calc_low_ok.ok, calc_low_ok.invalid_reason)
+        self.assertAlmostEqual(calc_low_ok.effective_unit_price, 1.5, places=4)
+        # New lower-bound negative: 2.40元/6L -> 0.40元/L (< 0.5) rejected.
+        low = _analysis(
+            category="乳品-常规纯牛奶", brand="伊利", series_or_product="纯牛奶",
+            final_cash_price=2.4, unit_spec_value=6, unit_spec_unit="L",
+            packs_per_item=1, buy_quantity=1, evidence_quotes=["2.4元"],
+        )
+        calc_low, _ = _calc(low, _deal(title="伊利 纯牛奶 6L 2.4元", price_raw="2.4"))
         self.assertFalse(calc_low.ok)
         self.assertEqual(calc_low.invalid_reason, "out_of_range")
+        self.assertEqual(calc_low.out_of_range_side, "below_low")
+        self.assertAlmostEqual(calc_low.computed_unit_price, 0.4, places=4)
         high = _analysis(
             category="乳品-常规纯牛奶", brand="伊利", series_or_product="纯牛奶",
             final_cash_price=240.0, unit_spec_value=250, unit_spec_unit="ml",

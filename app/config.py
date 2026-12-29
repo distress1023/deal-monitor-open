@@ -512,6 +512,163 @@ _CUSTOM_MAX_ITEMS = 50
 _CUSTOM_TEXT_STRIP_RE = re.compile(r"[<>{}`【】]")
 _WS_RE = re.compile(r"\s+")
 
+# v1.1.13: steal radar defaults (fresh copies per RuleSet instance).
+DEFAULT_STEAL_TRIGGER_KEYWORDS: tuple[str, ...] = (
+    "bug", "漏洞", "神价", "大漏", "骨折", "手慢无", "速撸", "速冲",
+    "反薅", "大毛", "拍错", "标错", "破价", "神车",
+)
+DEFAULT_STEAL_NOISE_BLOCKLIST: tuple[str, ...] = (
+    "求购", "求车", "求带", "求问", "问下", "请问", "出个", "收个", "收一张",
+    "有没有", "拼单吗", "开车吗", "互助", "助力", "砍价", "签到", "1分钱",
+    "0.01元", "已黄", "黄了", "结束", "过期", "广告", "抽奖", "开奖",
+)
+_STEAL_BOOL_KEYS = frozenset({
+    "enabled", "webhook_enabled", "broadcast_tg", "broadcast_wecom",
+})
+_STEAL_INT_BOUNDS: dict[str, tuple[int, int, int]] = {
+    "poll_interval_seconds": (60, 3600, 180),
+    "rank_limit": (1, 30, 20),
+    "daily_eval_cap": (0, 1000, 120),
+    "daily_push_cap": (0, 100, 15),
+}
+_STEAL_LIST_KEYS = frozenset({
+    "exclude_keywords", "trigger_keywords", "noise_blocklist",
+})
+_STEAL_WORD_LIST_MAX_ITEMS = 200
+_STEAL_WORD_LIST_MAX_LEN = 80
+KNOWN_STEAL_KEYS = frozenset(
+    _STEAL_BOOL_KEYS | set(_STEAL_INT_BOUNDS) | _STEAL_LIST_KEYS
+)
+
+
+def _default_steal_radar() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "webhook_enabled": True,
+        "poll_interval_seconds": 180,
+        "rank_limit": 20,
+        "daily_eval_cap": 120,
+        "daily_push_cap": 15,
+        "broadcast_tg": False,
+        "broadcast_wecom": False,
+        "exclude_keywords": [],
+        "trigger_keywords": list(DEFAULT_STEAL_TRIGGER_KEYWORDS),
+        "noise_blocklist": list(DEFAULT_STEAL_NOISE_BLOCKLIST),
+    }
+
+
+def _clean_steal_word_list(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        text = _WS_RE.sub(" ", _CUSTOM_NAME_CONTROL_RE.sub(" ", item)).strip()
+        if not text:
+            continue
+        if len(text) > _STEAL_WORD_LIST_MAX_LEN:
+            text = text[:_STEAL_WORD_LIST_MAX_LEN]
+        key = text.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(text)
+        if len(out) >= _STEAL_WORD_LIST_MAX_ITEMS:
+            break
+    return out
+
+
+def _parse_steal_radar(raw: Any) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    """Sanitize steal_radar mapping; never raises in ordinary mode."""
+    radar = _default_steal_radar()
+    warnings: list[str] = []
+    meta: dict[str, Any] = {
+        "mapping_present": False,
+        "non_mapping": False,
+        "present_keys": set(),
+        "unknown_keys": set(),
+    }
+    if raw is None and not isinstance(raw, dict):
+        warnings.append("steal_radar 必须为映射，已使用默认关闭配置")
+        meta["non_mapping"] = True
+        return radar, warnings, meta
+    if not isinstance(raw, dict):
+        warnings.append("steal_radar 必须为映射，已使用默认关闭配置")
+        meta["non_mapping"] = True
+        return radar, warnings, meta
+    meta["mapping_present"] = True
+    for raw_key, value in raw.items():
+        key = str(raw_key).strip()
+        if not isinstance(raw_key, str) or not key:
+            warnings.append("steal_radar 含非法键，已忽略")
+            continue
+        meta["present_keys"].add(key)
+        if key not in KNOWN_STEAL_KEYS:
+            meta["unknown_keys"].add(key)
+            warnings.append(f"steal_radar.{key}: 未知字段，已忽略")
+            continue
+        if key in _STEAL_BOOL_KEYS:
+            if isinstance(value, bool):
+                radar[key] = value
+            else:
+                warnings.append(f"steal_radar.{key}: 需为布尔值，已保留默认")
+            continue
+        if key in _STEAL_INT_BOUNDS:
+            low, high, default = _STEAL_INT_BOUNDS[key]
+            if isinstance(value, bool) or not isinstance(value, int):
+                warnings.append(f"steal_radar.{key}: 需为整数，已保留默认")
+                continue
+            if value < low or value > high:
+                clamped = max(low, min(high, value))
+                warnings.append(f"steal_radar.{key}: 超出范围 [{low}, {high}]，已收敛为 {clamped}")
+                radar[key] = clamped
+            else:
+                radar[key] = value
+            continue
+        if key in _STEAL_LIST_KEYS:
+            if not isinstance(value, (list, tuple)):
+                warnings.append(f"steal_radar.{key}: 需为字符串列表，已保留默认")
+                continue
+            if len(value) > _STEAL_WORD_LIST_MAX_ITEMS:
+                warnings.append(
+                    f"steal_radar.{key}: 超过 {_STEAL_WORD_LIST_MAX_ITEMS} 项，已截断"
+                )
+            kept_raw = value[:_STEAL_WORD_LIST_MAX_ITEMS]
+            if any(
+                not isinstance(entry, str) or not entry.strip()
+                for entry in kept_raw
+            ):
+                warnings.append(f"steal_radar.{key}: 含非法列表项，已忽略")
+            cleaned = _clean_steal_word_list(kept_raw)
+            radar[key] = cleaned
+    return radar, warnings, meta
+
+
+def _validate_steal_radar_types(value: Any) -> None:
+    if not isinstance(value, dict):
+        raise ValueError("关键字段类型错误：steal_radar 需为映射")
+    for raw_key, item in value.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError("名单类型错误：steal_radar 的键需为非空字符串")
+        key = raw_key.strip()
+        if key not in KNOWN_STEAL_KEYS:
+            raise ValueError(f"关键字段错误：steal_radar.{key} 为未知字段")
+        if key in _STEAL_BOOL_KEYS:
+            if not isinstance(item, bool):
+                raise ValueError(f"关键字段类型错误：steal_radar.{key} 需为布尔值")
+        elif key in _STEAL_INT_BOUNDS:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError(f"关键字段类型错误：steal_radar.{key} 需为整数")
+        elif key in _STEAL_LIST_KEYS:
+            if not isinstance(item, list):
+                raise ValueError(f"关键字段类型错误：steal_radar.{key} 需为列表")
+            for idx, entry in enumerate(item):
+                if not isinstance(entry, str) or not entry.strip():
+                    raise ValueError(
+                        f"名单类型错误：steal_radar.{key}[{idx}] 需为非空字符串"
+                    )
+
 
 def _clean_str_list(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple)):
@@ -798,6 +955,8 @@ KNOWN_RULE_KEYS: frozenset[str] = frozenset(
         "dairy_domestic_brands", "dairy_import_brands", "dairy_import_clues",
         "disabled_categories", "category_allowed_brands", "category_blocked_terms",
         "strict_brand_whitelist", "custom_categories",
+        "require_spec_unit_in_gate", "steal_radar", "below_lower_bound_broadcast",
+        "below_lower_bound_daily_public_cap",
     }
 )
 _LIST_RULE_FIELDS = frozenset(
@@ -814,8 +973,14 @@ _STR_LIST_MAP_FIELDS = frozenset(
     {"category_hints", "brand_aliases", "category_allowed_brands", "category_blocked_terms"}
 )
 _JSON_MAP_FIELDS = frozenset({"repurchase_days", "cold_start_baselines"})
-_BOOL_RULE_FIELDS = frozenset({"dairy_import_only", "strict_brand_whitelist"})
-_CRITICAL_KEYS = _LIST_RULE_FIELDS | _STR_LIST_MAP_FIELDS | _JSON_MAP_FIELDS | _BOOL_RULE_FIELDS | {"custom_categories"}
+_BOOL_RULE_FIELDS = frozenset({
+    "dairy_import_only", "strict_brand_whitelist",
+    "require_spec_unit_in_gate", "below_lower_bound_broadcast",
+})
+_CRITICAL_KEYS = (
+    _LIST_RULE_FIELDS | _STR_LIST_MAP_FIELDS | _JSON_MAP_FIELDS
+    | _BOOL_RULE_FIELDS | {"custom_categories", "steal_radar", "below_lower_bound_daily_public_cap"}
+)
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -922,6 +1087,11 @@ def _validate_critical_types(data: dict[str, Any]) -> None:
         elif field_name == "custom_categories":
             if not isinstance(value, dict):
                 raise ValueError("关键字段类型错误：custom_categories 需为映射")
+        elif field_name == "steal_radar":
+            _validate_steal_radar_types(value)
+        elif field_name == "below_lower_bound_daily_public_cap":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("关键字段类型错误：below_lower_bound_daily_public_cap 需为整数")
         elif field_name == "version":
             if not isinstance(value, (str, int, float)):
                 raise ValueError("关键字段类型错误：version")
@@ -968,6 +1138,12 @@ class RuleSet:
     # v1.1.12: registered custom categories (sanitized mapping) + safe parse warnings
     custom_categories: dict[str, dict[str, Any]] = field(default_factory=dict)
     custom_category_warnings: list[str] = field(default_factory=list)
+    # v1.1.13: spec-unit gate, steal radar and below-lower-bound public switch
+    require_spec_unit_in_gate: bool = False
+    steal_radar: dict[str, Any] = field(default_factory=_default_steal_radar)
+    steal_radar_warnings: list[str] = field(default_factory=list)
+    below_lower_bound_broadcast: bool = False
+    below_lower_bound_daily_public_cap: int = 3
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuleSet":
@@ -1001,6 +1177,36 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         "custom_categories": custom_categories,
         "custom_category_warnings": custom_warnings,
     }
+    if "steal_radar" in data:
+        steal_radar, steal_warnings, steal_meta = _parse_steal_radar(data.get("steal_radar"))
+    else:
+        steal_radar, steal_warnings, steal_meta = _default_steal_radar(), [], {
+            "mapping_present": False, "non_mapping": False,
+            "present_keys": set(), "unknown_keys": set(),
+        }
+    raw_spec_gate = data.get("require_spec_unit_in_gate", False)
+    spec_gate = (
+        raw_spec_gate if isinstance(raw_spec_gate, bool)
+        else str(raw_spec_gate or "").strip().lower() in _TRUE_STRINGS
+    )
+    raw_blb_broadcast = data.get("below_lower_bound_broadcast", False)
+    blb_broadcast = (
+        raw_blb_broadcast if isinstance(raw_blb_broadcast, bool)
+        else str(raw_blb_broadcast or "").strip().lower() in _TRUE_STRINGS
+    )
+    raw_blb_cap = data.get("below_lower_bound_daily_public_cap", 3)
+    blb_cap = 3
+    blb_warnings: list[str] = []
+    if "below_lower_bound_daily_public_cap" in data:
+        if isinstance(raw_blb_cap, bool) or not isinstance(raw_blb_cap, int):
+            blb_warnings.append("below_lower_bound_daily_public_cap 非法，已使用默认值 3")
+        else:
+            clamped = max(0, min(100, raw_blb_cap))
+            if clamped != raw_blb_cap:
+                blb_warnings.append(
+                    f"below_lower_bound_daily_public_cap 超出范围 [0, 100]，已收敛为 {clamped}"
+                )
+            blb_cap = clamped
     rules = RuleSet(
         version=str(data.get("version", "2")),
         hard_blacklist=_clean_str_list(data.get("hard_blacklist")),
@@ -1030,6 +1236,11 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         strict_brand_whitelist=strict_whitelist,
         custom_categories=custom_categories,
         custom_category_warnings=custom_warnings,
+        require_spec_unit_in_gate=spec_gate,
+        steal_radar=steal_radar,
+        steal_radar_warnings=[*steal_warnings, *blb_warnings],
+        below_lower_bound_broadcast=blb_broadcast,
+        below_lower_bound_daily_public_cap=blb_cap,
     )
     meta = {
         "present_keys": {str(k) for k in data.keys() if isinstance(k, str)},
@@ -1049,6 +1260,10 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
             for k, fields in (custom_meta.get("field_presence") or {}).items()
         },
         "raw_dairy_import_only_present": "dairy_import_only" in data,
+        "steal_mapping_present": bool(steal_meta.get("mapping_present")),
+        "steal_non_mapping": bool(steal_meta.get("non_mapping")),
+        "steal_present_keys": sorted(str(k) for k in (steal_meta.get("present_keys") or set())),
+        "steal_unknown_keys": sorted(str(k) for k in (steal_meta.get("unknown_keys") or set())),
     }
     return rules, meta
 
@@ -1114,6 +1329,9 @@ def summarize_rules(
         if isinstance(whitelist_map.get(cat), (list, tuple)) and whitelist_map.get(cat)
         and any(str(x).strip() for x in whitelist_map.get(cat) or [])
     )
+    radar = getattr(rules, "steal_radar", {}) or {}
+    if not isinstance(radar, dict):
+        radar = _default_steal_radar()
     warning_list = [str(w) for w in (warnings or []) if str(w).strip()]
     summary_text = (
         f"内置启用 {builtin_enabled}/{len(builtin_set)}，"
@@ -1121,7 +1339,10 @@ def summarize_rules(
         f"严格白名单={'开' if rules.strict_brand_whitelist else '关'}，"
         f"乳品仅进口={'开' if rules.dairy_import_only else '关'}；"
         f"白名单品类 {whitelist_categories}；门禁词 {len(rules.gate_blocklist)}；"
-        f"别名键 {len(rules.brand_aliases)}；警告 {len(warning_list)}"
+        f"别名键 {len(rules.brand_aliases)}；"
+        f"规格门禁={'开' if getattr(rules, 'require_spec_unit_in_gate', False) else '关'}；"
+        f"大漏雷达={'开' if radar.get('enabled') else '关'}；"
+        f"警告 {len(warning_list)}"
     )
     out: dict[str, Any] = {
         "ok": True,
@@ -1136,6 +1357,17 @@ def summarize_rules(
         "whitelist_categories": whitelist_categories,
         "gate_words": len(rules.gate_blocklist),
         "alias_keys": len(rules.brand_aliases),
+        "require_spec_unit_in_gate": bool(getattr(rules, "require_spec_unit_in_gate", False)),
+        "require_spec_unit": bool(getattr(rules, "require_spec_unit_in_gate", False)),
+        "steal_radar_enabled": bool(radar.get("enabled", False)),
+        "steal_radar_webhook_enabled": bool(radar.get("webhook_enabled", True)),
+        "steal_radar_broadcast_tg": bool(radar.get("broadcast_tg", False)),
+        "steal_radar_broadcast_wecom": bool(radar.get("broadcast_wecom", False)),
+        "below_lower_bound_broadcast": bool(getattr(rules, "below_lower_bound_broadcast", False)),
+        "below_lower_bound_daily_public_cap": int(
+            getattr(rules, "below_lower_bound_daily_public_cap", 3) or 0
+        ),
+        "steal_radar_warnings_total": len(getattr(rules, "steal_radar_warnings", []) or []),
         "warnings_total": len(warning_list),
         "warnings": warning_list,
         "summary": summary_text,

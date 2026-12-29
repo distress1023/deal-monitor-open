@@ -13,7 +13,9 @@ from typing import Any, Protocol
 from app.benchmark import BenchmarkSnapshot
 from app.calculator import PROCESSED_MEAT_RISK_FLAG, CalcResult
 from app.db import (
+    cancel_below_lower_bound_public_tasks,
     cancel_removed_broadcasts,
+    cancel_steal_tasks,
     cancel_wecom_notification,
     claim_due_notification,
     connect,
@@ -35,6 +37,7 @@ from app.wecom import (
     WECOM_PRODUCT_QUEUE_KINDS,
     WECOM_QUEUE_KINDS,
     WECOM_RETRY_DELAYS,
+    WECOM_STEAL_KIND,
     WECOM_WATCH_KIND,
     intersect_recipients,
     parse_wecom_queue_meta,
@@ -655,8 +658,11 @@ class NotificationDispatcher:
         wecom_config: Any = None,
         settings: Any = None,
         max_wecom_per_tick: int = 5,
+        rules_getter: Any = None,
     ) -> None:
         self.db_path = db_path
+        self._rules_getter = rules_getter
+        self._steal_liveness_cache: dict[str, tuple[int, str]] = {}
         self.sender = sender
         self.retry_delays = tuple(int(d) for d in retry_delays) or QUEUE_RETRY_DELAYS
         self.poll_interval = float(poll_interval)
@@ -703,6 +709,306 @@ class NotificationDispatcher:
         if cfg is not None and hasattr(cfg, "watch_broadcast_enabled"):
             return bool(self.watch_broadcast_enabled and getattr(cfg, "watch_broadcast_enabled"))
         return bool(self.watch_broadcast_enabled)
+
+    def _latest_rules(self) -> Any:
+        getter = self._rules_getter
+        if getter is None:
+            return None
+        try:
+            return getter() if callable(getter) else getter
+        except Exception:
+            logger.debug("读取最新规则失败（发送前复核跳过本次规则检查）", exc_info=True)
+            return None
+
+    @staticmethod
+    def _steal_kind(item: Any) -> str:
+        kind = str((item or {}).get("kind") or "").strip().lower() if isinstance(item, dict) else ""
+        return kind if kind in {"steal_alert", "broadcast:steal_alert", WECOM_STEAL_KIND} else ""
+
+    @staticmethod
+    def _parse_steal_meta(item: dict[str, Any]) -> dict[str, Any] | None:
+        raw = item.get("source")
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _dynamic_block_hit(self, text: str) -> str:
+        hay = str(text or "").casefold()
+        if not hay.strip():
+            return ""
+        try:
+            with closing(connect(self.db_path)) as conn:
+                rows = conn.execute(
+                    "SELECT keyword FROM dynamic_blocklist ORDER BY created_at ASC, keyword ASC"
+                ).fetchall()
+        except Exception:
+            return ""
+        for row in rows:
+            kw = str(row["keyword"] or "").strip()
+            if kw and kw.casefold() in hay:
+                return kw
+        return ""
+
+    def _steal_sync_invalid(self, item: dict[str, Any], rules: Any, current: int) -> str | None:
+        kind = self._steal_kind(item)
+        if not kind:
+            return None
+        if rules is not None:
+            radar = getattr(rules, "steal_radar", None)
+            radar = radar if isinstance(radar, dict) else {}
+            if not bool(radar.get("enabled", False)):
+                return "steal_radar_disabled"
+            if kind == "broadcast:steal_alert" and not bool(radar.get("broadcast_tg", False)):
+                return "steal_broadcast_disabled"
+            if kind == WECOM_STEAL_KIND and not bool(radar.get("broadcast_wecom", False)):
+                return "steal_broadcast_disabled"
+        # Target checks: owner change (private) / configured broadcast targets.
+        chat_id = _safe_int(item.get("chat_id"))
+        if kind == "steal_alert" and self.owner_chat_id is not None:
+            try:
+                if chat_id is None or int(chat_id) != int(self.owner_chat_id):
+                    return "steal_target_changed"
+            except (TypeError, ValueError):
+                return "steal_target_changed"
+        if kind == "broadcast:steal_alert" and self.broadcast_chat_ids is not None:
+            try:
+                allowed_targets = {int(x) for x in self.broadcast_chat_ids}
+            except (TypeError, ValueError):
+                allowed_targets = set()
+            if chat_id is None or int(chat_id) not in allowed_targets:
+                return "broadcast_target_removed"
+        meta = self._parse_steal_meta(item)
+        if meta is None:
+            return "steal_invalid_payload"
+        try:
+            expires_at = int(item.get("expires_at") or 0)
+            created_at = int(item.get("created_at") or 0)
+        except (TypeError, ValueError):
+            expires_at = 0
+            created_at = 0
+        if created_at > 0 and expires_at > created_at + 7200:
+            return "steal_expired"
+        deadline = meta.get("deadline")
+        try:
+            if deadline is not None:
+                deadline_i = int(deadline)
+                if deadline_i > 0:
+                    expires_at = min(expires_at, deadline_i) if expires_at > 0 else deadline_i
+        except (TypeError, ValueError):
+            pass
+        if expires_at > 0 and int(current) >= expires_at:
+            return "steal_expired"
+        # Source/buy URL safety + metadata structure recheck (reject unsafe/private/redirect).
+        try:
+            from app.media_fetcher import validate_buy_url
+            from app.wecom import validate_wecom_url
+            from app.steal_radar import trusted_source_url
+
+            src_meta = trusted_source_url(meta.get("url"))
+            if src_meta is None:
+                return "steal_invalid_payload"
+            buy_url = meta.get("buy_url")
+            if buy_url:
+                clean_buy = validate_wecom_url(str(buy_url))
+                if not clean_buy or not validate_buy_url(clean_buy):
+                    return "steal_invalid_payload"
+                if any(
+                    key in str(buy_url).lower()
+                    for key in ("redirect", "redirect_uri", "url=", "target=", "goto=", "token=", "secret=", "password=")
+                ):
+                    return "steal_invalid_payload"
+            if kind != WECOM_STEAL_KIND:
+                raw_markup = item.get("reply_markup_json")
+                markup = None
+                if isinstance(raw_markup, str) and raw_markup:
+                    try:
+                        markup = json.loads(raw_markup)
+                    except (TypeError, ValueError):
+                        markup = None
+                elif isinstance(raw_markup, dict):
+                    markup = raw_markup
+                if not isinstance(markup, dict):
+                    return "steal_invalid_payload"
+                rows = markup.get("inline_keyboard")
+                if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list):
+                    return "steal_invalid_payload"
+                buttons = rows[0]
+                if not (1 <= len(buttons) <= 2):
+                    return "steal_invalid_payload"
+                for btn in buttons:
+                    if not isinstance(btn, dict):
+                        return "steal_invalid_payload"
+                    if "callback_data" in btn or "switch_inline_query" in btn or "login_url" in btn:
+                        return "steal_invalid_payload"
+                    if not isinstance(btn.get("text"), str) or not btn.get("text", "").strip():
+                        return "steal_invalid_payload"
+                    b_url = validate_wecom_url(btn.get("url"))
+                    if not b_url:
+                        return "steal_invalid_payload"
+        except Exception:
+            return "steal_invalid_payload"
+        check_text = str(meta.get("check_text") or "")
+        if not check_text:
+            check_text = f"{meta.get('title') or ''}\n{meta.get('snippet') or ''}"
+        if rules is not None:
+            radar = getattr(rules, "steal_radar", None)
+            if isinstance(radar, dict):
+                low = check_text.casefold()
+                for kw in radar.get("exclude_keywords") or []:
+                    text = str(kw or "").strip()
+                    if text and text.casefold() in low:
+                        return "steal_excluded_keyword"
+        if self._dynamic_block_hit(check_text):
+            return "steal_dynamic_block"
+        return None
+
+    async def _steal_liveness_state(
+        self, item: dict[str, Any], current: int, *, force_refresh: bool = True
+    ) -> str:
+        meta = self._parse_steal_meta(item)
+        if not isinstance(meta, dict):
+            return "tech_error"
+        article_id = str(meta.get("article_id") or "").strip()
+        if not article_id:
+            # Trusted non-xianbao source: freshness/TTL enforced by queue expiry.
+            return "alive"
+        if not article_id.isascii() or not article_id.isdigit():
+            return "tech_error"
+        cached = self._steal_liveness_cache.get(article_id)
+        if cached is not None:
+            ts, cached_state = cached
+            if int(ts) <= int(current) and int(current) - int(ts) <= 15:
+                return cached_state
+        client = self.xianbao_public
+        if client is None:
+            return "tech_error"
+        state = "tech_error"
+        try:
+            classified_fn = getattr(client, "status_summary_classified", None)
+            if callable(classified_fn):
+                try:
+                    res = await classified_fn(
+                        [article_id], background=False, force_refresh=force_refresh
+                    )
+                except TypeError:
+                    res = await classified_fn([article_id])
+                entry = (res or {}).get(article_id) if isinstance(res, dict) else None
+                state = str((entry or {}).get("state") or "tech_error")
+            else:
+                fn = getattr(client, "status_summary", None)
+                if not callable(fn):
+                    return "tech_error"
+                try:
+                    res = await fn(
+                        [article_id], background=False, force_refresh=force_refresh
+                    )
+                except TypeError:
+                    res = await fn([article_id], background=False)
+                summary = (res or {}).get(article_id) if isinstance(res, dict) else None
+                state = self._classify_liveness_summary(article_id, summary)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            state = "tech_error"
+        if state not in {"dead", "alive", "no_votes_fresh", "tech_error"}:
+            state = "tech_error"
+        # Also verify article detail body/404 when the client supports it: a live
+        # consensus summary must never override an explicit 已黄/结束 body or 404.
+        if state != "dead":
+            fetch_article = getattr(client, "fetch_article", None)
+            if callable(fetch_article):
+                try:
+                    try:
+                        detail = await fetch_article(article_id, background=False)
+                    except TypeError:
+                        detail = await fetch_article(article_id)
+                    if detail is None:
+                        state = "tech_error"
+                    elif isinstance(detail, dict):
+                        from app.steal_radar import text_indicates_dead
+
+                        body = " ".join(
+                            str(detail.get(k) or "")
+                            for k in ("title", "published_text", "summary", "content")
+                        )
+                        if text_indicates_dead(body):
+                            state = "dead"
+                    else:
+                        state = "tech_error"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    exc_kind = str(getattr(exc, "kind", "") or "")
+                    status_code = getattr(exc, "status", None)
+                    if exc_kind == "not_found" or status_code == 404:
+                        state = "dead"
+                    else:
+                        state = "tech_error"
+        self._steal_liveness_cache[article_id] = (int(current), state)
+        if len(self._steal_liveness_cache) > 256:
+            oldest = min(self._steal_liveness_cache, key=lambda k: self._steal_liveness_cache[k][0])
+            self._steal_liveness_cache.pop(oldest, None)
+        return state
+
+    @staticmethod
+    def _classify_liveness_summary(article_id: str, summary: Any) -> str:
+        if not isinstance(summary, dict):
+            return "tech_error"
+        try:
+            total = int(summary.get("total") or 0)
+            raw_total = int(summary.get("raw_total", total) or 0)
+            result = int(summary.get("result") or 0)
+            burst = int(summary.get("burst") or 0)
+            dead = int(summary.get("dead") or 0)
+            alive = int(summary.get("alive") or 0)
+        except (TypeError, ValueError):
+            return "tech_error"
+        if (
+            is_invalid_consensus(summary)
+            or (total > 0 and result in (2, 3) and burst != 1)
+            or (dead >= 2 and dead > alive)
+        ):
+            return "dead"
+        if result == 1:
+            return "alive"
+        if (total == 0 and raw_total == 0) or result == 0:
+            return "no_votes_fresh"
+        return "tech_error"
+
+    def _cleanup_rule_based_tasks(self, current: int) -> int:
+        rules = self._latest_rules()
+        if rules is None:
+            return 0
+        cancelled = 0
+        try:
+            radar = getattr(rules, "steal_radar", None)
+            radar = radar if isinstance(radar, dict) else {}
+            if not bool(radar.get("enabled", False)):
+                cancelled += cancel_steal_tasks(
+                    self.db_path, reason="steal_radar_disabled", channel="all"
+                )
+            else:
+                if not bool(radar.get("broadcast_tg", False)):
+                    cancelled += cancel_steal_tasks(
+                        self.db_path, reason="steal_broadcast_disabled", channel="broadcast"
+                    )
+                if not bool(radar.get("broadcast_wecom", False)):
+                    cancelled += cancel_steal_tasks(
+                        self.db_path, reason="steal_broadcast_disabled", channel="wecom"
+                    )
+            if not bool(getattr(rules, "below_lower_bound_broadcast", False)):
+                cancelled += cancel_below_lower_bound_public_tasks(
+                    self.db_path, reason="below_lower_bound_public_disabled"
+                )
+        except Exception:
+            logger.debug("按最新规则清理雷达/异常卡公开任务失败", exc_info=True)
+        return cancelled
 
     def _queue_xianbao_article_id(self, item: dict[str, Any]) -> str | None:
         """Trusted xianbao site article ID only: stored field, snapshot, or xianbao links."""
@@ -846,7 +1152,7 @@ class NotificationDispatcher:
         with closing(connect(self.db_path)) as conn:
             rows = conn.execute(
                 """
-                SELECT id, status, kind, reply_markup_json
+                SELECT id, status, kind, reply_markup_json, card_id
                 FROM notify_queue
                 WHERE kind LIKE 'wecom:%' AND status IN ('pending', 'sending')
                 """
@@ -867,6 +1173,9 @@ class NotificationDispatcher:
                 getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
             )
             current_users = tuple(getattr(cfg, "wecom_to_users", ()) or ())
+        rules = self._latest_rules()
+        radar = getattr(rules, "steal_radar", None) if rules is not None else None
+        radar = radar if isinstance(radar, dict) else None
         cancelled = 0
         for row in rows:
             rid = int(row["id"])
@@ -878,6 +1187,22 @@ class NotificationDispatcher:
                 reason = "wecom_unknown_kind"
             elif kind == WECOM_WATCH_KIND and not self._wecom_watch_enabled():
                 reason = "watch_broadcast_disabled"
+            elif kind == WECOM_STEAL_KIND and radar is not None and (
+                not bool(radar.get("enabled", False))
+                or not bool(radar.get("broadcast_wecom", False))
+            ):
+                reason = (
+                    "steal_radar_disabled"
+                    if not bool(radar.get("enabled", False))
+                    else "steal_broadcast_disabled"
+                )
+            elif (
+                kind == "wecom:spec_warning"
+                and rules is not None
+                and not bool(getattr(rules, "below_lower_bound_broadcast", False))
+                and self._is_blb_card_id(row["card_id"])
+            ):
+                reason = "below_lower_bound_public_disabled"
             else:
                 meta = parse_wecom_queue_meta(row["reply_markup_json"])
                 if meta is None:
@@ -947,6 +1272,14 @@ class NotificationDispatcher:
             invalid = self._watch_queue_invalid(item)
             if invalid:
                 return invalid
+        if kind == WECOM_STEAL_KIND:
+            invalid = self._steal_sync_invalid(item, self._latest_rules(), current)
+            if invalid:
+                return self._safe_wecom_reason(invalid, "steal_liveness_unavailable")
+        if kind in ("broadcast:spec_warning", "wecom:spec_warning") and self._blb_public_disabled(
+            item, self._latest_rules()
+        ):
+            return "below_lower_bound_public_disabled"
         meta = parse_wecom_queue_meta(item.get("reply_markup_json"))
         if meta is None:
             return "wecom_invalid_payload"
@@ -958,6 +1291,28 @@ class NotificationDispatcher:
         if not self._wecom_recipient_list(meta):
             return "wecom_recipients_removed"
         return None
+
+    def _is_blb_card_id(self, card_id: Any) -> bool:
+        if not card_id:
+            return False
+        try:
+            snapshot = get_card_snapshot(self.db_path, str(card_id))
+        except Exception:
+            snapshot = None
+        if not snapshot:
+            return False
+        return (
+            str(snapshot.get("card_kind") or "").strip().lower() == "below_lower_bound"
+            or str(snapshot.get("tier") or "").strip().lower() == "below_lower_bound"
+        )
+
+    def _blb_public_disabled(self, item: dict[str, Any], rules: Any) -> bool:
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in ("broadcast:spec_warning", "wecom:spec_warning"):
+            return False
+        if rules is None or bool(getattr(rules, "below_lower_bound_broadcast", False)):
+            return False
+        return self._is_blb_card_id(item.get("card_id"))
 
     def _safe_wecom_reason(self, reason: Any, fallback: str) -> str:
         text = str(reason or "").strip()
@@ -1011,6 +1366,29 @@ class NotificationDispatcher:
                 mark_notification_expired(self.db_path, item_id, "expired")
                 actions.append(f"expired:{item_id}")
                 continue
+            latest_rules = self._latest_rules()
+            if self._steal_kind(item):
+                invalid_reason = self._steal_sync_invalid(item, latest_rules, current)
+                if invalid_reason:
+                    mark_notification_failed(self.db_path, item_id, "cancelled", invalid_reason)
+                    actions.append(f"cancelled:{item_id}")
+                    logger.info("雷达任务复核未通过（队列 #%s，%s），已取消发送", item_id, invalid_reason)
+                    continue
+                try:
+                    meta_check = self._parse_steal_meta(item) or {}
+                    deadline_i = int(meta_check.get("deadline") or 0)
+                    if deadline_i > 0 and int(current) >= deadline_i:
+                        mark_notification_failed(self.db_path, item_id, "cancelled", "steal_expired")
+                        actions.append(f"cancelled:{item_id}")
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if self._blb_public_disabled(item, latest_rules):
+                mark_notification_failed(
+                    self.db_path, item_id, "cancelled", "below_lower_bound_public_disabled"
+                )
+                actions.append(f"cancelled:{item_id}")
+                continue
             if kind in {"watch_alert", "broadcast:watch_alert"}:
                 invalid_reason = self._watch_queue_invalid(item)
                 if invalid_reason:
@@ -1022,6 +1400,34 @@ class NotificationDispatcher:
                     mark_notification_invalid(self.db_path, item_id)
                     actions.append(f"expired_invalid:{item_id}")
                     logger.info("关注提醒（队列 #%s）社区共识已失效/售罄，已放弃发送", item_id)
+                    continue
+            elif self._steal_kind(item):
+                state = await self._steal_liveness_state(item, current, force_refresh=True)
+                if state == "dead":
+                    mark_notification_failed(self.db_path, item_id, "cancelled", "steal_dead")
+                    actions.append(f"cancelled:{item_id}")
+                    logger.info("雷达任务（队列 #%s）发前强制验活为失效，已取消", item_id)
+                    continue
+                if state == "tech_error":
+                    retry_count = int(item["retry_count"] or 0) + 1
+                    delay = self._delay_for(retry_count)
+                    if current + delay >= int(item["expires_at"]):
+                        mark_notification_expired(
+                            self.db_path, item_id, "steal_liveness_unavailable"
+                        )
+                        actions.append(f"expired:{item_id}")
+                    else:
+                        mark_notification_retry(
+                            self.db_path, item_id, retry_count, current + delay,
+                            last_error="steal_liveness_unavailable",
+                        )
+                        actions.append(f"retry:{item_id}:{delay}")
+                    continue
+                # Re-check latest rules/keywords after liveness before the actual send.
+                invalid_after = self._steal_sync_invalid(item, self._latest_rules(), current)
+                if invalid_after:
+                    mark_notification_failed(self.db_path, item_id, "cancelled", invalid_after)
+                    actions.append(f"cancelled:{item_id}")
                     continue
             elif await self._abandon_if_delayed_invalid(item, current):
                 mark_notification_invalid(self.db_path, item_id)
@@ -1074,7 +1480,12 @@ class NotificationDispatcher:
                 if confirmed:
                     if self.heartbeat is not None and not is_broadcast_queue_item(item):
                         try:
-                            self.heartbeat.note_product_delivered(current)
+                            if kind == "steal_alert":
+                                # Radar alert success only notes notify success, never
+                                # advances last_product_delivered_ts.
+                                self.heartbeat.note_notify_success(current)
+                            else:
+                                self.heartbeat.note_product_delivered(current)
                         except Exception:  # pragma: no cover - defensive
                             logger.debug("更新最近商品送达时间失败", exc_info=True)
                     actions.append(f"sent:{item_id}")
@@ -1174,6 +1585,20 @@ class NotificationDispatcher:
                 _strict_terminal("expired", "wecom_expired")
                 actions.append(f"wecom_expired:{item_id}")
                 continue
+            latest_rules = self._latest_rules()
+            if kind == WECOM_STEAL_KIND:
+                steal_invalid = self._steal_sync_invalid(item, latest_rules, current)
+                invalid_reason = self._safe_wecom_reason(
+                    steal_invalid, "steal_liveness_unavailable"
+                )
+                if steal_invalid:
+                    _strict_terminal("cancelled", invalid_reason)
+                    actions.append(f"wecom_cancelled:{item_id}")
+                    continue
+            if self._blb_public_disabled(item, latest_rules):
+                _strict_terminal("cancelled", "below_lower_bound_public_disabled")
+                actions.append(f"wecom_cancelled:{item_id}")
+                continue
             if kind == WECOM_WATCH_KIND and not self._wecom_watch_enabled():
                 _strict_terminal("cancelled", "watch_broadcast_disabled")
                 actions.append(f"wecom_cancelled:{item_id}")
@@ -1190,6 +1615,38 @@ class NotificationDispatcher:
                     _strict_terminal("expired_invalid", "wecom_consensus_invalid")
                     actions.append(f"wecom_expired_invalid:{item_id}")
                     logger.info("WeCom 关注提醒（队列 #%s）社区共识已失效，已放弃发送", item_id)
+                    continue
+            elif kind == WECOM_STEAL_KIND:
+                state = await self._steal_liveness_state(item, current, force_refresh=True)
+                if state == "dead":
+                    _strict_terminal("cancelled", "steal_dead")
+                    actions.append(f"wecom_cancelled:{item_id}")
+                    continue
+                if state == "tech_error":
+                    new_retry = int(item.get("retry_count") or 0) + 1
+                    delay = self._wecom_delay_for(new_retry)
+                    if current + delay >= int(item["expires_at"]):
+                        _strict_terminal("expired", "steal_liveness_unavailable")
+                        actions.append(f"wecom_expired:{item_id}")
+                    else:
+                        updated = mark_wecom_notification_retry(
+                            self.db_path, item_id, new_retry, current + delay,
+                            expected_version=expected_version,
+                            expected_claimed_at=expected_claimed_at,
+                            last_error="steal_liveness_unavailable",
+                        )
+                        if updated:
+                            actions.append(f"wecom_retry:{item_id}:{delay}")
+                        else:
+                            actions.append(f"wecom_unconfirmed:{item_id}")
+                    continue
+                after_rule = self._steal_sync_invalid(item, self._latest_rules(), current)
+                if after_rule:
+                    _strict_terminal(
+                        "cancelled",
+                        self._safe_wecom_reason(after_rule, "steal_liveness_unavailable"),
+                    )
+                    actions.append(f"wecom_cancelled:{item_id}")
                     continue
             elif await self._abandon_if_delayed_invalid(item, current):
                 _strict_terminal("expired_invalid", "wecom_consensus_invalid")
@@ -1222,9 +1679,32 @@ class NotificationDispatcher:
                 actions.append(f"wecom_cancelled:{item_id}")
                 continue
 
-            pre_post = lambda: self._wecom_pre_post_reason(
-                item, expected_version, expected_claimed_at, current
-            )
+            async def pre_post() -> str | None:
+                now_pre = int(time.time())
+                reason_pre = self._wecom_pre_post_reason(
+                    item, expected_version, expected_claimed_at, now_pre
+                )
+                if reason_pre:
+                    return reason_pre
+                rules_pre = self._latest_rules()
+                if self._blb_public_disabled(item, rules_pre):
+                    return "below_lower_bound_public_disabled"
+                if kind == WECOM_STEAL_KIND:
+                    invalid_pre = self._steal_sync_invalid(item, rules_pre, now_pre)
+                    if invalid_pre:
+                        return self._safe_wecom_reason(invalid_pre, "steal_liveness_unavailable")
+                    state_pre = await self._steal_liveness_state(
+                        item, now_pre, force_refresh=True
+                    )
+                    if state_pre == "dead":
+                        return "steal_dead"
+                    if state_pre == "tech_error":
+                        return "steal_liveness_unavailable"
+                    invalid_late = self._steal_sync_invalid(item, self._latest_rules(), now_pre)
+                    if invalid_late:
+                        return self._safe_wecom_reason(invalid_late, "steal_liveness_unavailable")
+                return None
+
             try:
                 result = await self.wecom_client.send_card(
                     meta, recipients=active, pre_post_check=pre_post
@@ -1256,6 +1736,11 @@ class NotificationDispatcher:
                     note=note,
                 )
                 if confirmed:
+                    if kind == WECOM_STEAL_KIND and self.heartbeat is not None:
+                        try:
+                            self.heartbeat.note_notify_success(current)
+                        except Exception:
+                            pass
                     actions.append(f"wecom_sent:{item_id}")
                     logger.info(
                         "WeCom 队列 #%s 已被接口受理（accepted=%d total=%d）",
@@ -1335,6 +1820,9 @@ class NotificationDispatcher:
             )
             if cancelled:
                 actions.append(f"cancelled:{cancelled}")
+        rule_cancelled = self._cleanup_rule_based_tasks(current)
+        if rule_cancelled:
+            actions.append(f"cancelled:{rule_cancelled}")
         wecom_cancelled = self.cleanup_wecom_pending(current)
         if wecom_cancelled:
             actions.append(f"wecom_cancelled:{wecom_cancelled}")
@@ -1355,6 +1843,7 @@ class NotificationDispatcher:
                         current,
                         watch_broadcast_enabled=self.watch_broadcast_enabled,
                     )
+                self._cleanup_rule_based_tasks(current)
                 await self._process_tg_due(current)
             except asyncio.CancelledError:
                 raise
@@ -1370,6 +1859,7 @@ class NotificationDispatcher:
         while True:
             try:
                 current = int(time.time())
+                self._cleanup_rule_based_tasks(current)
                 self.cleanup_wecom_pending(current)
                 if self.wecom_client is not None and self.wecom_settings is not None:
                     await self._process_wecom_due(current)

@@ -6,7 +6,9 @@ the event update. Delivery cooldown is written only when the dispatcher confirms
 """
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -41,6 +43,8 @@ from app.cards import (
     build_card_snapshot_data,
     build_item_match_key,
     build_personal_compare,
+    build_reply_markup,
+    render_card_caption,
 )
 from app.db import (
     DECISION_ANALYZED,
@@ -120,6 +124,7 @@ class NotificationPayload:
     dedup_key: str | None = None
     unit_price: float | None = None
     snapshot_data: dict[str, Any] | None = None  # Phase 3.1 immutable card snapshot payload
+    below_lower_bound: bool = False
 
 
 @dataclass
@@ -279,6 +284,106 @@ def _cold_benchmark() -> BenchmarkSnapshot:
     return BenchmarkSnapshot(
         local_days=0, local_count=0, local_min_unit=None, local_avg_unit=None, cold_start=True
     )
+
+
+def _prepare_below_lower_bound_alert(
+    db_path: str,
+    *,
+    deal: RawDeal,
+    analysis: LLMAnalysis,
+    calc: CalcResult,
+    now: int,
+    dry_run: bool,
+    chat_id: int | None,
+    region_blocked: bool,
+    region_province: str,
+    region_city: str,
+    region_hard_filter: bool,
+) -> tuple[NotificationPayload | None, str]:
+    """Build the private below-lower-bound warning; never ledger/memory/purchase."""
+    if calc.out_of_range_side != "below_low":
+        return None, ""
+    computed = calc.computed_unit_price
+    if not (
+        isinstance(computed, (int, float))
+        and math.isfinite(float(computed))
+        and float(computed) > 0
+    ):
+        return None, ";below_lower_bound_not_queued:non_finite_price"
+    if not calc.brand or not calc.series_or_product or not calc.standard_unit_label:
+        return None, ";below_lower_bound_not_queued:missing_identity"
+    if dry_run:
+        return None, ";below_lower_bound_not_queued:dry_run"
+    if chat_id is None:
+        return None, ";below_lower_bound_not_queued:no_tg"
+    if region_blocked:
+        return None, ";below_lower_bound_not_queued:region_hard_blocked"
+    mode = "normal"
+    try:
+        state = get_effective_category_state(db_path, calc.category, now)
+        if state is not None:
+            mode = str(state.get("stock_mode") or "normal").lower()
+    except Exception:
+        mode = "normal"
+    if mode == "muted":
+        return None, ";below_lower_bound_not_queued:category_muted"
+    try:
+        match_key = build_item_match_key(analysis, calc, deal)
+        if is_item_muted(db_path, match_key, now):
+            return None, ";below_lower_bound_not_queued:item_muted"
+    except Exception:
+        pass
+    warn_key = spec_warning_key(calc, deal)
+    try:
+        if not check_deal_cooldown(db_path, warn_key, 0.0, now):
+            return None, ";below_lower_bound_not_queued:cooldown"
+    except Exception:
+        pass
+    snapshot = build_card_snapshot_data(
+        card_id="",
+        event_id=None,
+        chat_id=int(chat_id),
+        deal=deal,
+        analysis=analysis,
+        calc=calc,
+        tier="below_lower_bound",
+        card_kind="below_lower_bound",
+        price_history_id=None,
+        personal_compare=None,
+        memory_compare=None,
+        now=now,
+        region_province=region_province,
+        region_city=region_city,
+        region_hard_filter=region_hard_filter,
+    )
+    snapshot["partial_unit_price"] = float(computed)
+    snapshot["standard_unit_label"] = str(calc.standard_unit_label or "")
+    snapshot["partial_unit_suffix"] = str(
+        calc.standard_unit_suffix or calc.partial_unit_suffix or ""
+    )
+    snapshot["partial_spec_text"] = str(calc.spec_text or calc.partial_spec_text or "")
+    if not snapshot.get("spec_summary"):
+        snapshot["spec_summary"] = snapshot["partial_spec_text"]
+    snapshot["can_oneclick_buy"] = 0
+    snapshot["price_history_id"] = None
+    snapshot["tier"] = "below_lower_bound"
+    snapshot["card_kind"] = "below_lower_bound"
+    snapshot["order_total_known"] = 0
+    # Never expose a direct-purchase action/link on below-lower-bound warnings.
+    snapshot["buy_url"] = None
+    html_text = render_card_caption(snapshot, how_open=True)
+    markup = build_reply_markup(snapshot, how_open=True, is_photo=False)
+    payload = NotificationPayload(
+        chat_id=int(chat_id),
+        html_text=html_text,
+        reply_markup_json=json.dumps(markup, ensure_ascii=False) if markup else None,
+        kind="spec_warning",
+        dedup_key=warn_key,
+        unit_price=None,
+        snapshot_data=snapshot,
+        below_lower_bound=True,
+    )
+    return payload, ""
 
 
 def _build_deal_notification(
@@ -524,7 +629,16 @@ async def evaluate_analysis(
     # Independent same-product price memory (never writes price_history / reports).
     # persist=False is a pure evaluation (read-only preview) used before the final
     # reprice version is chosen; only the selected final version writes once.
-    if persist:
+    # v1.1.13 isolation: invalid/out-of-range/quantity-conflict quotes never touch
+    # price memory or trigger a stale-memory price-drop push.
+    _calc_detail = str(getattr(calc, "detail", "") or "")
+    _memory_blocked = (
+        calc.invalid_reason in {"non_import", "out_of_range", "quantity_conflict"}
+        or (calc.invalid_reason == "missing_spec" and _calc_detail.startswith("roll_paper_"))
+    )
+    if _memory_blocked:
+        memory_compare = None
+    elif persist:
         memory_compare = _record_memory_compare(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id,
             custom_categories=resolved_custom,
@@ -557,6 +671,31 @@ async def evaluate_analysis(
                 calc=calc,
                 classification=classification,
                 notification=notification,
+                **meta,
+            )
+        # v1.1.13 below-lower-bound anomaly warning (finite positive quote strictly below
+        # safety floor): isolated from price memory/ledger; private alert independent of
+        # public broadcast setting.
+        blb_notification, blb_reason = _prepare_below_lower_bound_alert(
+            db_path,
+            deal=deal,
+            analysis=analysis,
+            calc=calc,
+            now=now,
+            dry_run=dry_run,
+            chat_id=chat_id,
+            region_blocked=region_blocked,
+            region_province=region_province,
+            region_city=region_city,
+            region_hard_filter=region_hard_filter,
+        )
+        if blb_notification is not None or blb_reason:
+            reason += blb_reason
+            return AnalysisOutcome(
+                decision=DECISION_DROPPED_UNPRICEABLE,
+                reason=reason,
+                calc=calc,
+                notification=blb_notification,
                 **meta,
             )
         # Low-noise "⚠️ 规格不全" hint: ONLY head brand + strong signal, never claims new low,

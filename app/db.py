@@ -31,7 +31,10 @@ WECOM_PRODUCT_QUEUE_KINDS = frozenset(
     {"wecom:hot", "wecom:normal", "wecom:price_drop", "wecom:spec_warning"}
 )
 WECOM_WATCH_QUEUE_KIND = "wecom:watch_alert"
-WECOM_QUEUE_KINDS = frozenset(WECOM_PRODUCT_QUEUE_KINDS | {WECOM_WATCH_QUEUE_KIND})
+WECOM_STEAL_QUEUE_KIND = "wecom:steal_alert"
+WECOM_QUEUE_KINDS = frozenset(
+    WECOM_PRODUCT_QUEUE_KINDS | {WECOM_WATCH_QUEUE_KIND, WECOM_STEAL_QUEUE_KIND}
+)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS price_history (
@@ -1106,6 +1109,47 @@ def find_dynamic_block_keyword(db_path: str | Path, title: str, summary: str) ->
 # ---------------------------------------------------------------------------
 # LLM daily usage / circuit breaker
 # ---------------------------------------------------------------------------
+def _reserve_llm_call_conn(
+    conn: sqlite3.Connection,
+    day: str,
+    cap: int,
+    timestamp: int,
+    *,
+    mark_global_notified: bool = True,
+) -> tuple[bool, int, int, bool]:
+    """Connection-scoped quota reserve used by both public API and atomic radar quota.
+
+    Caller owns the transaction; never opens a second connection. When
+    ``mark_global_notified`` is false (radar combined quota), local exhaustion never
+    mutates the global one-time ``llm_usage.notified`` flag.
+    """
+    cap = int(cap)
+    row = conn.execute("SELECT calls, notified FROM llm_usage WHERE day = ?", (day,)).fetchone()
+    calls = int(row["calls"]) if row is not None else 0
+    notified = int(row["notified"]) if row is not None else 0
+    if calls >= cap:
+        first_hit = False
+        if mark_global_notified and not notified:
+            conn.execute(
+                """
+                INSERT INTO llm_usage (day, calls, notified, updated_at) VALUES (?, ?, 1, ?)
+                ON CONFLICT(day) DO UPDATE SET notified = 1, updated_at = excluded.updated_at
+                """,
+                (day, calls, int(timestamp)),
+            )
+            first_hit = True
+        return False, calls, cap, first_hit
+    calls += 1
+    conn.execute(
+        """
+        INSERT INTO llm_usage (day, calls, notified, updated_at) VALUES (?, ?, 0, ?)
+        ON CONFLICT(day) DO UPDATE SET calls = excluded.calls, updated_at = excluded.updated_at
+        """,
+        (day, calls, int(timestamp)),
+    )
+    return True, calls, cap, False
+
+
 def reserve_llm_call(
     db_path: str | Path, day: str, cap: int, now: int | None = None
 ) -> tuple[bool, int, int, bool]:
@@ -1119,37 +1163,18 @@ def reserve_llm_call(
     with closing(connect(db_path)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT calls, notified FROM llm_usage WHERE day = ?", (day,)
-            ).fetchone()
-            calls = int(row["calls"]) if row is not None else 0
-            notified = int(row["notified"]) if row is not None else 0
-            if calls >= cap:
-                first_hit = False
-                if not notified:
-                    conn.execute(
-                        """
-                        INSERT INTO llm_usage (day, calls, notified, updated_at) VALUES (?, ?, 1, ?)
-                        ON CONFLICT(day) DO UPDATE SET notified = 1, updated_at = excluded.updated_at
-                        """,
-                        (day, calls, timestamp),
-                    )
-                    first_hit = True
-                conn.execute("COMMIT")
-                return False, calls, cap, first_hit
-            calls += 1
-            conn.execute(
-                """
-                INSERT INTO llm_usage (day, calls, notified, updated_at) VALUES (?, ?, 0, ?)
-                ON CONFLICT(day) DO UPDATE SET calls = excluded.calls, updated_at = excluded.updated_at
-                """,
-                (day, calls, timestamp),
+            result = _reserve_llm_call_conn(
+                conn, day, cap, timestamp, mark_global_notified=True
             )
             conn.execute("COMMIT")
-            return True, calls, cap, False
+            return result
         except Exception:
             _rollback_quietly(conn)
             raise
+
+
+def _beijing_day_str(ts: int | float) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(int(ts) + 8 * 3600))
 
 
 def get_llm_usage(db_path: str | Path, day: str) -> dict[str, int]:
@@ -1307,13 +1332,13 @@ def _enqueue_tx(
         if pending is not None:
             queue_active = (
                 pending["queue_id"] is not None
-                and pending["queue_status"] == "pending"
+                and pending["queue_status"] in ("pending", "sending")
                 and int(pending["queue_expires"] or 0) > int(now)
             )
             if queue_active:
                 qid = int(pending["queue_id"])
                 old_price = pending["pending_price"]
-                if (
+                if pending["queue_status"] == "pending" and (
                     unit_price is not None
                     and old_price is not None
                     and float(unit_price) < float(old_price) - 1e-9
@@ -1734,6 +1759,9 @@ def commit_event_outcome(
     persist_side_effects: dict[str, Any] | None = None,
     watch_seen_for_deal: dict[str, Any] | None = None,
     watch_direct: dict[str, Any] | None = None,
+    below_lower_bound: bool = False,
+    blb_public_enabled: bool = False,
+    blb_public_cap: int = 3,
 ) -> dict[str, Any]:
     """ONE short BEGIN IMMEDIATE transaction for the whole event finalization.
 
@@ -1798,8 +1826,37 @@ def commit_event_outcome(
                 final_reason = f"{final_reason};queue={queue_status}"
                 if queue_status in {"enqueued", "updated_lower"}:
                     bcast_card_id = str(card_id) if card_id is not None else str(event_id)
+                    candidate_broadcasts = list(broadcast_notifications or [])
+                    candidate_wecom = wecom_notification
+                    public_allowed = True
+                    if below_lower_bound:
+                        public_allowed = False
+                        if (
+                            bool(blb_public_enabled)
+                            and int(blb_public_cap) > 0
+                            and (candidate_broadcasts or candidate_wecom)
+                        ):
+                            day_prefix = f"blb_public:{_beijing_day_str(now)}:"
+                            used_public = conn.execute(
+                                "SELECT COUNT(*) AS c FROM alert_dedup "
+                                "WHERE substr(dedup_key, 1, ?) = ?",
+                                (len(day_prefix), day_prefix),
+                            ).fetchone()["c"]
+                            if int(used_public or 0) < int(blb_public_cap):
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO alert_dedup "
+                                    "(dedup_key, last_unit_price, last_pushed_at) VALUES (?, NULL, ?)",
+                                    (day_prefix + str(event_id), int(now)),
+                                )
+                                public_allowed = True
+                        if not public_allowed:
+                            candidate_broadcasts = []
+                            candidate_wecom = None
+                            wecom_cancel_reason = (
+                                wecom_cancel_reason or "below_lower_bound_public_disabled"
+                            )
                     broadcasts_for_tx = []
-                    for bcast in broadcast_notifications or []:
+                    for bcast in candidate_broadcasts:
                         item = dict(bcast)
                         if not item.get("ttl_seconds"):
                             item["ttl_seconds"] = int(notification.get("ttl_seconds") or 7200)
@@ -1817,15 +1874,23 @@ def commit_event_outcome(
                         parent_queue_id=int(queue_id) if queue_id is not None else -1,
                         event_id=int(event_id),
                         card_id=bcast_card_id,
-                        wecom_notification=wecom_notification,
+                        wecom_notification=candidate_wecom,
                         unit_price=notification.get("unit_price"),
                         source_article_id=(
-                            (wecom_notification or {}).get("source_article_id")
-                            if isinstance(wecom_notification, dict) else None
+                            (candidate_wecom or {}).get("source_article_id")
+                            if isinstance(candidate_wecom, dict) else None
                         ),
                         now=int(now),
                         ttl_seconds=int(notification.get("ttl_seconds") or 7200),
                         cancel_reason=wecom_cancel_reason,
+                    )
+            if below_lower_bound:
+                if queue_status in {"enqueued", "updated_lower"}:
+                    final_reason = f"{final_reason};below_lower_bound_queued"
+                else:
+                    final_reason = (
+                        f"{final_reason};below_lower_bound_not_queued:"
+                        f"{queue_status or 'suppressed'}"
                     )
             if watch_seen_for_deal:
                 from app.watches import record_watch_seen_for_deal
@@ -2603,6 +2668,7 @@ def get_parse_observability(db_path: str | Path, now: int) -> dict[str, Any]:
                 kind IS NULL OR (
                   kind != 'heartbeat'
                   AND kind != 'wecom'
+                  AND kind != 'steal_alert'
                   AND kind NOT LIKE 'broadcast:%'
                   AND kind NOT LIKE 'wecom:%'
                 )
@@ -2659,10 +2725,16 @@ def cleanup_old_events(
     dedup_retention_days: int = 7,
     now: int | None = None,
 ) -> tuple[int, int]:
-    """Delete old event_log rows, old raw:* dedup keys and stale parse_cache entries."""
+    """Delete old event_log rows, old raw:* dedup keys and stale parse_cache entries.
+
+    v1.1.13 also cleans expired steal claims and 14-day-old radar/dedup keys while
+    NEVER deleting steal_baseline / steal_cutoff keys. LIKE prefixes containing ``_``
+    are escaped explicitly.
+    """
     timestamp = int(time.time() if now is None else now)
     event_cutoff = timestamp - int(retention_days) * 86400
     dedup_cutoff = timestamp - int(dedup_retention_days) * 86400
+    radar_cutoff = timestamp - 14 * 86400
     with closing(connect(db_path)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -2675,16 +2747,621 @@ def cleanup_old_events(
                 "DELETE FROM parse_cache WHERE updated_at < ?",
                 (timestamp - max(int(dedup_retention_days), 14) * 86400,),
             )
-            # custom watch dedup keys are retained for 14 days based on last sighting.
             conn.execute(
                 "DELETE FROM watch_seen WHERE COALESCE(last_seen_at, first_seen_at) < ?",
                 (timestamp - 14 * 86400,),
             )
+            # Expired short-term radar claims (expiry stored in last_pushed_at).
+            conn.execute(
+                "DELETE FROM alert_dedup WHERE dedup_key LIKE 'steal\\_claim:%' ESCAPE '\\' "
+                "AND last_pushed_at < ?",
+                (timestamp,),
+            )
+            # 14-day radar/dedup keys; baseline and cutoff are intentionally never deleted.
+            for prefix in (
+                "steal\\_seen:%",
+                "steal\\_eval:%",
+                "steal\\_push:%",
+                "blb\\_public:%",
+            ):
+                conn.execute(
+                    f"DELETE FROM alert_dedup WHERE dedup_key LIKE '{prefix}' ESCAPE '\\' "
+                    "AND last_pushed_at < ?",
+                    (radar_cutoff,),
+                )
             conn.execute("COMMIT")
         except Exception:
             _rollback_quietly(conn)
             raise
     return int(cur_events.rowcount or 0), int(cur_dedup.rowcount or 0)
+
+
+# ===========================================================================
+# v1.1.13 steal radar: durable dedup/claims/baselines/quota/cancel helpers
+# (alert_dedup only; zero schema change)
+# ===========================================================================
+STEAL_SEEN_PREFIX = "steal_seen:"
+STEAL_CLAIM_PREFIX = "steal_claim:"
+STEAL_BASELINE_PREFIX = "steal_baseline:"
+STEAL_CUTOFF_PREFIX = "steal_cutoff:"
+STEAL_EVAL_PREFIX = "steal_eval:"
+STEAL_PUSH_PREFIX = "steal_push:"
+BLB_PUBLIC_PREFIX = "blb_public:"
+
+
+def _steal_count_from_row(row: sqlite3.Row | None) -> int:
+    if row is None:
+        return 0
+    try:
+        return max(0, int(round(float(row["last_unit_price"] or 0))))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def is_steal_seen(db_path: str | Path, identity: str) -> bool:
+    with closing(connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_SEEN_PREFIX + str(identity),),
+        ).fetchone()
+    return row is not None
+
+
+def mark_steal_seen(
+    db_path: str | Path, identity: str, now: int | None = None
+) -> bool:
+    """Cross-track dedup: an actually queued daily card/watch marks radar identity seen."""
+    ident = str(identity or "").strip()
+    if not ident:
+        return False
+    timestamp = int(time.time() if now is None else now)
+    with closing(connect(db_path)) as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at) "
+            "VALUES (?, NULL, ?)",
+            (STEAL_SEEN_PREFIX + ident, timestamp),
+        )
+        return bool(cur.rowcount)
+
+
+def acquire_steal_claim(
+    db_path: str | Path, identity: str, now: int, *, ttl_seconds: int = 300
+) -> int | None:
+    """Atomically acquire/replace an expired lease; holder is a positive integer token."""
+    import secrets
+
+    timestamp = int(now)
+    ttl = max(1, int(ttl_seconds))
+    key = STEAL_CLAIM_PREFIX + str(identity)
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT last_pushed_at FROM alert_dedup WHERE dedup_key = ?", (key,)
+            ).fetchone()
+            if row is not None and int(row["last_pushed_at"] or 0) > timestamp:
+                conn.execute("COMMIT")
+                return None
+            holder = secrets.randbelow(2_000_000_000) + 1
+            conn.execute(
+                """
+                INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    last_unit_price = excluded.last_unit_price,
+                    last_pushed_at = excluded.last_pushed_at
+                """,
+                (key, float(holder), timestamp + ttl),
+            )
+            conn.execute("COMMIT")
+            return holder
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def release_steal_claim(db_path: str | Path, identity: str, holder: int | None) -> bool:
+    if holder is None:
+        return False
+    key = STEAL_CLAIM_PREFIX + str(identity)
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "DELETE FROM alert_dedup WHERE dedup_key = ? "
+                "AND CAST(COALESCE(last_unit_price, 0) AS INTEGER) = ?",
+                (key, int(holder)),
+            )
+            conn.execute("COMMIT")
+            return bool(cur.rowcount)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def _steal_claim_held(
+    conn: sqlite3.Connection, identity: str, holder: int | None, now: int
+) -> bool:
+    if holder is None:
+        return False
+    row = conn.execute(
+        "SELECT last_unit_price, last_pushed_at FROM alert_dedup WHERE dedup_key = ?",
+        (STEAL_CLAIM_PREFIX + str(identity),),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        held_holder = int(round(float(row["last_unit_price"] or 0)))
+        expires = int(row["last_pushed_at"] or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return held_holder == int(holder) and expires > int(now)
+
+
+def steal_daily_counts(db_path: str | Path, now: int | None = None) -> dict[str, Any]:
+    ts = int(time.time() if now is None else now)
+    day = _beijing_day_str(ts)
+    with closing(connect(db_path)) as conn:
+        ev = conn.execute(
+            "SELECT last_unit_price FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_EVAL_PREFIX + day,),
+        ).fetchone()
+        pu = conn.execute(
+            "SELECT last_unit_price FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_PUSH_PREFIX + day,),
+        ).fetchone()
+        base = conn.execute(
+            "SELECT last_pushed_at FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_BASELINE_PREFIX + "yixiaoshi",),
+        ).fetchone()
+        cutoff = conn.execute(
+            "SELECT last_pushed_at FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_CUTOFF_PREFIX + "yixiaoshi",),
+        ).fetchone()
+    return {
+        "day": day,
+        "eval_count": _steal_count_from_row(ev),
+        "push_count": _steal_count_from_row(pu),
+        "baseline_last_success_at": int(base["last_pushed_at"]) if base and base["last_pushed_at"] is not None else None,
+        "cutoff_at": int(cutoff["last_pushed_at"]) if cutoff and cutoff["last_pushed_at"] is not None else None,
+    }
+
+
+def reserve_steal_eval(
+    db_path: str | Path,
+    *,
+    identity: str,
+    holder: int | None,
+    day: str,
+    eval_cap: int,
+    push_cap: int,
+    llm_cap: int,
+    now: int,
+    allowed: bool = True,
+) -> dict[str, Any]:
+    """Combined atomic quota check on ONE connection/transaction before model HTTP.
+
+    Checks lease ownership, unseen, switches, steal_eval, steal_push and llm_usage;
+    on success atomically increments llm_usage.calls and steal_eval (never mutates the
+    global one-time llm_usage.notified flag).
+    """
+    timestamp = int(now)
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if not allowed:
+                conn.execute("COMMIT")
+                return {"ok": False, "reason": "disabled"}
+            if not _steal_claim_held(conn, identity, holder, timestamp):
+                conn.execute("COMMIT")
+                return {"ok": False, "reason": "claim_lost"}
+            seen = conn.execute(
+                "SELECT 1 FROM alert_dedup WHERE dedup_key = ?",
+                (STEAL_SEEN_PREFIX + str(identity),),
+            ).fetchone()
+            if seen is not None:
+                conn.execute("COMMIT")
+                return {"ok": False, "reason": "seen"}
+            push_row = conn.execute(
+                "SELECT last_unit_price FROM alert_dedup WHERE dedup_key = ?",
+                (STEAL_PUSH_PREFIX + day,),
+            ).fetchone()
+            push_count = _steal_count_from_row(push_row)
+            if int(push_cap) <= 0 or push_count >= int(push_cap):
+                conn.execute("COMMIT")
+                return {"ok": False, "reason": "push_cap", "push_count": push_count}
+            eval_row = conn.execute(
+                "SELECT last_unit_price FROM alert_dedup WHERE dedup_key = ?",
+                (STEAL_EVAL_PREFIX + day,),
+            ).fetchone()
+            eval_count = _steal_count_from_row(eval_row)
+            if int(eval_cap) <= 0 or eval_count >= int(eval_cap):
+                conn.execute("COMMIT")
+                return {"ok": False, "reason": "eval_cap", "eval_count": eval_count}
+            allowed_llm, llm_used, llm_limit, _first = _reserve_llm_call_conn(
+                conn, day, int(llm_cap), timestamp, mark_global_notified=False
+            )
+            if not allowed_llm:
+                conn.execute("COMMIT")
+                return {
+                    "ok": False, "reason": "llm_cap",
+                    "llm_calls": llm_used, "llm_cap": llm_limit,
+                }
+            conn.execute(
+                """
+                INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    last_unit_price = excluded.last_unit_price,
+                    last_pushed_at = excluded.last_pushed_at
+                """,
+                (STEAL_EVAL_PREFIX + day, float(eval_count + 1), timestamp),
+            )
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "eval_count": eval_count + 1,
+                "llm_calls": llm_used,
+                "llm_cap": llm_limit,
+            }
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def confirm_steal_push(
+    db_path: str | Path,
+    *,
+    identity: str,
+    holder: int | None,
+    day: str,
+    push_cap: int,
+    chat_id: int,
+    now: int,
+    expires_at: int,
+    html_text: str,
+    reply_markup_json: str | None,
+    source_meta_json: str | None = None,
+    source_article_id: str | None = None,
+    broadcasts: list[dict[str, Any]] | None = None,
+    wecom_notification: dict[str, Any] | None = None,
+    allowed: bool = True,
+    radar_enabled: bool | None = None,
+    check_text: str | None = None,
+    exclude_keywords: list[str] | None = None,
+    dynamic_keywords: list[str] | None = None,
+) -> dict[str, Any]:
+    """Atomically final-check and write seen + push count + private/public tasks.
+
+    The final BEGIN IMMEDIATE transaction re-checks lease ownership, expiry/time,
+    switches, dynamic blocklist/exclude keywords, unseen state and daily push cap
+    before writing anything; the owner lease is released inside the same txn on
+    both success and terminal rejection.
+    """
+    timestamp = int(now)
+    expiry = min(int(expires_at), timestamp + 7200)
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            def _release_lease() -> None:
+                if holder is not None:
+                    conn.execute(
+                        "DELETE FROM alert_dedup WHERE dedup_key = ? "
+                        "AND CAST(COALESCE(last_unit_price, 0) AS INTEGER) = ?",
+                        (STEAL_CLAIM_PREFIX + str(identity), int(holder)),
+                    )
+
+            def _fail(reason: str, **extra: Any) -> dict[str, Any]:
+                _release_lease()
+                conn.execute("COMMIT")
+                out: dict[str, Any] = {"ok": False, "reason": reason}
+                out.update(extra)
+                return out
+
+            if radar_enabled is not None and not bool(radar_enabled):
+                return _fail("disabled")
+            if not allowed:
+                return _fail("disabled")
+            if int(expires_at) <= timestamp or expiry <= timestamp:
+                return _fail("expired")
+            if not _steal_claim_held(conn, identity, holder, timestamp):
+                conn.execute("COMMIT")
+                return {"ok": False, "reason": "claim_lost"}
+            seen = conn.execute(
+                "SELECT 1 FROM alert_dedup WHERE dedup_key = ?",
+                (STEAL_SEEN_PREFIX + str(identity),),
+            ).fetchone()
+            if seen is not None:
+                return _fail("seen")
+            raw_text = check_text
+            if raw_text is None:
+                raw_text = str(source_meta_json or "")
+            folded = str(raw_text or "").casefold()
+            for kw in exclude_keywords or []:
+                word = str(kw or "").strip().casefold()
+                if word and word in folded:
+                    return _fail("excluded_keyword")
+            db_keywords = [
+                str(r["keyword"])
+                for r in conn.execute(
+                    "SELECT keyword FROM dynamic_blocklist ORDER BY created_at ASC, keyword ASC"
+                ).fetchall()
+            ]
+            if dynamic_keywords:
+                db_keywords.extend(str(k) for k in dynamic_keywords if str(k or "").strip())
+            for kw in db_keywords:
+                word = str(kw or "").strip().casefold()
+                if word and word in folded:
+                    return _fail("dynamic_block")
+            push_row = conn.execute(
+                "SELECT last_unit_price FROM alert_dedup WHERE dedup_key = ?",
+                (STEAL_PUSH_PREFIX + day,),
+            ).fetchone()
+            push_count = _steal_count_from_row(push_row)
+            if int(push_cap) <= 0 or push_count >= int(push_cap):
+                return _fail("push_cap", push_count=push_count)
+            conn.execute(
+                "INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at) "
+                "VALUES (?, NULL, ?)",
+                (STEAL_SEEN_PREFIX + str(identity), timestamp),
+            )
+            conn.execute(
+                """
+                INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    last_unit_price = excluded.last_unit_price,
+                    last_pushed_at = excluded.last_pushed_at
+                """,
+                (STEAL_PUSH_PREFIX + day, float(push_count + 1), timestamp),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO notify_queue (
+                    event_id, chat_id, html_text, reply_markup_json, status,
+                    retry_count, next_retry_at, expires_at, created_at,
+                    kind, dedup_key, unit_price, card_id, version, parent_queue_id,
+                    watch_id, watch_version, source, source_article_id
+                ) VALUES (NULL, ?, ?, ?, 'pending', 0, NULL, ?, ?, 'steal_alert',
+                          NULL, NULL, NULL, 1, NULL, NULL, NULL, ?, ?)
+                """,
+                (
+                    int(chat_id), str(html_text), reply_markup_json, expiry,
+                    timestamp, source_meta_json, source_article_id,
+                ),
+            )
+            primary_id = int(cur.lastrowid)
+            broadcast_ids: list[int] = []
+            for bcast in broadcasts or []:
+                try:
+                    b_chat = int(bcast.get("chat_id"))
+                except (TypeError, ValueError):
+                    continue
+                if not b_chat:
+                    continue
+                b_expiry = min(int(bcast.get("expires_at") or expiry), expiry)
+                cur_b = conn.execute(
+                    """
+                    INSERT INTO notify_queue (
+                        event_id, chat_id, html_text, reply_markup_json, status,
+                        retry_count, next_retry_at, expires_at, created_at,
+                        kind, dedup_key, unit_price, card_id, version, parent_queue_id,
+                        watch_id, watch_version, source, source_article_id
+                    ) VALUES (NULL, ?, ?, ?, 'pending', 0, NULL, ?, ?,
+                              'broadcast:steal_alert', NULL, NULL, NULL, 1, ?,
+                              NULL, NULL, ?, ?)
+                    """,
+                    (
+                        b_chat, str(bcast.get("html_text") or html_text),
+                        bcast.get("reply_markup_json"), b_expiry, timestamp,
+                        primary_id, source_meta_json, source_article_id,
+                    ),
+                )
+                broadcast_ids.append(int(cur_b.lastrowid))
+            wecom_id: int | None = None
+            if isinstance(wecom_notification, dict):
+                from app.wecom import validate_wecom_meta, parse_wecom_queue_meta
+
+                meta = parse_wecom_queue_meta(wecom_notification.get("reply_markup_json"))
+                if meta is not None and validate_wecom_meta(meta) is not None:
+                    cur_w = conn.execute(
+                        """
+                        INSERT INTO notify_queue (
+                            event_id, chat_id, html_text, reply_markup_json, status,
+                            retry_count, next_retry_at, expires_at, created_at,
+                            kind, dedup_key, unit_price, card_id, version, parent_queue_id,
+                            watch_id, watch_version, source, source_article_id
+                        ) VALUES (NULL, 0, ?, ?, 'pending', 0, NULL, ?, ?,
+                                  'wecom:steal_alert', NULL, NULL, NULL, 1, ?,
+                                  NULL, NULL, ?, ?)
+                        """,
+                        (
+                            str(wecom_notification.get("html_text") or ""),
+                            wecom_notification.get("reply_markup_json"),
+                            min(int(wecom_notification.get("expires_at") or expiry), expiry),
+                            timestamp, primary_id, source_meta_json, source_article_id,
+                        ),
+                    )
+                    wecom_id = int(cur_w.lastrowid)
+            # Release our own lease in the same transaction.
+            conn.execute(
+                "DELETE FROM alert_dedup WHERE dedup_key = ? "
+                "AND CAST(COALESCE(last_unit_price, 0) AS INTEGER) = ?",
+                (STEAL_CLAIM_PREFIX + str(identity), int(holder or 0)),
+            )
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "notification_id": primary_id,
+                "broadcast_queue_ids": broadcast_ids,
+                "wecom_queue_id": wecom_id,
+                "push_count": push_count + 1,
+            }
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def get_steal_baseline(
+    db_path: str | Path, act: str = "yixiaoshi"
+) -> dict[str, Any]:
+    with closing(connect(db_path)) as conn:
+        base = conn.execute(
+            "SELECT last_unit_price, last_pushed_at FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_BASELINE_PREFIX + act,),
+        ).fetchone()
+        cutoff = conn.execute(
+            "SELECT last_unit_price, last_pushed_at FROM alert_dedup WHERE dedup_key = ?",
+            (STEAL_CUTOFF_PREFIX + act,),
+        ).fetchone()
+    return {
+        "last_success_at": int(base["last_pushed_at"]) if base and base["last_pushed_at"] is not None else None,
+        "rank_limit": int(round(float(base["last_unit_price"] or 0))) if base else None,
+        "cutoff_at": int(cutoff["last_pushed_at"]) if cutoff and cutoff["last_pushed_at"] is not None else None,
+    }
+
+
+def write_steal_baseline(
+    db_path: str | Path,
+    *,
+    act: str,
+    now: int,
+    cutoff_at: int,
+    rank_limit: int,
+    seen_identities: list[str] | None = None,
+    update_cutoff: bool = True,
+) -> None:
+    """Write/replace radar baseline/cutoff + silently mark current items seen in ONE tx."""
+    timestamp = int(now)
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    last_unit_price = excluded.last_unit_price,
+                    last_pushed_at = excluded.last_pushed_at
+                """,
+                (STEAL_BASELINE_PREFIX + act, float(int(rank_limit)), timestamp),
+            )
+            if update_cutoff:
+                conn.execute(
+                    """
+                    INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(dedup_key) DO UPDATE SET
+                        last_unit_price = excluded.last_unit_price,
+                        last_pushed_at = excluded.last_pushed_at
+                    """,
+                    (STEAL_CUTOFF_PREFIX + act, float(int(rank_limit)), int(cutoff_at)),
+                )
+            for identity in seen_identities or []:
+                if not str(identity):
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at) "
+                    "VALUES (?, NULL, ?)",
+                    (STEAL_SEEN_PREFIX + str(identity), timestamp),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def touch_steal_baseline(
+    db_path: str | Path, *, act: str, now: int, rank_limit: int
+) -> None:
+    """Routine successful patrol updates only baseline time/limit, never cutoff."""
+    with closing(connect(db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(dedup_key) DO UPDATE SET
+                last_unit_price = excluded.last_unit_price,
+                last_pushed_at = excluded.last_pushed_at
+            """,
+            (STEAL_BASELINE_PREFIX + act, float(int(rank_limit)), int(now)),
+        )
+
+
+def cancel_steal_tasks(
+    db_path: str | Path,
+    *,
+    reason: str = "steal_radar_disabled",
+    channel: str = "all",
+) -> int:
+    """Cancel unsent radar tasks by channel (all/private/broadcast/wecom)."""
+    text = str(channel or "all").strip().lower()
+    kinds_by_channel = {
+        "all": ("steal_alert", "broadcast:steal_alert", "wecom:steal_alert"),
+        "private": ("steal_alert",),
+        "tg_private": ("steal_alert",),
+        "broadcast": ("broadcast:steal_alert",),
+        "tg_broadcast": ("broadcast:steal_alert",),
+        "wecom": ("wecom:steal_alert",),
+    }
+    kinds = kinds_by_channel.get(text, kinds_by_channel["all"])
+    marks = ",".join("?" for _ in kinds)
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                f"SELECT id FROM notify_queue WHERE kind IN ({marks}) "
+                "AND status IN ('pending', 'sending')",
+                kinds,
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            for qid in ids:
+                conn.execute(
+                    "UPDATE notify_queue SET status = 'cancelled', claimed_at = NULL, "
+                    "next_retry_at = NULL, last_error = ? "
+                    "WHERE id = ? AND status IN ('pending', 'sending')",
+                    (str(reason)[:120], qid),
+                )
+                conn.execute("DELETE FROM alert_pending WHERE queue_id = ?", (qid,))
+            conn.execute("COMMIT")
+            return len(ids)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
+
+
+def cancel_below_lower_bound_public_tasks(
+    db_path: str | Path, *, reason: str = "below_lower_bound_public_disabled"
+) -> int:
+    """Cancel only unsent public tasks whose snapshot is below_lower_bound (not normal spec)."""
+    with closing(connect(db_path)) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT q.id FROM notify_queue q
+                JOIN card_snapshots c ON c.card_id = q.card_id
+                WHERE q.status IN ('pending', 'sending')
+                  AND q.kind IN ('broadcast:spec_warning', 'wecom:spec_warning')
+                  AND (LOWER(COALESCE(c.card_kind, '')) = 'below_lower_bound'
+                       OR LOWER(COALESCE(c.tier, '')) = 'below_lower_bound')
+                """
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            for qid in ids:
+                conn.execute(
+                    "UPDATE notify_queue SET status = 'cancelled', claimed_at = NULL, "
+                    "next_retry_at = NULL, last_error = ? "
+                    "WHERE id = ? AND status IN ('pending', 'sending')",
+                    (str(reason)[:120], qid),
+                )
+                conn.execute("DELETE FROM alert_pending WHERE queue_id = ?", (qid,))
+            conn.execute("COMMIT")
+            return len(ids)
+        except Exception:
+            _rollback_quietly(conn)
+            raise
 
 
 # ===========================================================================
@@ -2781,6 +3458,12 @@ def create_purchase_from_snapshot(
     from app.prefilter import normalize_field_text
 
     overrides = dict(overrides or {})
+    if (
+        str(snapshot.get("card_kind") or "") == "below_lower_bound"
+        or str(snapshot.get("tier") or "") == "below_lower_bound"
+    ):
+        # Never create purchases from below-lower-bound warning cards (incl. legacy callbacks).
+        return 0, False
     card_id = snapshot.get("card_id")
     cash_cents = int(overrides.get("cash_total_cents", snapshot.get("cash_total_cents") or 0))
     rebate_expected = int(overrides.get("rebate_expected_cents", snapshot.get("rebate_cash_cents") or 0))

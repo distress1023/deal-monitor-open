@@ -199,7 +199,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
 ]
 
 HELP_TEXT = (
-    "💡 <b>deal-monitor 使用帮助（v1.1.12）</b>\n\n"
+    "💡 <b>deal-monitor 使用帮助（v1.1.13）</b>\n\n"
     "<b>【日常逛车】</b>\n"
     "<b>最近 [条数]</b>（<code>/recent 5</code>）：查看最新入站好价，默认 5 条、最多 10 条。\n"
     "<b>热榜 [今日|3小时]</b>（<code>/hot</code>）：线报酷公开热榜，默认 1 小时榜，可切今日或 3 小时榜。\n"
@@ -941,8 +941,8 @@ class TelegramBot:
     @property
     def startup_text(self) -> str:
         if self._dry_run:
-            return "✅ deal-monitor v1.1.12 已启动（实时监控 · 干跑采样模式）"
-        return "✅ deal-monitor v1.1.12 已启动（实时响铃推送模式）"
+            return "✅ deal-monitor v1.1.13 已启动（实时监控 · 干跑采样模式）"
+        return "✅ deal-monitor v1.1.13 已启动（实时响铃推送模式）"
 
     # ------------------------------------------------------------------ public
     async def start(self) -> None:
@@ -1578,6 +1578,12 @@ class TelegramBot:
         if not snapshot:
             await self._cb_answer(cq_id, "卡片已过期或无效")
             return
+        if (
+            str(snapshot.get("card_kind") or "") == "below_lower_bound"
+            or str(snapshot.get("tier") or "") == "below_lower_bound"
+        ):
+            await self._cb_answer(cq_id, "低于安全下限仅作警示，未入账；请使用「记账」手动补记")
+            return
         now = int(time.time())
         if snapshot.get("can_oneclick_buy"):
             existing = await asyncio.to_thread(
@@ -1817,6 +1823,13 @@ class TelegramBot:
             if not snapshot:
                 await asyncio.to_thread(clear_bot_sessions, self._db_path, self._allowed_chat_id, 0)
                 await self.send_message("卡片已过期或无效，请重新点击「我买了」。")
+                return True
+            if (
+                str(snapshot.get("card_kind") or "") == "below_lower_bound"
+                or str(snapshot.get("tier") or "") == "below_lower_bound"
+            ):
+                await asyncio.to_thread(clear_bot_sessions, self._db_path, self._allowed_chat_id, 0)
+                await self.send_message("该卡为低于安全下限警示，仅作线索提醒未入账；请使用「记账」手动补记。")
                 return True
             existing = await asyncio.to_thread(
                 get_purchase_by_card_chat, self._db_path, card_id, self._allowed_chat_id

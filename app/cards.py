@@ -459,8 +459,16 @@ def build_card_snapshot_data(
         "rebate_points_text": str(getattr(calc, "points_text", "") or _get(analysis, "rebate_points_text", "") or ""),
         "tissue_size": getattr(calc, "tissue_size", None) or _get(analysis, "tissue_size", None),
         "tissue_layers": getattr(calc, "tissue_layers", None) or _get(analysis, "tissue_layers", None),
-        "partial_unit_price": getattr(calc, "partial_unit_price", None),
-        "partial_unit_suffix": getattr(calc, "partial_unit_suffix", "") or "",
+        "partial_unit_price": (
+            getattr(calc, "computed_unit_price", None)
+            if card_kind == "below_lower_bound"
+            else getattr(calc, "partial_unit_price", None)
+        ),
+        "partial_unit_suffix": (
+            getattr(calc, "standard_unit_suffix", "") or getattr(calc, "partial_unit_suffix", "") or ""
+            if card_kind == "below_lower_bound"
+            else getattr(calc, "partial_unit_suffix", "") or ""
+        ),
         "partial_spec_text": getattr(calc, "partial_spec_text", "") or "",
         "source": str(getattr(deal, "source", "") or ""),
         "source_url": str(getattr(deal, "url", "") or ""),
@@ -575,6 +583,24 @@ def _price_block_raw(snapshot: Any) -> tuple[str, str | None]:
         ):
             cur_cents = int(mem.get("current_price_cents") or 0)
             return f"本次 ¥{cur_cents / 100:.2f}\n规格/件数待确认 · 未计入严格单价账本", None
+    if kind == "below_lower_bound":
+        price = _s(snapshot, "partial_unit_price")
+        try:
+            p = float(price) if price is not None else None
+        except (TypeError, ValueError):
+            p = None
+        suffix = (
+            _s(snapshot, "partial_unit_suffix")
+            or _suffix_from_label(_s(snapshot, "standard_unit_label"))
+        )
+        if p is not None and p == p and p not in (float("inf"), float("-inf")) and p > 0:
+            headline = f"折算约 ¥{p:.2f}/{suffix} · 低于安全下限"
+        else:
+            headline = "价格待核对 · 低于安全下限"
+        return (
+            f"{headline}\n请核对原文总价和规格，本条未计入历史行情",
+            None,
+        )
     if kind == "spec_warning":
         return "规格/到手价证据不足，未入账\n不宣称新低，请点开原文核对", None
     if kind == "price_reference":
@@ -609,6 +635,8 @@ def _header_prefix(snapshot: Any) -> tuple[str, str]:
     kind = str(_s(snapshot, "card_kind", "deal") or "deal")
     if kind == "price_reference":
         return "💡", "单价参考"
+    if kind == "below_lower_bound":
+        return "⚠️", "疑似神漏｜请核对单位"
     if kind == "spec_warning":
         return "⚠️", "规格不全"
     tier = str(_s(snapshot, "tier", "") or "")
@@ -856,6 +884,11 @@ def build_reply_markup(
 
     source_url = _valid_url(_s(snapshot, "source_url", ""))
     buy_url = validate_buy_url(_s(snapshot, "buy_url", ""))
+    kind_guard = str(_s(snapshot, "card_kind", "deal") or "deal")
+    tier_guard = str(_s(snapshot, "tier", "") or "")
+    if kind_guard == "below_lower_bound" or tier_guard == "below_lower_bound":
+        # Warning cards are source/feedback only: never a direct purchase button.
+        buy_url = None
     if buy_url:
         row1 = [{"text": "直达购买 ↗", "url": buy_url, "style": "primary"}]
         if source_url:
@@ -869,11 +902,20 @@ def build_reply_markup(
         }])
 
     if card_id and not broadcast:
-        rows.append([
-            {"text": "🛒 我买了", "callback_data": _callback(f"buy:{card_id}")},
-            {"text": "🚫 买不到", "callback_data": _callback(f"no:{card_id}")},
-            {"text": "❌ 算错了", "callback_data": _callback(f"bad:{card_id}")},
-        ])
+        card_kind = str(_s(snapshot, "card_kind", "deal") or "deal")
+        tier = str(_s(snapshot, "tier", "") or "")
+        if card_kind == "below_lower_bound" or tier == "below_lower_bound":
+            # No one-click purchase from below-lower-bound cards; feedback only.
+            rows.append([
+                {"text": "🚫 买不到", "callback_data": _callback(f"no:{card_id}")},
+                {"text": "❌ 算错了", "callback_data": _callback(f"bad:{card_id}")},
+            ])
+        else:
+            rows.append([
+                {"text": "🛒 我买了", "callback_data": _callback(f"buy:{card_id}")},
+                {"text": "🚫 买不到", "callback_data": _callback(f"no:{card_id}")},
+                {"text": "❌ 算错了", "callback_data": _callback(f"bad:{card_id}")},
+            ])
     return {"inline_keyboard": rows}
 
 
