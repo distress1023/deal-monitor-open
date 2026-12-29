@@ -527,7 +527,7 @@ def _baseline_allowed_units(
     if cat.startswith("油-"):
         return {"元/L"}
     if cat.startswith("调味-"):
-        return {"元/500ml"}
+        return {"元/500ml", "元/斤"}
     if cat == "纸品-卷纸":
         return {"元/斤"}
     if cat.startswith("纸品-"):
@@ -575,7 +575,7 @@ def cold_start_baseline_for(
             return None
         try:
             value = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(value) or value <= 0:
             return None
@@ -587,30 +587,28 @@ def cold_start_baseline_for(
         is_explicit = raw is not None
         if raw is None:
             raw = baselines.get(cat)
-    if raw is not None:
-        if isinstance(raw, bool):
-            return None
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(value) or value <= 0:
-            return None
-        if cat == "进口-洗衣液" and label == "元/斤" and not is_explicit:
+    if raw is None and custom_cfg is not None:
+        raw = custom_cfg.get("baseline")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    if not is_explicit:
+        if cat == "进口-洗衣液" and label == "元/斤":
             value = value / 2.0
-        return value
-    if custom_cfg is not None:
-        custom_baseline = custom_cfg.get("baseline")
-        if custom_baseline is None or isinstance(custom_baseline, bool):
-            return None
-        try:
-            value = float(custom_baseline)
-        except (TypeError, ValueError):
-            return None
+        elif (
+            custom_cfg is not None
+            and str(custom_cfg.get("unit_mode") or "").strip() == "jin_or_liter"
+            and label == "元/L"
+        ):
+            value = value * 2.0
         if not math.isfinite(value) or value <= 0:
             return None
-        return value
-    return None
+    return value
 
 
 def query_local_stats(

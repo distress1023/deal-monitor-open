@@ -34,7 +34,11 @@ from app import __version__
 from app.adapters.xianbao import parse_xianbao_payload
 from app.benchmark import XianbaoPriceClient, beijing_day
 from app.calculator import CALC_VERSION, CONTROLLED_CATEGORIES, SPEC_WARNING_REASONS
-from app.categories import valid_category_set, valid_custom_categories
+from app.categories import (
+    normalize_disabled_categories,
+    valid_category_set,
+    valid_custom_categories,
+)
 from app.config import (
     BASE_DIR,
     RuleSet,
@@ -261,6 +265,7 @@ class RuntimeRulesSnapshot:
     below_lower_bound_broadcast: bool = False
     below_lower_bound_daily_public_cap: int = 3
     brand_deal_cooldown_minutes: int = 0
+    disabled_categories: tuple[str, ...] = ()
 
 
 def _load_rules_for_startup(
@@ -387,6 +392,9 @@ def _make_rules_snapshot(
     source: str = "rules",
 ) -> RuntimeRulesSnapshot:
     custom = valid_custom_categories(getattr(rules, "custom_categories", {}))
+    disabled = normalize_disabled_categories(
+        getattr(rules, "disabled_categories", ()), custom
+    )
     warning_list = list(warnings or [])
     info = summarize_rules(rules, warnings=warning_list, source=source)
     radar_raw = getattr(rules, "steal_radar", {}) or {}
@@ -399,7 +407,7 @@ def _make_rules_snapshot(
         dairy_import_only=bool(getattr(rules, "dairy_import_only", False)),
         custom_categories=custom,
         cold_start_baselines=dict(getattr(rules, "cold_start_baselines", {}) or {}),
-        prompt_version=effective_prompt_version(custom),
+        prompt_version=effective_prompt_version(custom, disabled),
         rules_used=rules_used,
         rules_warning=rules_warning,
         rules_info=info,
@@ -415,6 +423,7 @@ def _make_rules_snapshot(
         brand_deal_cooldown_minutes=int(
             getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
         ),
+        disabled_categories=disabled,
     )
 
 
@@ -434,6 +443,7 @@ def _publish_rules_snapshot(
     app.state.rules_warning = snapshot.rules_warning
     app.state.rules_info = snapshot.rules_info
     app.state.custom_categories = snapshot.custom_categories
+    app.state.disabled_categories = snapshot.disabled_categories
     app.state.require_spec_unit_in_gate = snapshot.require_spec_unit_in_gate
     app.state.steal_radar = snapshot.steal_radar
     app.state.below_lower_bound_broadcast = snapshot.below_lower_bound_broadcast
@@ -1136,6 +1146,7 @@ async def _process_pending_event(
     prompt_version = snapshot.prompt_version
     runtime_rules = snapshot.rules
     custom_categories = snapshot.custom_categories
+    disabled_categories = snapshot.disabled_categories
     cold_start_baselines = snapshot.cold_start_baselines
     effective_dairy_import_only = bool(snapshot.dairy_import_only)
     effective_brand_cooldown_minutes = int(
@@ -1264,6 +1275,7 @@ async def _process_pending_event(
                 deepseek,
                 deal,
                 custom_categories=custom_categories,
+                disabled_categories=disabled_categories,
                 quota_check=quota_check,
             )
         except asyncio.CancelledError:
@@ -1505,6 +1517,7 @@ async def _process_pending_event(
                 deepseek,
                 steps_deal,
                 custom_categories=custom_categories,
+                disabled_categories=disabled_categories,
                 quota_check=reprice_quota_check,
             )
             second_outcome = await evaluate_analysis(
@@ -2006,7 +2019,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.15 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.16 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2315,7 +2328,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.15: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.16: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

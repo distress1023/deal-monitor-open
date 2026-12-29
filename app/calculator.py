@@ -32,7 +32,7 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-4"
+CALC_VERSION = "p2.1-calc-5"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
 
@@ -622,6 +622,19 @@ def _custom_standard_conversion(
         else:
             return None
         return "元/L", "L", std, "custom_liter", f"共 {_fmt_num(std)} L", False
+    if unit_mode == "jin_or_liter":
+        if unit in {"g", "kg", "斤"}:
+            if unit == "g":
+                std = base_qty / Decimal("500")
+            elif unit == "kg":
+                std = base_qty * Decimal("2")
+            else:
+                std = base_qty
+            return "元/斤", "斤", std, "custom_jin", f"共 {_fmt_num(std)} 斤", False
+        if unit in {"ml", "L"}:
+            std = base_qty / Decimal("1000") if unit == "ml" else base_qty
+            return "元/L", "L", std, "custom_liter", f"共 {_fmt_num(std)} L", False
+        return None
     if unit_mode == "half_liter":
         if unit == "ml":
             ml = base_qty
@@ -733,6 +746,14 @@ def _standard_conversion(
             return None
         return "元/L", "L", std, "油", f"共 {_fmt_num(std)} L", False
     if group == "调味":
+        if unit in {"g", "kg", "斤"}:
+            if unit == "g":
+                std = base_qty / Decimal("500")
+            elif unit == "kg":
+                std = base_qty * Decimal("2")
+            else:
+                std = base_qty
+            return "元/斤", "斤", std, "调味", f"共 {_fmt_num(std)} 斤", False
         if unit == "ml":
             std = base_qty / Decimal("500")
             ml = base_qty

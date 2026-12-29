@@ -57,6 +57,7 @@ CUSTOM_UNIT_MODES: tuple[str, ...] = (
     "per_100g_ml",
     "per_100_draws",
     "per_piece",
+    "jin_or_liter",
 )
 
 CUSTOM_UNIT_MODE_INFO: dict[str, dict[str, Any]] = {
@@ -101,6 +102,13 @@ CUSTOM_UNIT_MODE_INFO: dict[str, dict[str, Any]] = {
         "label": "元/件",
         "suffix": "件",
         "default_range": (0.05, 500.0),
+    },
+    "jin_or_liter": {
+        "units": ("g", "kg", "斤", "ml", "L"),
+        "labels": ("元/斤", "元/L"),
+        "label": "元/斤",
+        "suffix": "斤",
+        "default_range": (0.5, 500.0),
     },
 }
 
@@ -194,6 +202,35 @@ def valid_custom_categories(custom_categories: Any) -> dict[str, dict[str, Any]]
 
 def valid_category_set(custom_categories: Any = None) -> set[str]:
     return set(BUILTIN_CATEGORY_SET) | set(valid_custom_categories(custom_categories).keys())
+
+
+def normalize_disabled_categories(
+    disabled_categories: Any, custom_categories: Any = None
+) -> tuple[str, ...]:
+    """Normalize legal disabled category names to a stable sorted tuple.
+
+    None/empty/non-iterable values are empty; a single string is one item and is
+    never split into characters. Unknown/non-string entries are excluded from the
+    prompt hash/suffix without suppressing existing config warnings.
+    """
+    if disabled_categories is None:
+        return ()
+    if isinstance(disabled_categories, str):
+        raw_items: list[Any] = [disabled_categories]
+    else:
+        try:
+            raw_items = list(disabled_categories)
+        except TypeError:
+            return ()
+    valid = valid_category_set(custom_categories)
+    names = {
+        name
+        for item in raw_items
+        if isinstance(item, str)
+        for name in (item.strip(),)
+        if name and name in valid
+    }
+    return tuple(sorted(names))
 
 
 def is_builtin_category(category: Any) -> bool:
