@@ -869,6 +869,7 @@ custom_categories: {}
 require_spec_unit_in_gate: false
 below_lower_bound_broadcast: false
 below_lower_bound_daily_public_cap: 3
+brand_deal_cooldown_minutes: 0
 steal_radar:
   enabled: false
   webhook_enabled: true

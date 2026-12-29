@@ -58,6 +58,7 @@ from app.xianbao_public import (
     XianbaoPublicError,
     extract_xianbao_article_id,
 )
+from app.url_upgrade import upgrade_trusted_official_https
 
 logger = logging.getLogger("deal_monitor.steal_radar")
 
@@ -178,10 +179,14 @@ def canonicalize_public_url(url: Any) -> str | None:
 
 def trusted_source_url(url: Any) -> dict[str, Any] | None:
     """Validate original article URL against trusted source domains/paths and HTTPS rules."""
-    raw = str(url or "").strip()
-    if not raw:
+    # Pre-check the raw value before any trim/cleanup; allow only the narrow
+    # official HTTP -> HTTPS upgrade, then enforce the existing strict HTTPS path.
+    if not isinstance(url, str) or not url:
         return None
-    validated = validate_wecom_url(raw)
+    upgraded = upgrade_trusted_official_https(url)
+    if not isinstance(upgraded, str) or not upgraded:
+        return None
+    validated = validate_wecom_url(upgraded)
     if not validated:
         return None
     canonical = canonicalize_public_url(validated)
@@ -213,16 +218,21 @@ def build_identity_key(
     smzdm_id: str | None = None,
 ) -> str:
     """Stable identity priority: xianbao article ID > smzdm ID > canonical URL > title hash."""
+    effective_url = url
+    if isinstance(url, str) and url:
+        upgraded = upgrade_trusted_official_https(url)
+        if isinstance(upgraded, str):
+            effective_url = upgraded
     xid = str(article_id or "").strip()
     if xid and xid.isascii() and xid.isdigit():
         return f"xb:{xid}"
-    if not xid and url:
-        maybe_xid = extract_xianbao_article_id(url)
+    if not xid and effective_url:
+        maybe_xid = extract_xianbao_article_id(effective_url)
         if maybe_xid:
             return f"xb:{maybe_xid}"
     sid = str(smzdm_id or "").strip()
-    if not sid and url:
-        ref = validate_article_url(url)
+    if not sid and effective_url:
+        ref = validate_article_url(effective_url)
         if ref is not None:
             sid = ref.post_id
     if sid and sid.isascii() and sid.isdigit():

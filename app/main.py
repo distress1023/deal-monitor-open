@@ -112,13 +112,18 @@ from app.watches import (
 )
 from app.wecom import (
     RedactingFormatter,
+    WECOM_IMAGE_PROXY_HOSTS,
     WECOM_PRODUCT_KINDS,
     WeComClient,
     build_wecom_product_notification,
+    image_dimensions_ok,
+    is_wecom_detail_image_collision,
     register_wecom_secret,
+    unwrap_trusted_wecom_image_url,
     watch_outlet_context,
     wecom_allowed_to_send,
     wecom_status,
+    wecom_webhook_direct_image_allowed,
 )
 from app.xianbao_public import XianbaoPublicClient, extract_xianbao_article_id
 
@@ -255,6 +260,7 @@ class RuntimeRulesSnapshot:
     steal_radar: dict[str, Any] = field(default_factory=dict)
     below_lower_bound_broadcast: bool = False
     below_lower_bound_daily_public_cap: int = 3
+    brand_deal_cooldown_minutes: int = 0
 
 
 def _load_rules_for_startup(
@@ -299,6 +305,7 @@ def _collect_rule_warnings(rules: RuleSet) -> list[str]:
     for item in (
         list(getattr(rules, "custom_category_warnings", []) or [])
         + list(getattr(rules, "steal_radar_warnings", []) or [])
+        + list(getattr(rules, "brand_deal_cooldown_warnings", []) or [])
     ):
         text = str(item or "").strip()
         if text and text not in seen:
@@ -405,6 +412,9 @@ def _make_rules_snapshot(
         below_lower_bound_daily_public_cap=int(
             getattr(rules, "below_lower_bound_daily_public_cap", 3) or 0
         ),
+        brand_deal_cooldown_minutes=int(
+            getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
+        ),
     )
 
 
@@ -428,6 +438,7 @@ def _publish_rules_snapshot(
     app.state.steal_radar = snapshot.steal_radar
     app.state.below_lower_bound_broadcast = snapshot.below_lower_bound_broadcast
     app.state.below_lower_bound_daily_public_cap = snapshot.below_lower_bound_daily_public_cap
+    app.state.brand_deal_cooldown_minutes = snapshot.brand_deal_cooldown_minutes
     if meta is not None:
         app.state.rules_meta = meta
     if target is not None:
@@ -546,6 +557,7 @@ def _validate_reload_transition(
         ("require_spec_unit_in_gate", False),
         ("below_lower_bound_broadcast", False),
         ("below_lower_bound_daily_public_cap", 3),
+        ("brand_deal_cooldown_minutes", 0),
     ):
         if field_name in new_present:
             continue
@@ -725,6 +737,9 @@ async def reload_runtime_rules(app: FastAPI) -> dict[str, Any]:
                 "summary": f"重载失败，继续使用原规则（{reason}）",
                 "builtin_enabled": old_info.get("builtin_enabled", 0),
                 "custom_enabled": old_info.get("custom_enabled", 0),
+                "brand_deal_cooldown_minutes": old_info.get(
+                    "brand_deal_cooldown_minutes", 0
+                ),
                 "warnings_total": old_info.get("warnings_total", 0),
                 "warnings": [],
             }
@@ -914,6 +929,64 @@ async def _send_llm_config_alert(app: FastAPI, *, status_code: int | None, event
         logger.warning("DeepSeek 配置异常提醒发送失败")
 
 
+async def _prepare_wecom_final_image(
+    media_fetcher: Any,
+    trusted_product_image: Any,
+    card_snapshot: Any,
+    *,
+    source_kind: str,
+    deadline: float | None = None,
+    clock: Any = None,
+) -> Any:
+    """Verify/reuse the exact final WeCom image object without touching TG cache."""
+    if trusted_product_image is None or not isinstance(card_snapshot, dict):
+        return None
+    orig_url = getattr(trusted_product_image, "url", None)
+    if not isinstance(orig_url, str) or not orig_url:
+        return None
+    snap_main = card_snapshot.get("main_image_url") or ""
+    if not isinstance(snap_main, str) or orig_url != snap_main:
+        return None
+    if not image_dimensions_ok(trusted_product_image):
+        return None
+    unwrapped = unwrap_trusted_wecom_image_url(orig_url)
+    if not unwrapped:
+        return None
+    try:
+        orig_host = (urllib.parse.urlsplit(orig_url).hostname or "").lower()
+    except ValueError:
+        return None
+    is_proxy = orig_host in WECOM_IMAGE_PROXY_HOSTS
+    if source_kind == "webhook" and not is_proxy:
+        if not wecom_webhook_direct_image_allowed(orig_url):
+            return None
+    if is_wecom_detail_image_collision(card_snapshot, orig_url, unwrapped):
+        return None
+    if not is_proxy:
+        # Direct original == final URL; the already downloaded trusted object is
+        # the verified credential and must not trigger another request.
+        return trusted_product_image
+    verify_fn = getattr(media_fetcher, "verify_wecom_cover_image", None)
+    if not callable(verify_fn):
+        return None
+    try:
+        final_image = await verify_fn(unwrapped, deadline=deadline)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("企微封面最终图核验异常（已降级文字卡）：%s", type(exc).__name__)
+        return None
+    if final_image is None:
+        return None
+    if getattr(final_image, "url", None) != unwrapped:
+        return None
+    if not image_dimensions_ok(final_image):
+        return None
+    if is_wecom_detail_image_collision(card_snapshot, getattr(final_image, "url", None)):
+        return None
+    return final_image
+
+
 def _current_app_rules_snapshot(app: FastAPI) -> RuntimeRulesSnapshot | None:
     snapshot = getattr(app.state, "rules_snapshot", None)
     if isinstance(snapshot, RuntimeRulesSnapshot):
@@ -1059,11 +1132,15 @@ async def _process_pending_event(
             warnings=[],
             source="legacy",
         )
+    event_rules_snapshot = snapshot
     prompt_version = snapshot.prompt_version
     runtime_rules = snapshot.rules
     custom_categories = snapshot.custom_categories
     cold_start_baselines = snapshot.cold_start_baselines
     effective_dairy_import_only = bool(snapshot.dairy_import_only)
+    effective_brand_cooldown_minutes = int(
+        getattr(event_rules_snapshot, "brand_deal_cooldown_minutes", 0) or 0
+    )
 
     try:
         deal = _deal_from_event_row(row)
@@ -1316,6 +1393,7 @@ async def _process_pending_event(
             rules=runtime_rules,
             custom_categories=custom_categories,
             prompt_version=prompt_version,
+            brand_deal_cooldown_minutes=effective_brand_cooldown_minutes,
         )
     except asyncio.CancelledError:
         raise
@@ -1340,6 +1418,8 @@ async def _process_pending_event(
     # ONLY for confirmed live pushes (existing policy). Network work stays outside DB txns.
     media = None
     webhook_image = None
+    media_deadline: float | None = None
+    media_clock = None
     media_fetcher = getattr(app.state, "media_fetcher", None)
     if (
         runtime.enable_photo_cards
@@ -1347,15 +1427,28 @@ async def _process_pending_event(
         and outcome.notification is not None
         and outcome.notification.snapshot_data
         and media_fetcher is not None
+        and not bool(getattr(outcome, "brand_cooldown_suppressed", False))
     ):
+        raw_clock = getattr(media_fetcher, "_clock", None)
+        media_clock = raw_clock if callable(raw_clock) else time.monotonic
+        media_deadline = float(media_clock()) + 2.5
+
+        def _remaining_media_budget() -> float:
+            if media_deadline is None:
+                return 0.0
+            remain = media_deadline - float(media_clock())
+            return remain if remain > 0.05 else 0.0
+
         if getattr(deal, "url", ""):
-            try:
-                media = await media_fetcher.fetch_for_card(deal.url, budget=2.5)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug("公开原帖取图/取步骤异常（已降级纯文字卡片）", exc_info=True)
-                media = None
+            remaining = _remaining_media_budget()
+            if remaining > 0:
+                try:
+                    media = await media_fetcher.fetch_for_card(deal.url, budget=remaining)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug("公开原帖取图/取步骤异常（已降级纯文字卡片）", exc_info=True)
+                    media = None
         has_media_image = bool(
             media is not None
             and (
@@ -1366,9 +1459,15 @@ async def _process_pending_event(
             )
         )
         deal_images = [str(x) for x in (getattr(deal, "images", None) or []) if str(x or "").strip()]
-        if not has_media_image and deal_images and callable(getattr(media_fetcher, "fetch_webhook_image", None)):
+        remaining = _remaining_media_budget()
+        if (
+            not has_media_image
+            and deal_images
+            and remaining > 0
+            and callable(getattr(media_fetcher, "fetch_webhook_image", None))
+        ):
             try:
-                webhook_image = await media_fetcher.fetch_webhook_image(deal_images, budget=2.5)
+                webhook_image = await media_fetcher.fetch_webhook_image(deal_images, budget=remaining)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1427,6 +1526,7 @@ async def _process_pending_event(
                 rules=runtime_rules,
                 custom_categories=custom_categories,
                 prompt_version=prompt_version,
+                brand_deal_cooldown_minutes=effective_brand_cooldown_minutes,
             )
             if _reprice_improved(second_outcome):
                 outcome = second_outcome
@@ -1469,7 +1569,6 @@ async def _process_pending_event(
     notification: dict[str, Any] | None = None
     card_snapshot: dict[str, Any] | None = None
     blb_flag = False
-    event_rules_snapshot = snapshot
     if outcome.notification is not None:
         payload = outcome.notification
         blb_flag = bool(getattr(payload, "below_lower_bound", False))
@@ -1482,6 +1581,12 @@ async def _process_pending_event(
             "unit_price": payload.unit_price,
             "ttl_seconds": 7200,
             "card_id": str(event_id),
+            "ledger_eligible": bool(
+                getattr(outcome.calc, "ledger_eligible", False)
+            ) if outcome.calc is not None else True,
+            "display_only": bool(
+                getattr(outcome.calc, "display_only", False)
+            ) if outcome.calc is not None else False,
         }
         if payload.snapshot_data:
             snapshot = dict(payload.snapshot_data)
@@ -1569,12 +1674,37 @@ async def _process_pending_event(
             if wecom_allowed_to_send(runtime, wecom_client) and runtime.tg_enabled:
                 try:
                     trusted_product_image = None
-                    if webhook_image is None and media is not None:
+                    trusted_image_source = ""
+                    if webhook_image is not None:
+                        trusted_product_image = webhook_image
+                        trusted_image_source = "webhook"
+                    elif media is not None:
                         ref = getattr(media, "ref", None)
                         if ref is not None and str(getattr(ref, "source", "") or "") == "smzdm":
                             candidate = getattr(media, "product_image", None)
                             if candidate is not None:
                                 trusted_product_image = candidate
+                                trusted_image_source = "smzdm"
+                    final_product_image = None
+                    if (
+                        trusted_product_image is not None
+                        and runtime.enable_photo_cards
+                        and not runtime.dry_run
+                        and not blb_flag
+                        and str(card_snapshot.get("card_kind") or "").strip().lower()
+                        != "below_lower_bound"
+                        and str(card_snapshot.get("tier") or "").strip().lower()
+                        != "below_lower_bound"
+                        and media_fetcher is not None
+                    ):
+                        final_product_image = await _prepare_wecom_final_image(
+                            media_fetcher,
+                            trusted_product_image,
+                            card_snapshot,
+                            source_kind=trusted_image_source,
+                            deadline=media_deadline,
+                            clock=media_clock,
+                        )
                     source_article_id = None
                     if deal.url:
                         source_article_id = extract_xianbao_article_id(deal.url)
@@ -1583,9 +1713,13 @@ async def _process_pending_event(
                         runtime,
                         kind=notification_kind,
                         trusted_product_image=trusted_product_image,
+                        final_product_image=final_product_image,
+                        allow_trusted_direct_fallback=False,
                         source_article_id=source_article_id,
                         benchmark=getattr(outcome, "benchmark", None),
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     logger.warning("企业微信商品卡构建失败 event_id=%s（已跳过，不影响 TG）", event_id)
                     wecom_notification = None
@@ -1660,6 +1794,10 @@ async def _process_pending_event(
             blb_public_cap=int(
                 getattr(runtime_rules, "below_lower_bound_daily_public_cap", 3) or 0
             ),
+            brand_deal_cooldown_minutes=int(
+                getattr(event_rules_snapshot, "brand_deal_cooldown_minutes", 0) or 0
+            ),
+            clock=time.time,
         )
     except asyncio.CancelledError:
         raise
@@ -1868,7 +2006,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.13 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.14 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2177,7 +2315,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.13: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.14: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

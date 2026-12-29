@@ -34,6 +34,11 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from app.url_upgrade import (
+    is_trusted_official_article_upgrade,
+    upgrade_trusted_official_https,
+)
+
 logger = logging.getLogger("deal_monitor.xianbao_public")
 
 XIANBAO_BASE = "https://new.xianbao.fun"
@@ -260,6 +265,29 @@ def _safe_float(value: Any) -> float | None:
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
+def _normalize_public_url_field(value: Any, *, max_chars: int) -> str:
+    """Upgrade a public URL raw value, drop-over-limit whole, never truncate."""
+    if isinstance(value, str):
+        upgraded = upgrade_trusted_official_https(value)
+        if not isinstance(upgraded, str) or not upgraded:
+            return ""
+        if not is_trusted_official_article_upgrade(value, upgraded):
+            return ""
+        # Malformed framing (e.g. surrounding whitespace) must not be washed by trim.
+        if upgraded != upgraded.strip():
+            return ""
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in upgraded):
+            return ""
+        text = upgraded
+    else:
+        text = _safe_text(value)
+        if not text:
+            return ""
+    if len(text) > max_chars:
+        return ""
+    return text
+
+
 def normalize_rank_items(items: Any) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if not isinstance(items, list):
@@ -268,7 +296,7 @@ def normalize_rank_items(items: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         title = _safe_text(raw.get("title"))
-        url = _safe_text(raw.get("url"))
+        url = _normalize_public_url_field(raw.get("url"), max_chars=1900)
         if not title and not url:
             continue
         cat = raw.get("category")
@@ -312,7 +340,7 @@ def normalize_search_items(items: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         title = _safe_text(raw.get("title"))
-        url = _safe_text(raw.get("url"))
+        url = _normalize_public_url_field(raw.get("url"), max_chars=1900)
         if not title and not url:
             continue
         cat = raw.get("category")
@@ -815,7 +843,7 @@ class XianbaoPublicClient:
         return {
             "id": resp_id,
             "title": _clamp(article.get("title"), 240),
-            "url": _clamp(article.get("url"), 500),
+            "url": _normalize_public_url_field(article.get("url"), max_chars=500),
             "published_at": article.get("published_at")
             if isinstance(article.get("published_at"), (int, float)) else None,
             "published_text": _clamp(article.get("published_text"), 60),

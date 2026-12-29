@@ -199,7 +199,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
 ]
 
 HELP_TEXT = (
-    "💡 <b>deal-monitor 使用帮助（v1.1.13）</b>\n\n"
+    "💡 <b>deal-monitor 使用帮助（v1.1.14）</b>\n\n"
     "<b>【日常逛车】</b>\n"
     "<b>最近 [条数]</b>（<code>/recent 5</code>）：查看最新入站好价，默认 5 条、最多 10 条。\n"
     "<b>热榜 [今日|3小时]</b>（<code>/hot</code>）：线报酷公开热榜，默认 1 小时榜，可切今日或 3 小时榜。\n"
@@ -941,8 +941,8 @@ class TelegramBot:
     @property
     def startup_text(self) -> str:
         if self._dry_run:
-            return "✅ deal-monitor v1.1.13 已启动（实时监控 · 干跑采样模式）"
-        return "✅ deal-monitor v1.1.13 已启动（实时响铃推送模式）"
+            return "✅ deal-monitor v1.1.14 已启动（实时监控 · 干跑采样模式）"
+        return "✅ deal-monitor v1.1.14 已启动（实时响铃推送模式）"
 
     # ------------------------------------------------------------------ public
     async def start(self) -> None:
@@ -2541,6 +2541,12 @@ class TelegramBot:
             summary_esc = self._escape_clipped(data.get("summary") or "", 200, 300)
             if summary_esc:
                 lines.append(summary_esc)
+            if "brand_deal_cooldown_minutes" in data:
+                try:
+                    cooldown_minutes = int(data.get("brand_deal_cooldown_minutes", 0))
+                except (TypeError, ValueError):
+                    cooldown_minutes = 0
+                lines.append(f"同品牌近价冷却：{max(0, cooldown_minutes)} 分钟")
             warnings = data.get("warnings") or []
             if isinstance(warnings, list) and warnings:
                 lines.append("⚠️ 告警：")

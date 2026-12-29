@@ -19,6 +19,7 @@ import logging
 import math
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -35,6 +36,10 @@ from app.config import (
     parse_wecom_to_users,
 )
 from app.media_fetcher import validate_buy_url
+from app.url_upgrade import (
+    is_trusted_official_article_upgrade,
+    upgrade_trusted_official_https,
+)
 
 logger = logging.getLogger("deal_monitor.wecom")
 
@@ -49,6 +54,11 @@ WECOM_QUEUE_KINDS = frozenset(
 WECOM_TITLE_MAX_BYTES = 128
 WECOM_DESC_MAX_BYTES = 512
 WECOM_URL_MAX_BYTES = 2048
+WECOM_IMAGE_PROXY_HOSTS = frozenset(
+    {"img01.sogoucdn.com", "img02.sogoucdn.com", "img03.sogoucdn.com", "img04.sogoucdn.com"}
+)
+WECOM_WEBHOOK_DIRECT_IMAGE_HOSTS = frozenset({"l.guangdiu.com"})
+WECOM_IMAGE_VERIFY_TIMEOUT_SECONDS = 2.0
 WECOM_RETRY_DELAYS: tuple[int, ...] = (60, 180, 300)
 WECOM_MAX_QUEUE_TTL = 7200
 WECOM_DUPLICATE_CHECK_INTERVAL = 7200
@@ -316,6 +326,304 @@ def validate_wecom_url(url: Any) -> str | None:
     return urlunsplit(("https", netloc, path, parts.query, ""))
 
 
+_IMAGE_BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_IMAGE_WEBP_PATH_RE = re.compile(r"\.webp$", re.IGNORECASE)
+_IMAGE_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png)$", re.IGNORECASE)
+
+
+def _image_base_parts(url: Any) -> tuple[Any, str] | None:
+    """Strict HTTPS framing shared by image URL validation (no network)."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        encoded = url.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > WECOM_URL_MAX_BYTES:
+        return None
+    if url != url.strip():
+        return None
+    if "\\" in url or "#" in url:
+        return None
+    for ch in url:
+        code = ord(ch)
+        if code <= 32 or code == 127 or ch.isspace():
+            return None
+        if unicodedata.category(ch) in {"Cc", "Cf", "Cs"}:
+            return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https":
+        return None
+    if not parts.netloc or "@" in parts.netloc:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    host = parts.hostname or ""
+    if not host or host.endswith(".") or "%" in host:
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    if not _HOST_LABEL_RE.fullmatch(host):
+        return None
+    for suffix in _WECOM_PRIVATE_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return None
+    return parts, host
+
+
+def _image_path_is_safe(raw_path: str) -> bool:
+    if not raw_path or raw_path in {"/", "//"} or not raw_path.startswith("/"):
+        return False
+    if _IMAGE_BAD_PERCENT_RE.search(raw_path):
+        return False
+    for segment in raw_path.split("/"):
+        decoded = segment
+        for _ in range(2):
+            nxt = unquote(decoded)
+            if nxt == decoded:
+                break
+            decoded = nxt
+        if "/" in decoded or "\\" in decoded:
+            return False
+        if decoded.strip() in {".", ".."}:
+            return False
+    return True
+
+
+def _image_path_rejects_webp(raw_path: str) -> bool:
+    candidate = str(raw_path or "")
+    for _ in range(2):
+        if _IMAGE_WEBP_PATH_RE.search(candidate):
+            return True
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
+    return bool(_IMAGE_WEBP_PATH_RE.search(candidate))
+
+
+def _image_key_variants(raw_key: str) -> list[str]:
+    base = unicodedata.normalize("NFKC", str(raw_key)).strip().lower()
+    variants = [base]
+    cur = base
+    for _ in range(2):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        variants.append(nxt)
+        cur = nxt
+    return variants
+
+
+def _image_query_reject_keys(raw_query: str, *, allow_single_url: bool = False) -> bool:
+    """Return True when query is malformed or has sensitive/redirect keys."""
+    if not raw_query:
+        return False
+    if _IMAGE_BAD_PERCENT_RE.search(raw_query):
+        return True
+    try:
+        pairs = parse_qsl(raw_query, keep_blank_values=True)
+    except Exception:
+        return True
+    url_values: list[str] = []
+    for raw_key, raw_value in pairs:
+        key_variants = _image_key_variants(str(raw_key))
+        key = key_variants[0]
+        compact = re.sub(r"\s+", "", key)
+        # parse_qsl already decoded one layer; any leftover % means double encoding.
+        if "%" in key:
+            return True
+        looks_like_url_key = (
+            key == "url"
+            or compact == "url"
+            or any(variant == "url" for variant in key_variants[1:])
+        )
+        if looks_like_url_key:
+            if not allow_single_url or key != "url":
+                return True
+            value = str(raw_value or "")
+            if not value.strip():
+                return True
+            url_values.append(value)
+            continue
+        for variant in key_variants:
+            variant_compact = re.sub(r"\s+", "", variant)
+            if variant in WECOM_REDIRECT_KEYS or variant_compact in WECOM_REDIRECT_KEYS:
+                return True
+            if WECOM_BAD_QUERY_KEY_RE.search(variant) or WECOM_BAD_QUERY_KEY_RE.search(variant_compact):
+                return True
+    if allow_single_url and len(url_values) != 1:
+        return True
+    return False
+
+
+def _is_zdm_image_host(host: str) -> bool:
+    return host == "zdmimg.com" or host.endswith(".zdmimg.com")
+
+
+def unwrap_trusted_wecom_image_url(url: Any) -> str | None:
+    """Validate an image URL and unwrap one allowed Sogou proxy layer (no network).
+
+    Returns the final trusted direct URL (zdmimg.com for proxy input, or a validated
+    direct URL). Never returns a Sogou proxy URL. Any malformed/unsafe/nested input
+    returns None.
+    """
+    base = _image_base_parts(url)
+    if base is None:
+        return None
+    parts, host = base
+    raw = str(url)
+    if _image_query_reject_keys(parts.query, allow_single_url=(host in WECOM_IMAGE_PROXY_HOSTS)):
+        return None
+
+    if host in WECOM_IMAGE_PROXY_HOSTS:
+        if not _image_path_is_safe(parts.path or ""):
+            return None
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        url_values = [
+            str(raw_value or "")
+            for raw_key, raw_value in pairs
+            if unicodedata.normalize("NFKC", str(raw_key)).strip().lower() == "url"
+        ]
+        if len(url_values) != 1 or not url_values[0].strip():
+            return None
+        inner = url_values[0]
+        if "%25" in inner:
+            # Reject double-encoded nested/chained inner values.
+            return None
+        inner_base = _image_base_parts(inner)
+        if inner_base is None:
+            return None
+        inner_parts, inner_host = inner_base
+        if not _is_zdm_image_host(inner_host):
+            return None
+        inner_path = inner_parts.path or ""
+        if not _image_path_is_safe(inner_path):
+            return None
+        if _image_path_rejects_webp(inner_path):
+            return None
+        if not _IMAGE_EXT_RE.search(inner_path):
+            return None
+        if _image_query_reject_keys(inner_parts.query, allow_single_url=False):
+            return None
+        validated = validate_wecom_url(inner)
+        if not validated:
+            return None
+        # validate_wecom_url preserves host lower-case; ensure still trusted direct.
+        try:
+            vhost = (urlsplit(validated).hostname or "").lower()
+        except ValueError:
+            return None
+        if not _is_zdm_image_host(vhost):
+            return None
+        if vhost == "sogoucdn.com" or vhost.endswith(".sogoucdn.com"):
+            return None
+        return validated
+
+    if host == "sogoucdn.com" or host.endswith(".sogoucdn.com"):
+        return None
+    if not _image_path_is_safe(parts.path or ""):
+        return None
+    if _image_path_rejects_webp(parts.path or ""):
+        return None
+    validated = validate_wecom_url(raw)
+    return validated if validated else None
+
+
+def wecom_webhook_direct_image_allowed(url: Any) -> bool:
+    """Direct source allowlist for the new Webhook cover image path."""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if not host or host.endswith(".") or not _HOST_LABEL_RE.fullmatch(host):
+        return False
+    return host in WECOM_WEBHOOK_DIRECT_IMAGE_HOSTS or _is_zdm_image_host(host)
+
+
+def is_wecom_detail_image_collision(
+    snapshot: Any, *urls: Any
+) -> bool:
+    """True when any candidate URL safely matches the snapshot detail image."""
+    detail = _snapshot_get(snapshot, "detail_image_url")
+    if not isinstance(detail, str) or not detail.strip():
+        return False
+    detail_variants = _image_url_variants(detail)
+    if not detail_variants:
+        return False
+    for url in urls:
+        if not isinstance(url, str) or not url.strip():
+            continue
+        if _image_url_variants(url) & detail_variants:
+            return True
+    return False
+
+
+def image_dimensions_ok(image: Any) -> bool:
+    """True when mime/width/height meet WeCom news cover pixel gates."""
+    if image is None:
+        return False
+    mime = str(getattr(image, "mime", "") or "").strip().lower()
+    if mime not in {"image/jpeg", "image/png"}:
+        return False
+
+    def _dim(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(number) or number <= 0 or not number.is_integer():
+            return None
+        if number < 200:
+            return None
+        return number
+
+    width = _dim(getattr(image, "width", None))
+    height = _dim(getattr(image, "height", None))
+    if width is None or height is None:
+        return False
+    ratio = width / height
+    return 0.75 <= ratio <= 2.4
+
+
+def _image_url_variants(value: Any) -> set[str]:
+    if not isinstance(value, str) or not value.strip():
+        return set()
+    variants = {value}
+    try:
+        validated = validate_wecom_url(value)
+        if validated:
+            variants.add(validated)
+    except Exception:
+        pass
+    try:
+        unwrapped = unwrap_trusted_wecom_image_url(value)
+        if unwrapped:
+            variants.add(unwrapped)
+    except Exception:
+        pass
+    return variants
+
+
 def select_wecom_link(snapshot: Any) -> str | None:
     """Prefer validated buy_url, then verified public source_url."""
     get = (lambda k, d=None: snapshot.get(k, d)) if isinstance(snapshot, dict) else (
@@ -349,7 +657,12 @@ def select_wecom_link(snapshot: Any) -> str | None:
     if source_raw:
         if not _raw_clean(source_raw):
             return None
-        return validate_wecom_url(source_raw)
+        upgraded = upgrade_trusted_official_https(source_raw)
+        if not isinstance(upgraded, str):
+            return None
+        if not is_trusted_official_article_upgrade(source_raw, upgraded):
+            return None
+        return validate_wecom_url(upgraded)
     return None
 
 
@@ -651,7 +964,7 @@ def _desc_line3(snapshot: Any, kind: str | None, benchmark: Any = None) -> str |
         cold = _obj_get(benchmark, "cold_baseline_unit")
     cold_f = _positive_finite(cold)
     if cold_f is not None:
-        return f"▸ 参考：低于品类常识好价线 ¥{cold_f:.2f}{suffix_text}"
+        return f"▸ 冷启动参考：低于品类常识好价线 ¥{cold_f:.2f}{suffix_text}（本地账本积累中）"
     return None
 
 
@@ -661,7 +974,7 @@ def _desc_line4(snapshot: Any, kind: str | None) -> str | None:
     if any("调理" in flag or "拼接" in flag for flag in risk):
         warnings.append("⚠️ 调理拼接肉")
     if _snapshot_get(snapshot, "size_missing_warning"):
-        warnings.append("⚠️ 未标抽纸尺寸，请点开确认大小")
+        warnings.append("⚠️ 原文未标抽纸尺寸，请点开确认大小")
     if _is_below_lower_bound(snapshot):
         warnings.append("请核对原文总价和规格，本条未计入历史行情")
     elif kind == "spec_warning":
@@ -731,7 +1044,7 @@ def _describe_product(
             entries[4] = truncate_utf8(line4, WECOM_DESC_MAX_BYTES)
             remaining = 0
 
-    def _add_plain_line(key: int) -> None:
+    def _add_plain_line(key: int, *, atomic: bool = False) -> None:
         nonlocal remaining
         text = candidates.get(key)
         if not text:
@@ -740,14 +1053,25 @@ def _describe_product(
         available = remaining - sep
         if available <= 0:
             return
-        line = truncate_utf8(text, available)
+        if atomic:
+            # Cold-start reference must never be cut mid-amount/unit/parenthesis;
+            # omit the whole optional line when the full text does not fit.
+            if len(text.encode("utf-8")) > available:
+                return
+            line = text
+        else:
+            line = truncate_utf8(text, available)
         if not line:
             return
         entries[key] = line
         remaining -= sep + len(line.encode("utf-8"))
 
     for key in (2, 1, 3):
-        _add_plain_line(key)
+        line3_text = candidates.get(key) or ""
+        _add_plain_line(
+            key,
+            atomic=(key == 3 and line3_text.startswith("▸ 冷启动参考：")),
+        )
 
     line5 = candidates.get(5)
     if line5:
@@ -770,11 +1094,87 @@ def _describe_product(
     return ordered or "查看商品详情"
 
 
+def _select_verified_wecom_picurl(
+    snapshot: Any,
+    *,
+    trusted_product_image: Any,
+    final_product_image: Any,
+    allow_direct_fallback: bool,
+    photo_enabled: bool,
+) -> str | None:
+    if not photo_enabled or trusted_product_image is None:
+        return None
+    if _is_below_lower_bound(snapshot):
+        return None
+    orig_url = getattr(trusted_product_image, "url", None)
+    if not isinstance(orig_url, str) or not orig_url:
+        return None
+    snap_main = _snapshot_get(snapshot, "main_image_url") or ""
+    snap_detail = _snapshot_get(snapshot, "detail_image_url") or ""
+    if not isinstance(snap_main, str) or orig_url != snap_main:
+        return None
+    if not image_dimensions_ok(trusted_product_image):
+        return None
+    unwrapped_orig = unwrap_trusted_wecom_image_url(orig_url)
+    if not unwrapped_orig:
+        return None
+    try:
+        orig_host = (urlsplit(orig_url).hostname or "").lower()
+    except ValueError:
+        return None
+    is_proxy = orig_host in WECOM_IMAGE_PROXY_HOSTS
+    if final_product_image is None:
+        if is_proxy or not allow_direct_fallback:
+            return None
+        final_obj = trusted_product_image
+    else:
+        final_obj = final_product_image
+    if not image_dimensions_ok(final_obj):
+        return None
+    final_raw_url = getattr(final_obj, "url", None)
+    if not isinstance(final_raw_url, str) or not final_raw_url:
+        return None
+    if is_proxy:
+        # Proxy response metadata is never trusted; the final object must be
+        # fetched/verified from the unwrapped direct URL and match it exactly.
+        if final_obj is trusted_product_image:
+            return None
+        if final_raw_url != unwrapped_orig:
+            return None
+        final_validated = unwrap_trusted_wecom_image_url(final_raw_url)
+        if not final_validated or final_validated != unwrapped_orig:
+            return None
+        picurl = final_validated
+    else:
+        if final_raw_url != orig_url:
+            return None
+        final_validated = unwrap_trusted_wecom_image_url(final_raw_url)
+        if not final_validated or final_validated != unwrapped_orig:
+            return None
+        picurl = final_validated
+    try:
+        picurl = validate_wecom_url(picurl)
+    except Exception:
+        return None
+    if not picurl:
+        return None
+    detail_variants = _image_url_variants(snap_detail) if snap_detail else set()
+    if detail_variants:
+        orig_variants = _image_url_variants(orig_url) | {unwrapped_orig}
+        final_variants = _image_url_variants(final_raw_url) | {picurl}
+        if (orig_variants & detail_variants) or (final_variants & detail_variants):
+            return None
+    return picurl
+
+
 def render_wecom_product_card(
     snapshot: Any,
     *,
     url: str | None = None,
     trusted_product_image: Any = None,
+    final_product_image: Any = None,
+    verified_product_image: Any = None,
+    allow_trusted_direct_fallback: bool = True,
     photo_enabled: bool = True,
     kind: str | None = None,
     benchmark: Any = None,
@@ -801,24 +1201,16 @@ def render_wecom_product_card(
     title = _product_title(snapshot, normalized_kind, name, price_text)
     description = _describe_product(snapshot, kind=normalized_kind, benchmark=benchmark)
 
-    picurl: str | None = None
-    if photo_enabled and trusted_product_image is not None:
-        mime = str(getattr(trusted_product_image, "mime", "") or "").strip().lower()
-        img_url = getattr(trusted_product_image, "url", None)
-        img_url = img_url if isinstance(img_url, str) else ""
-        snap_main = _snapshot_get(snapshot, "main_image_url") or ""
-        snap_detail = _snapshot_get(snapshot, "detail_image_url") or ""
-        if (
-            mime in {"image/jpeg", "image/png"}
-            and img_url
-            and isinstance(snap_main, str)
-            and img_url == snap_main
-            and img_url != snap_detail
-            and len(img_url.encode("utf-8")) <= WECOM_URL_MAX_BYTES
-        ):
-            validated = validate_wecom_url(img_url)
-            if validated:
-                picurl = validated
+    final_obj = (
+        final_product_image if final_product_image is not None else verified_product_image
+    )
+    picurl = _select_verified_wecom_picurl(
+        snapshot,
+        trusted_product_image=trusted_product_image,
+        final_product_image=final_obj,
+        allow_direct_fallback=bool(allow_trusted_direct_fallback),
+        photo_enabled=photo_enabled,
+    )
 
     msgtype = "news" if picurl else "textcard"
     card: dict[str, Any] = {
@@ -841,7 +1233,10 @@ def render_wecom_watch_card(
     url: Any,
 ) -> dict[str, Any] | None:
     """Public watch card: only product title, trusted price, public source and link."""
-    link = validate_wecom_url(url if isinstance(url, str) else "")
+    upgraded = upgrade_trusted_official_https(url) if isinstance(url, str) else ""
+    if isinstance(url, str) and isinstance(upgraded, str) and not is_trusted_official_article_upgrade(url, upgraded):
+        upgraded = ""
+    link = validate_wecom_url(upgraded if isinstance(upgraded, str) else "")
     if not link:
         return None
     title_plain = _wecom_plain(title)
@@ -899,6 +1294,9 @@ def build_wecom_product_notification(
     *,
     kind: str | None = None,
     trusted_product_image: Any = None,
+    final_product_image: Any = None,
+    verified_product_image: Any = None,
+    allow_trusted_direct_fallback: bool = True,
     source_article_id: str | None = None,
     benchmark: Any = None,
 ) -> dict[str, Any] | None:
@@ -915,6 +1313,9 @@ def build_wecom_product_notification(
         kind=normalized_kind,
         benchmark=benchmark,
         trusted_product_image=trusted_product_image,
+        final_product_image=final_product_image,
+        verified_product_image=verified_product_image,
+        allow_trusted_direct_fallback=allow_trusted_direct_fallback,
         photo_enabled=bool(getattr(settings, "enable_photo_cards", False)),
     )
     if card is None:
@@ -1630,7 +2031,13 @@ def mock_preview_cards() -> dict[str, dict[str, Any]]:
     }
     textcard = render_wecom_product_card(summary, photo_enabled=False)
     mock_image = type(
-        "MockImage", (), {"mime": "image/jpeg", "url": "https://img.example.com/mock-main.jpg"}
+        "MockImage", (),
+        {
+            "mime": "image/jpeg",
+            "url": "https://img.example.com/mock-main.jpg",
+            "width": 640,
+            "height": 640,
+        },
     )()
     news = render_wecom_product_card(
         summary, trusted_product_image=mock_image, photo_enabled=True

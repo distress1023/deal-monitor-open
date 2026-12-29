@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any, Awaitable, Callable
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -81,6 +81,12 @@ MAX_IMAGE_BYTES = 3 * 1024 * 1024
 DEFAULT_BUDGET_SECONDS = 2.5
 DEFAULT_MIN_INTERVAL_SECONDS = 1.0
 MAX_IMAGE_DIMENSION = 12000
+VERIFIED_WECOM_IMAGE_TIMEOUT_SECONDS = 2.0
+VERIFIED_IMAGE_URL_MAX_CHARS = 2000
+_IMAGE_HOST_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -330,6 +336,81 @@ def validate_image_url(
         return False
     if check_dns and not _host_has_public_dns(host, resolver):
         return False
+    return True
+
+
+def _validate_strict_zdm_image_url(url: Any) -> bool:
+    """Strict framing/host/path validation for the WeCom final inner image."""
+    if not isinstance(url, str) or not url:
+        return False
+    if url != url.strip() or len(url) > VERIFIED_IMAGE_URL_MAX_CHARS:
+        return False
+    if "\\" in url or "#" in url:
+        return False
+    if any(ord(ch) <= 32 or ch.isspace() or ord(ch) == 127 for ch in url):
+        return False
+    if _BAD_PERCENT_RE.search(url):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    if not parts.netloc or "@" in parts.netloc:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parts.hostname or "").lower()
+    if not host or host.endswith(".") or "%" in host:
+        return False
+    if host != IMAGE_HOST_EXACT and not host.endswith(IMAGE_HOST_SUFFIX):
+        return False
+    if not _IMAGE_HOST_LABEL_RE.fullmatch(host):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    path = parts.path or ""
+    if not path or path in {"/", "//"} or not path.startswith("/"):
+        return False
+    for segment in path.split("/"):
+        decoded = segment
+        for _ in range(2):
+            nxt = unquote(decoded)
+            if nxt == decoded:
+                break
+            decoded = nxt
+        if "/" in decoded or "\\" in decoded:
+            return False
+        if decoded.strip() in {".", ".."}:
+            return False
+    if path.lower().endswith(".webp"):
+        return False
+    if not re.search(r"\.(?:jpg|jpeg|png)$", path, re.IGNORECASE):
+        return False
+    try:
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except Exception:
+        return False
+    for key, _value in pairs:
+        low = str(key or "").strip().lower()
+        if low in {
+            "url", "u", "to", "target", "redirect", "redirect_uri", "redirect_url",
+            "next", "return", "returnurl", "return_url", "goto", "jump", "link",
+            "href", "continue", "callback",
+        }:
+            return False
+        if any(tok in low for tok in ("token", "secret", "sign", "auth", "password", "session", "key")):
+            return False
     return True
 
 
@@ -888,6 +969,9 @@ class MediaFetcher:
         self._last_article_request = -1e9
         self._image_cache: dict[str, DownloadedImage] = {}
         self._image_cache_order: list[str] = []
+        # Separate verified cache for WeCom-inner images; never touches TG image cache.
+        self._verified_wecom_image_cache: dict[str, DownloadedImage] = {}
+        self._verified_wecom_image_order: list[str] = []
 
     async def aclose(self) -> None:
         try:
@@ -1096,6 +1180,123 @@ class MediaFetcher:
             if image is not None:
                 return image
         return None
+
+    def _cache_verified_wecom_image(self, image: DownloadedImage) -> None:
+        self._verified_wecom_image_cache[image.url] = image
+        self._verified_wecom_image_order.append(image.url)
+        while len(self._verified_wecom_image_order) > 24:
+            old = self._verified_wecom_image_order.pop(0)
+            if old != image.url:
+                self._verified_wecom_image_cache.pop(old, None)
+
+    async def verify_wecom_cover_image(
+        self,
+        url: str,
+        *,
+        deadline: float | None = None,
+        budget: float | None = None,
+    ) -> DownloadedImage | None:
+        """Strictly fetch/verify one final WeCom direct image (zdmimg only).
+
+        Independent short timeout, shared deadline budget, strict fail-closed
+        public DNS off the event loop, no redirects, streamed byte cap and
+        separate cache. Never logs the URL/query.
+        """
+        if not _validate_strict_zdm_image_url(url):
+            return None
+        cached = self._verified_wecom_image_cache.get(url)
+        if cached is not None:
+            return cached
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return None
+        try:
+            ips = await asyncio.to_thread(_resolve_host_ips, host, self._resolver)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if not ips or not _all_public_ips(ips):
+            return None
+        now = float(self._clock())
+        if deadline is None:
+            total_budget = float(self._timeout if budget is None else budget)
+            deadline = now + max(0.01, total_budget)
+        remaining = float(deadline) - now
+        if remaining <= 0.05:
+            return None
+        timeout = min(
+            float(self._timeout),
+            VERIFIED_WECOM_IMAGE_TIMEOUT_SECONDS,
+            remaining,
+        )
+        if timeout <= 0.05:
+            return None
+        max_bytes = int(self._max_image_bytes)
+
+        async def _stream_once() -> DownloadedImage | None:
+            async with self._client.stream(
+                "GET", url, timeout=httpx.Timeout(timeout)
+            ) as response:
+                if response.status_code != 200:
+                    return None
+                declared = response.headers.get("content-length")
+                if declared is not None and declared.strip().isdigit():
+                    if int(declared.strip()) > max_bytes:
+                        return None
+                content_type = (
+                    (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+                )
+                if content_type and content_type not in {"image/jpeg", "image/png"}:
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return None
+                    chunks.append(chunk)
+                content = b"".join(chunks)
+                if not content or len(content) > max_bytes:
+                    return None
+                detected = detect_image_type(content)
+                if detected not in {"image/jpeg", "image/png"}:
+                    return None
+                if content_type and content_type != detected:
+                    return None
+                dims = read_image_dimensions(content, detected)
+                if not dims:
+                    return None
+                width, height = dims
+                if (
+                    width <= 0
+                    or height <= 0
+                    or width > MAX_IMAGE_DIMENSION
+                    or height > MAX_IMAGE_DIMENSION
+                ):
+                    return None
+                return DownloadedImage(
+                    content=content,
+                    mime=detected,
+                    width=int(width),
+                    height=int(height),
+                    url=url,
+                )
+
+        try:
+            image = await asyncio.wait_for(_stream_once(), timeout=timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("企微封面核验停止：%s", type(exc).__name__)
+            return None
+        if image is None:
+            return None
+        self._cache_verified_wecom_image(image)
+        return image
 
     async def fetch_for_card(
         self, article_url: str, *, budget: float | None = None

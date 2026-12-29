@@ -328,7 +328,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         if not compose_path.is_file() or not env_path.is_file():
             # Container test sandbox mounts only app/tests/config; verify version there.
             import app
-            self.assertEqual(app.__version__, "1.1.13")
+            self.assertEqual(app.__version__, "1.1.14")
             return
         compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
         core_env = compose["services"]["deal-monitor"]["environment"]
@@ -340,7 +340,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         env_example = env_path.read_text(encoding="utf-8")
         for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USERS", "WECOM_PROXY_URL"):
             self.assertIn(f"{key}=\n", env_example)
-        self.assertIn('deal-monitor:1.1.13', json.dumps(compose, ensure_ascii=False))
+        self.assertIn('deal-monitor:1.1.14', json.dumps(compose, ensure_ascii=False))
 
     def test_public_url_validation_and_link_priority(self):
         valid = [
@@ -411,9 +411,11 @@ class WeComConfigAndCardTests(unittest.TestCase):
 
         img_url = "https://img.example.com/main.jpg"
         class Img:
-            def __init__(self, mime: str, url: str = img_url):
+            def __init__(self, mime: str, url: str = img_url, width: int = 640, height: int = 640):
                 self.mime = mime
                 self.url = url
+                self.width = width
+                self.height = height
 
         snap_img = _snapshot(main_image_url=img_url, detail_image_url=None)
         news = render_wecom_product_card(snap_img, trusted_product_image=Img("image/jpeg"), photo_enabled=True)
@@ -537,7 +539,10 @@ class WeComConfigAndCardTests(unittest.TestCase):
         snap_photo = _snapshot(
             main_image_url=img_url, platform="<b>示例商城</b>", spec_summary="<i>5kg</i>",
         )
-        dummy_img = type("Img", (), {"mime": "image/jpeg", "url": img_url})()
+        dummy_img = type(
+            "Img", (),
+            {"mime": "image/jpeg", "url": img_url, "width": 640, "height": 640},
+        )()
         for settings, photo, expected_type in (
             (on_settings, dummy_img, "news"),
             (off_settings, dummy_img, "textcard"),
@@ -681,7 +686,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         desc = card["description"]
         for warning in (
             "⚠️ 调理拼接肉",
-            "⚠️ 未标抽纸尺寸，请点开确认大小",
+            "⚠️ 原文未标抽纸尺寸，请点开确认大小",
             "⚠️ 规格/到手价证据不足，请点开核对",
             "⚠️ 限区：示例地区除外",
         ):
@@ -747,7 +752,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
 
         # 4. Cold baseline fallback.
         d = render_desc({"cold_baseline_unit": 4.9})
-        self.assertIn("▸ 参考：低于品类常识好价线 ¥4.90/斤", d)
+        self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥4.90/斤（本地账本积累中）", d)
 
         # Non-finite values ignored and fall through safely.
         d = render_desc(
@@ -757,7 +762,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
             },
             benchmark={"local_days": 3, "median_unit": float("nan")},
         )
-        self.assertIn("▸ 参考：低于品类常识好价线 ¥4.90/斤", d)
+        self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥4.90/斤（本地账本积累中）", d)
         self.assertNotIn("近期参考", d)
         self.assertNotIn("同类参考", d)
 
@@ -796,7 +801,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         )["description"]
         self.assertLessEqual(len(desc_tight.encode("utf-8")), 512)
         self.assertIn("⚠️ 调理拼接肉", desc_tight)
-        self.assertIn("⚠️ 未标抽纸尺寸，请点开确认大小", desc_tight)
+        self.assertIn("⚠️ 原文未标抽纸尺寸，请点开确认大小", desc_tight)
         self.assertIn("⚠️ 限区：", desc_tight)
         # Tight budget leaves <9B body budget for Line 5 -> whole line omitted (no dangling prefix).
         self.assertNotIn("▸ 怎么买：", desc_tight)
@@ -819,7 +824,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         self.assertLessEqual(len(desc_all.encode("utf-8")), 512)
         for warning in (
             "⚠️ 调理拼接肉",
-            "⚠️ 未标抽纸尺寸，请点开确认大小",
+            "⚠️ 原文未标抽纸尺寸，请点开确认大小",
             "⚠️ 规格/到手价证据不足，请点开核对",
             "⚠️ 限区：",
         ):
@@ -1971,16 +1976,19 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return self
 
         class WebhookOnlyMedia:
+            def __init__(self, image_url):
+                self.image_url = image_url
+
             async def fetch_for_card(self, url, budget=None):
                 return None
 
             async def fetch_webhook_image(self, urls, budget=None):
                 return DownloadedImage(
                     content=b"\xff\xd8\xff\xd9", mime="image/jpeg", width=640, height=640,
-                    url="https://img.example.com/fallback.jpg",
+                    url=self.image_url,
                 )
 
-        async def run_event(media_obj, *, enable_photo=True):
+        async def run_event(media_obj, *, enable_photo=True, images=None):
             local_db = str(tmp / f"main-{len(list(tmp.glob('main-*')))}.db")
             init_db(local_db)
             settings = _settings(
@@ -1996,7 +2004,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
             payload = {
                 "title": "三全 猪肉水饺 500g 8元", "summary": "实付8元", "price_raw": "8",
                 "url": "https://www.smzdm.com/p/900000001/",
-                "images": ["https://img.example.com/fallback.jpg"],
+                "images": images or ["https://img.example.com/fallback.jpg"],
             }
             deal = parse_xianbao_payload(payload)
             eid = insert_event(
@@ -2021,9 +2029,22 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
         rows_off = await run_event(TrustedMedia(), enable_photo=False)
         self.assertEqual(json.loads(rows_off[1]["reply_markup_json"])["wecom"]["msgtype"], "textcard")
 
-        rows_wh = await run_event(WebhookOnlyMedia(), enable_photo=True)
-        self.assertEqual(json.loads(rows_wh[1]["reply_markup_json"])["wecom"]["msgtype"], "textcard")
-        self.assertNotIn("picurl", json.loads(rows_wh[1]["reply_markup_json"])["wecom"])
+        # Positive Webhook fallback: allowed direct host + exact verified URL -> news.
+        wh_url = "https://l.guangdiu.com/fallback.jpg"
+        rows_wh = await run_event(
+            WebhookOnlyMedia(wh_url), enable_photo=True, images=[wh_url],
+        )
+        wh_meta = json.loads(rows_wh[1]["reply_markup_json"])["wecom"]
+        self.assertEqual(wh_meta["msgtype"], "news")
+        self.assertEqual(wh_meta["picurl"], wh_url)
+        # Unknown webhook image domain remains text-only (no picurl).
+        unknown_url = "https://img.example.com/fallback.jpg"
+        rows_wh_bad = await run_event(
+            WebhookOnlyMedia(unknown_url), enable_photo=True, images=[unknown_url],
+        )
+        bad_meta = json.loads(rows_wh_bad[1]["reply_markup_json"])["wecom"]
+        self.assertEqual(bad_meta["msgtype"], "textcard")
+        self.assertNotIn("picurl", bad_meta)
 
         # Main analysis direct watch path via commit_event_outcome with no TG recipients but WeCom on.
         db_wd = self._db(tmp / "watchdirect")
@@ -2071,7 +2092,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(logging.NullHandler())
-        self.assertEqual(data["version"], "1.1.13")
+        self.assertEqual(data["version"], "1.1.14")
         self.assertEqual(
             set(data["wecom"].keys()),
             {"configured", "partially_configured", "ready", "allowed", "recipients", "custom_proxy", "reason"},

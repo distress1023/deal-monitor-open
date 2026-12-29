@@ -956,7 +956,7 @@ KNOWN_RULE_KEYS: frozenset[str] = frozenset(
         "disabled_categories", "category_allowed_brands", "category_blocked_terms",
         "strict_brand_whitelist", "custom_categories",
         "require_spec_unit_in_gate", "steal_radar", "below_lower_bound_broadcast",
-        "below_lower_bound_daily_public_cap",
+        "below_lower_bound_daily_public_cap", "brand_deal_cooldown_minutes",
     }
 )
 _LIST_RULE_FIELDS = frozenset(
@@ -979,7 +979,11 @@ _BOOL_RULE_FIELDS = frozenset({
 })
 _CRITICAL_KEYS = (
     _LIST_RULE_FIELDS | _STR_LIST_MAP_FIELDS | _JSON_MAP_FIELDS
-    | _BOOL_RULE_FIELDS | {"custom_categories", "steal_radar", "below_lower_bound_daily_public_cap"}
+    | _BOOL_RULE_FIELDS
+    | {
+        "custom_categories", "steal_radar", "below_lower_bound_daily_public_cap",
+        "brand_deal_cooldown_minutes",
+    }
 )
 
 
@@ -1092,6 +1096,9 @@ def _validate_critical_types(data: dict[str, Any]) -> None:
         elif field_name == "below_lower_bound_daily_public_cap":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("关键字段类型错误：below_lower_bound_daily_public_cap 需为整数")
+        elif field_name == "brand_deal_cooldown_minutes":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("关键字段类型错误：brand_deal_cooldown_minutes 需为整数")
         elif field_name == "version":
             if not isinstance(value, (str, int, float)):
                 raise ValueError("关键字段类型错误：version")
@@ -1144,11 +1151,32 @@ class RuleSet:
     steal_radar_warnings: list[str] = field(default_factory=list)
     below_lower_bound_broadcast: bool = False
     below_lower_bound_daily_public_cap: int = 3
+    # v1.1.14: same-category/same-brand near-price cooldown (0 = disabled, max 1440)
+    brand_deal_cooldown_minutes: int = 0
+    brand_deal_cooldown_warnings: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuleSet":
         rules, _meta = _rules_from_dict_with_meta(data)
         return rules
+
+
+def _parse_brand_deal_cooldown_minutes(
+    data: dict[str, Any], warnings: list[str]
+) -> int:
+    if "brand_deal_cooldown_minutes" not in data:
+        return 0
+    raw = data.get("brand_deal_cooldown_minutes")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError("关键字段类型错误：brand_deal_cooldown_minutes 需为整数")
+    value = int(raw)
+    if value < 0:
+        warnings.append("brand_deal_cooldown_minutes 低于范围 [0, 1440]，已收敛为 0")
+        return 0
+    if value > 1440:
+        warnings.append("brand_deal_cooldown_minutes 超出范围 [0, 1440]，已收敛为 1440")
+        return 1440
+    return value
 
 
 def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str, Any]]:
@@ -1207,6 +1235,10 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
                     f"below_lower_bound_daily_public_cap 超出范围 [0, 100]，已收敛为 {clamped}"
                 )
             blb_cap = clamped
+    brand_cooldown_warnings: list[str] = []
+    brand_cooldown_minutes = _parse_brand_deal_cooldown_minutes(
+        data, brand_cooldown_warnings
+    )
     rules = RuleSet(
         version=str(data.get("version", "2")),
         hard_blacklist=_clean_str_list(data.get("hard_blacklist")),
@@ -1241,6 +1273,8 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         steal_radar_warnings=[*steal_warnings, *blb_warnings],
         below_lower_bound_broadcast=blb_broadcast,
         below_lower_bound_daily_public_cap=blb_cap,
+        brand_deal_cooldown_minutes=brand_cooldown_minutes,
+        brand_deal_cooldown_warnings=brand_cooldown_warnings,
     )
     meta = {
         "present_keys": {str(k) for k in data.keys() if isinstance(k, str)},
@@ -1333,6 +1367,10 @@ def summarize_rules(
     if not isinstance(radar, dict):
         radar = _default_steal_radar()
     warning_list = [str(w) for w in (warnings or []) if str(w).strip()]
+    for internal_warning in getattr(rules, "brand_deal_cooldown_warnings", []) or []:
+        text = str(internal_warning or "").strip()
+        if text and text not in warning_list:
+            warning_list.append(text)
     summary_text = (
         f"内置启用 {builtin_enabled}/{len(builtin_set)}，"
         f"自定义 {custom_enabled}/{len(custom_set)}，停用 {len(disabled)}；"
@@ -1341,6 +1379,7 @@ def summarize_rules(
         f"白名单品类 {whitelist_categories}；门禁词 {len(rules.gate_blocklist)}；"
         f"别名键 {len(rules.brand_aliases)}；"
         f"规格门禁={'开' if getattr(rules, 'require_spec_unit_in_gate', False) else '关'}；"
+        f"同品牌近价冷却={int(getattr(rules, 'brand_deal_cooldown_minutes', 0) or 0)}分钟；"
         f"大漏雷达={'开' if radar.get('enabled') else '关'}；"
         f"警告 {len(warning_list)}"
     )
@@ -1366,6 +1405,9 @@ def summarize_rules(
         "below_lower_bound_broadcast": bool(getattr(rules, "below_lower_bound_broadcast", False)),
         "below_lower_bound_daily_public_cap": int(
             getattr(rules, "below_lower_bound_daily_public_cap", 3) or 0
+        ),
+        "brand_deal_cooldown_minutes": int(
+            getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
         ),
         "steal_radar_warnings_total": len(getattr(rules, "steal_radar_warnings", []) or []),
         "warnings_total": len(warning_list),

@@ -35,6 +35,12 @@ from app.db import connect, list_dynamic_blocklist
 from app.media_fetcher import extract_buy_url_from_text, validate_buy_url
 from app.wecom import build_wecom_watch_notification
 from app.prefilter import evaluate_blacklist, find_dynamic_block
+from app.identity_compat import lookup_identity_variants
+from app.url_upgrade import (
+    OFFICIAL_UPGRADE_HOSTS,
+    is_trusted_official_article_upgrade,
+    upgrade_trusted_official_https,
+)
 from app.xianbao_public import (
     XianbaoPublicError,
     XianbaoRateLimitError,
@@ -396,6 +402,30 @@ def build_watch_seen_key(watch_id: int, identity: str) -> str:
     return f"watch:{int(watch_id)}:{identity}"
 
 
+def _watch_seen_keys(watch_id: int, identity: str) -> list[str]:
+    return [
+        build_watch_seen_key(watch_id, variant)
+        for variant in lookup_identity_variants(identity)
+    ]
+
+
+def _find_watch_seen_row_conn(
+    cx: sqlite3.Connection, watch_id: int, identity: str
+) -> sqlite3.Row | None:
+    keys = _watch_seen_keys(watch_id, identity)
+    if not keys:
+        return None
+    placeholders = ",".join("?" for _ in keys)
+    rows = cx.execute(
+        f"SELECT * FROM watch_seen WHERE seen_key IN ({placeholders})",
+        tuple(keys),
+    ).fetchall()
+    if not rows:
+        return None
+    order = {key: idx for idx, key in enumerate(keys)}
+    return min(rows, key=lambda r: order.get(str(r["seen_key"]), 10_000))
+
+
 def _watch_norm_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return re.sub(r"\s+", " ", text).strip()
@@ -624,12 +654,11 @@ def get_watch_seen(
     identity = str(identity or "").strip()
     if not identity:
         return None
-    key = build_watch_seen_key(watch_id, identity)
     if conn is not None:
-        row = conn.execute("SELECT * FROM watch_seen WHERE seen_key = ? LIMIT 1", (key,)).fetchone()
+        row = _find_watch_seen_row_conn(conn, watch_id, identity)
         return dict(row) if row is not None else None
     with closing(connect(db_path)) as cx:
-        row = cx.execute("SELECT * FROM watch_seen WHERE seen_key = ? LIMIT 1", (key,)).fetchone()
+        row = _find_watch_seen_row_conn(cx, watch_id, identity)
     return dict(row) if row is not None else None
 
 
@@ -640,13 +669,31 @@ def is_watch_seen(db_path: str, watch_id: int, identity: str, *, conn: sqlite3.C
 def refresh_watch_seen_last_seen(
     db_path: str, watch_id: int, identity: str, now: int, *, conn: sqlite3.Connection | None = None
 ) -> None:
-    key = build_watch_seen_key(watch_id, identity)
-    sql = "UPDATE watch_seen SET last_seen_at = ? WHERE seen_key = ?"
+    keys = _watch_seen_keys(watch_id, str(identity or "").strip())
+    if not keys:
+        return
+    placeholders = ",".join("?" for _ in keys)
+    sql = f"UPDATE watch_seen SET last_seen_at = ? WHERE seen_key IN ({placeholders})"
+    params = (int(now), *keys)
     if conn is not None:
-        conn.execute(sql, (int(now), key))
+        conn.execute(sql, params)
         return
     with closing(connect(db_path)) as cx:
-        cx.execute(sql, (int(now), key))
+        cx.execute(sql, params)
+
+
+def _mark_watch_seen_notified_conn(
+    cx: sqlite3.Connection, watch_id: int, identity: str, now: int
+) -> None:
+    keys = _watch_seen_keys(watch_id, identity)
+    if not keys:
+        return
+    placeholders = ",".join("?" for _ in keys)
+    cx.execute(
+        f"UPDATE watch_seen SET notified_at = COALESCE(notified_at, ?), last_seen_at = ? "
+        f"WHERE seen_key IN ({placeholders})",
+        (int(now), int(now), *keys),
+    )
 
 
 def claim_watch_seen(
@@ -668,12 +715,27 @@ def claim_watch_seen(
         "VALUES (?, ?, ?, NULL, NULL, ?)"
     )
     params = (key, int(watch_id), int(now), int(now))
-    if conn is not None:
-        cur = conn.execute(sql, params)
-        return bool(cur.rowcount)
-    with closing(connect(db_path)) as cx:
+
+    def _run(cx: sqlite3.Connection) -> bool:
+        if _find_watch_seen_row_conn(cx, watch_id, identity) is not None:
+            return False
         cur = cx.execute(sql, params)
         return bool(cur.rowcount)
+
+    if conn is not None:
+        return _run(conn)
+    with closing(connect(db_path)) as cx:
+        try:
+            cx.execute("BEGIN IMMEDIATE")
+            claimed = _run(cx)
+            cx.execute("COMMIT")
+            return claimed
+        except Exception:
+            try:
+                cx.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
 
 
 def record_watch_over_price(
@@ -693,20 +755,21 @@ def record_watch_over_price(
     price_value = int(price_cents) if price_cents is not None else None
 
     def _run(cx: sqlite3.Connection) -> bool:
+        existing = _find_watch_seen_row_conn(cx, watch_id, identity)
+        if existing is not None:
+            cx.execute(
+                "UPDATE watch_seen SET last_seen_at = ?, last_price_cents = COALESCE(?, last_price_cents) "
+                "WHERE seen_key = ? AND notified_at IS NULL",
+                (int(now), price_value, existing["seen_key"]),
+            )
+            return False
         cur = cx.execute(
             "INSERT OR IGNORE INTO watch_seen "
             "(seen_key, watch_id, first_seen_at, last_seen_at, last_price_cents, notified_at) "
             "VALUES (?, ?, ?, NULL, ?, NULL)",
             (key, int(watch_id), int(now), price_value),
         )
-        if cur.rowcount:
-            return True
-        cx.execute(
-            "UPDATE watch_seen SET last_seen_at = ?, last_price_cents = COALESCE(?, last_price_cents) "
-            "WHERE seen_key = ? AND notified_at IS NULL",
-            (int(now), price_value, key),
-        )
-        return False
+        return bool(cur.rowcount)
 
     if conn is not None:
         return _run(conn)
@@ -781,6 +844,7 @@ def complete_watch_baseline(
         row = cx.execute(
             "SELECT id, baseline_status FROM custom_watches WHERE id = ?", (wid,)
         ).fetchone()
+        # baseline seeding keeps standard identities; legacy lookups cover old rows
         if row is None:
             return {"status": "missing", "seeded": 0}
         if str(row["baseline_status"] or WATCH_BASELINE_READY) != WATCH_BASELINE_PENDING:
@@ -820,8 +884,21 @@ def mark_watch_polled(db_path: str, watch_id: int, now: int) -> None:
 # Alert card rendering / enqueue
 # ---------------------------------------------------------------------------
 def _valid_http_url(raw: Any) -> str | None:
-    text = str(raw or "").strip()
-    if not text or len(text) > 1900 or any(ch.isspace() for ch in text):
+    if isinstance(raw, str):
+        original = raw
+        if not original or original != original.strip():
+            return None
+        upgraded = upgrade_trusted_official_https(original)
+        if not isinstance(upgraded, str) or not upgraded:
+            return None
+        if not is_trusted_official_article_upgrade(original, upgraded):
+            return None
+        text = upgraded
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+    if len(text) > 1900 or any(ch.isspace() or ord(ch) < 32 for ch in text):
         return None
     if not text.lower().startswith(("http://", "https://")):
         return None
@@ -834,6 +911,12 @@ def _valid_http_url(raw: Any) -> str | None:
         return None
     if parts.username or parts.password:
         return None
+    if parts.scheme.lower() == "http":
+        host_norm = str(parts.hostname or "").rstrip(".").lower()
+        # A failed upgrade for an official HTTP link must not be accepted as a
+        # generic HTTP URL via another cleaning path.
+        if host_norm in OFFICIAL_UPGRADE_HOSTS:
+            return None
     return text
 
 
@@ -1046,11 +1129,13 @@ def _enqueue_watch_alert_conn(
     if effective_wecom_ctx:
         try:
             item_source = watch_item_source(item)
+            raw_source_url = _get(item, "url") or _get(item, "source_url") or ""
+            wecom_source_url = _valid_http_url(raw_source_url) or ""
             wecom_payload = build_wecom_watch_notification(
                 title=_get(item, "title"),
                 price_cents=price_cents,
                 source_text=_SOURCE_CN.get(item_source, "线报"),
-                url=_get(item, "url") or _get(item, "source_url") or "",
+                url=wecom_source_url,
                 to_users=effective_wecom_ctx.get("to_users") or (),
                 binding=str(effective_wecom_ctx.get("binding") or ""),
                 source_article_id=watch_source_article_id(item),
@@ -1068,25 +1153,24 @@ def _enqueue_watch_alert_conn(
     identity = str(seen_identity or "").strip()
     if identity:
         seen_key = build_watch_seen_key(watch_id, identity)
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO watch_seen "
-            "(seen_key, watch_id, first_seen_at, last_seen_at, last_price_cents, notified_at) "
-            "VALUES (?, ?, ?, NULL, ?, ?)",
-            (seen_key, watch_id, int(timestamp), price_cents, int(timestamp)),
-        )
-        if cur.rowcount:
-            claimed_new = True
-        else:
+        existing = _find_watch_seen_row_conn(conn, watch_id, identity)
+        if existing is None:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO watch_seen "
+                "(seen_key, watch_id, first_seen_at, last_seen_at, last_price_cents, notified_at) "
+                "VALUES (?, ?, ?, NULL, ?, ?)",
+                (seen_key, watch_id, int(timestamp), price_cents, int(timestamp)),
+            )
+            if cur.rowcount:
+                claimed_new = True
+            else:
+                existing = _find_watch_seen_row_conn(conn, watch_id, identity)
+        if existing is not None:
             # One-time cross-limit alert: previously over-cap (notified_at IS NULL), now
             # priced within current max_price_cents and strictly below last_price_cents.
-            existing = conn.execute(
-                "SELECT notified_at, last_price_cents FROM watch_seen WHERE seen_key = ?",
-                (seen_key,),
-            ).fetchone()
             cross_ok = False
             if (
-                existing is not None
-                and existing["notified_at"] is None
+                existing["notified_at"] is None
                 and existing["last_price_cents"] is not None
                 and price_cents is not None
             ):
@@ -1110,7 +1194,10 @@ def _enqueue_watch_alert_conn(
             upd = conn.execute(
                 "UPDATE watch_seen SET notified_at = ?, last_seen_at = ?, last_price_cents = ? "
                 "WHERE seen_key = ? AND notified_at IS NULL",
-                (int(timestamp), int(timestamp), price_cents, seen_key),
+                (
+                    int(timestamp), int(timestamp), price_cents,
+                    existing["seen_key"],
+                ),
             )
             if not upd.rowcount:
                 return {
@@ -1271,7 +1358,7 @@ def _webhook_item(
 ) -> dict[str, Any]:
     return {
         "title": str(title or "").strip(),
-        "url": str(url or "").strip(),
+        "url": str(url or ""),
         "price_raw": price_raw,
         "summary": str(summary or ""),
         "content": str(content or ""),
@@ -1366,18 +1453,10 @@ def handle_webhook_watch_alerts(
             if seen_row.get("notified_at") is None and seen_row.get("last_price_cents") is not None:
                 if dry_run:
                     if conn is not None:
-                        conn.execute(
-                            "UPDATE watch_seen SET notified_at = COALESCE(notified_at, ?), "
-                            "last_seen_at = ? WHERE seen_key = ?",
-                            (timestamp, timestamp, build_watch_seen_key(wid, identity)),
-                        )
+                        _mark_watch_seen_notified_conn(conn, wid, identity, timestamp)
                     else:
                         with closing(connect(db_path)) as cx:
-                            cx.execute(
-                                "UPDATE watch_seen SET notified_at = COALESCE(notified_at, ?), "
-                                "last_seen_at = ? WHERE seen_key = ?",
-                                (timestamp, timestamp, build_watch_seen_key(wid, identity)),
-                            )
+                            _mark_watch_seen_notified_conn(cx, wid, identity, timestamp)
                     continue
                 if price_ok and price_cents is not None:
                     result = enqueue_watch_alert(
@@ -1467,10 +1546,14 @@ def record_watch_seen_for_deal(
             if claim_watch_seen(db_path, wid, identity, timestamp, conn=cx):
                 marked += 1
             else:
-                cx.execute(
-                    "UPDATE watch_seen SET notified_at = ?, last_seen_at = ? WHERE seen_key = ?",
-                    (timestamp, timestamp, build_watch_seen_key(wid, identity)),
-                )
+                keys = _watch_seen_keys(wid, identity)
+                if keys:
+                    placeholders = ",".join("?" for _ in keys)
+                    cx.execute(
+                        f"UPDATE watch_seen SET notified_at = ?, last_seen_at = ? "
+                        f"WHERE seen_key IN ({placeholders})",
+                        (timestamp, timestamp, *keys),
+                    )
         return marked
 
     if conn is not None:
@@ -1659,11 +1742,7 @@ async def patrol_watches_once(
 
             def _refresh_closed_on_dry_run() -> None:
                 with closing(connect(db_path)) as cx:
-                    cx.execute(
-                        "UPDATE watch_seen SET notified_at = COALESCE(notified_at, ?), "
-                        "last_seen_at = ? WHERE seen_key = ?",
-                        (timestamp, timestamp, build_watch_seen_key(wid, identity)),
-                    )
+                    _mark_watch_seen_notified_conn(cx, wid, identity, timestamp)
 
             if not watch_keyword_matches(keyword, title, rules=rules_obj):
                 _claim_filtered()

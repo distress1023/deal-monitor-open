@@ -33,6 +33,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.models import RawDeal
+from app.url_upgrade import (
+    is_trusted_official_article_upgrade,
+    upgrade_trusted_official_https,
+)
 
 SOURCE_UNKNOWN = "xianbao_unknown"
 SOURCE_ZDM = "xianbao_zdm"
@@ -118,6 +122,33 @@ def _first_text(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> str:
 def _first_url(text: str) -> str:
     match = _URL_RE.search(text or "")
     return match.group(0).rstrip(".,;") if match else ""
+
+
+def _first_url_field(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> str:
+    """Read an explicit URL field at its raw value before any trimming.
+
+    The HTTP->HTTPS upgrade is attempted only on an actual string value and
+    only before any strip/truncation. Invalid/unchanged values are returned
+    as-is so downstream strict validators reject them instead of a cleaned
+    URL being re-qualified.
+    """
+    for key in keys:
+        if key not in mapping:
+            continue
+        raw = mapping.get(key)
+        if isinstance(raw, str):
+            if not raw.strip():
+                continue
+            upgraded = upgrade_trusted_official_https(raw)
+            if not isinstance(upgraded, str):
+                return raw
+            if not is_trusted_official_article_upgrade(raw, upgraded):
+                return raw
+            return upgraded
+        text = _to_text(raw)
+        if text:
+            return text
+    return ""
 
 
 def _fallback_title(content: str, markdown: str, summary: str = "") -> str:
@@ -247,7 +278,7 @@ def parse_xianbao_payload(payload: Mapping[str, Any] | Any, raw_text: str = "") 
     category_raw = _first_text(data, _KEY_ALIASES["category_raw"])
     price_raw = _first_text(data, _KEY_ALIASES["price_raw"])
     author = _first_text(data, _KEY_ALIASES["author"])
-    url = _first_text(data, _KEY_ALIASES["url"])
+    url = _first_url_field(data, _KEY_ALIASES["url"])
     date = _first_text(data, _KEY_ALIASES["date"])
     time_text = _first_text(data, _KEY_ALIASES["time"])
     images = _extract_image_urls(data)
@@ -257,7 +288,15 @@ def parse_xianbao_payload(payload: Mapping[str, Any] | Any, raw_text: str = "") 
     if not title:
         title = _fallback_title(content, markdown, summary)
     if not url:
-        url = _first_url(content) or _first_url(markdown)
+        fallback_url = _first_url(content) or _first_url(markdown)
+        if fallback_url:
+            upgraded = upgrade_trusted_official_https(fallback_url)
+            if isinstance(upgraded, str) and is_trusted_official_article_upgrade(
+                fallback_url, upgraded
+            ):
+                url = upgraded
+            else:
+                url = fallback_url
     source = resolve_source(data, url=url)
 
     extra = {str(k): v for k, v in data.items() if str(k) not in _ALL_KNOWN_KEYS}

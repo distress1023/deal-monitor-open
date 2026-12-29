@@ -51,6 +51,7 @@ from app.db import (
     DECISION_DROPPED_NON_IMPORT,
     DECISION_DROPPED_NON_TARGET,
     DECISION_DROPPED_UNPRICEABLE,
+    check_brand_deal_cooldown,
     get_effective_category_state,
     is_item_muted,
 )
@@ -125,6 +126,7 @@ class NotificationPayload:
     unit_price: float | None = None
     snapshot_data: dict[str, Any] | None = None  # Phase 3.1 immutable card snapshot payload
     below_lower_bound: bool = False
+    brand_cooldown_suppressed: bool = False
 
 
 @dataclass
@@ -146,6 +148,9 @@ class AnalysisOutcome:
     notification: NotificationPayload | None = None
     deal_key: str | None = None
     category_mode: str = "normal"
+    brand_cooldown_suppressed: bool = False
+    brand_cooldown_precheck: bool = False
+    brand_cooldown_minutes: int = 0
 
 
 def _strong_signal(deal: RawDeal) -> bool:
@@ -268,6 +273,63 @@ def persist_analysis_side_effects(
                 raise
             logger.debug("严格行情落盘失败（已忽略）", exc_info=True)
     return outcome
+
+
+def _resolve_brand_cooldown_minutes(
+    brand_deal_cooldown_minutes: int | None, rules: RuleSet | None
+) -> int:
+    if brand_deal_cooldown_minutes is not None:
+        try:
+            return max(0, int(brand_deal_cooldown_minutes))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    try:
+        return max(0, int(getattr(rules, "brand_deal_cooldown_minutes", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _brand_cooldown_allows(
+    db_path: str,
+    *,
+    now: int,
+    minutes: int,
+    owner_chat_id: int | None,
+    kind: str | None,
+    calc: CalcResult | None,
+    dedup_key: str | None,
+    item_match_key: str | None,
+    event_id: int | None,
+) -> bool:
+    if minutes <= 0 or calc is None:
+        return True
+    if not (
+        getattr(calc, "ok", False)
+        and getattr(calc, "order_total_known", False)
+        and getattr(calc, "ledger_eligible", False)
+        and not getattr(calc, "display_only", False)
+    ):
+        return True
+    return check_brand_deal_cooldown(
+        db_path,
+        now=now,
+        minutes=minutes,
+        owner_chat_id=owner_chat_id,
+        kind=kind,
+        category=calc.category,
+        brand=calc.brand,
+        standard_unit_label=calc.standard_unit_label,
+        effective_unit_price=calc.effective_unit_price,
+        order_total_known=True,
+        ledger_eligible=True,
+        display_only=False,
+        calc_ok=True,
+        tissue_size=getattr(calc, "tissue_size", None),
+        same_item_key=dedup_key,
+        current_dedup_key=dedup_key,
+        item_match_key=item_match_key,
+        exclude_event_id=event_id,
+    )
 
 
 def _memory_classification(strict: AlertClassification | None = None) -> AlertClassification:
@@ -451,6 +513,8 @@ def _prepare_memory_drop_push(
     price_history_id: int | None = None,
     category_mode: str | None = None,
     allow_muted_hot: bool = False,
+    brand_deal_cooldown_minutes: int = 0,
+    event_id: int | None = None,
 ) -> tuple[NotificationPayload | None, str, AlertClassification]:
     """Gate a memory price-drop push; returns (payload, reason_suffix, classification)."""
     classification = _memory_classification()
@@ -476,6 +540,17 @@ def _prepare_memory_drop_push(
     price_yuan = _memory_price_yuan(memory_compare)
     if not check_deal_cooldown(db_path, dedup_key, price_yuan, now):
         return None, "price_drop_cooldown", classification
+    brand_suppressed = not _brand_cooldown_allows(
+        db_path,
+        now=now,
+        minutes=int(brand_deal_cooldown_minutes or 0),
+        owner_chat_id=chat_id,
+        kind="price_drop",
+        calc=calc,
+        dedup_key=dedup_key,
+        item_match_key=match_key,
+        event_id=event_id,
+    )
     payload = _build_deal_notification(
         deal=deal,
         analysis=analysis,
@@ -491,6 +566,9 @@ def _prepare_memory_drop_push(
         personal_compare=personal_compare,
         price_history_id=price_history_id,
     )
+    payload.brand_cooldown_suppressed = brand_suppressed
+    if brand_suppressed:
+        return payload, "brand_deal_cooldown_precheck", classification
     return payload, "price_drop_queued", classification
 
 
@@ -514,10 +592,14 @@ async def evaluate_analysis(
     rules: RuleSet | None = None,
     custom_categories: dict[str, Any] | None = None,
     prompt_version: str | None = None,
+    brand_deal_cooldown_minutes: int | None = None,
 ) -> AnalysisOutcome:
     llm_json = analysis.model_dump_json()
     resolved_custom = _resolved_custom_categories(rules, custom_categories)
     effective_prompt_version = str(prompt_version or PROMPT_VERSION)
+    effective_brand_minutes = _resolve_brand_cooldown_minutes(
+        brand_deal_cooldown_minutes, rules
+    )
     meta = dict(
         llm_json=llm_json,
         llm_model=llm_model,
@@ -663,14 +745,22 @@ async def evaluate_analysis(
                 now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
                 region_province=region_province, region_city=region_city,
                 region_hard_filter=region_hard_filter,
+                brand_deal_cooldown_minutes=effective_brand_minutes,
+                event_id=event_id,
             )
             reason += f";memory_price_drop;{drop_reason}"
+            brand_suppressed = bool(
+                notification is not None and notification.brand_cooldown_suppressed
+            )
             return AnalysisOutcome(
                 decision=DECISION_DROPPED_UNPRICEABLE,
                 reason=reason,
                 calc=calc,
                 classification=classification,
                 notification=notification,
+                brand_cooldown_suppressed=brand_suppressed,
+                brand_cooldown_precheck=brand_suppressed,
+                brand_cooldown_minutes=effective_brand_minutes,
                 **meta,
             )
         # v1.1.13 below-lower-bound anomaly warning (finite positive quote strictly below
@@ -752,14 +842,22 @@ async def evaluate_analysis(
                 now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
                 region_province=region_province, region_city=region_city,
                 region_hard_filter=region_hard_filter,
+                brand_deal_cooldown_minutes=effective_brand_minutes,
+                event_id=event_id,
             )
             reason = f"{reason};memory_price_drop;{drop_reason}"
+            brand_suppressed = bool(
+                notification is not None and notification.brand_cooldown_suppressed
+            )
             return AnalysisOutcome(
                 decision=DECISION_ANALYZED,
                 reason=reason,
                 calc=calc,
                 classification=classification,
                 notification=notification,
+                brand_cooldown_suppressed=brand_suppressed,
+                brand_cooldown_precheck=brand_suppressed,
+                brand_cooldown_minutes=effective_brand_minutes,
                 **meta,
             )
         if dry_run:
@@ -812,6 +910,11 @@ async def evaluate_analysis(
                 now=now, dry_run=dry_run, chat_id=chat_id, region_blocked=region_blocked,
                 region_province=region_province, region_city=region_city,
                 region_hard_filter=region_hard_filter,
+                brand_deal_cooldown_minutes=effective_brand_minutes,
+                event_id=event_id,
+            )
+            brand_suppressed = bool(
+                notification is not None and notification.brand_cooldown_suppressed
             )
             return AnalysisOutcome(
                 decision=DECISION_ANALYZED,
@@ -819,6 +922,9 @@ async def evaluate_analysis(
                 calc=calc,
                 classification=classification,
                 notification=notification,
+                brand_cooldown_suppressed=brand_suppressed,
+                brand_cooldown_precheck=brand_suppressed,
+                brand_cooldown_minutes=effective_brand_minutes,
                 **meta,
             )
         return AnalysisOutcome(
@@ -893,12 +999,18 @@ async def evaluate_analysis(
             # Genuine strict hot still breaks through a muted category; it is surfaced
             # as 🟢 降价提醒 (never falsely as 破底) while the memory drop is what triggered.
             allow_muted_hot=(classification.tier == "hot"),
+            brand_deal_cooldown_minutes=effective_brand_minutes,
+            event_id=event_id,
         )
-        mem_reason = (
-            f"push_queued:price_drop;{base_reason};memory_price_drop"
-            if notification is not None
-            else f"{drop_reason};{base_reason};memory_price_drop"
+        brand_suppressed = bool(
+            notification is not None and notification.brand_cooldown_suppressed
         )
+        if brand_suppressed:
+            mem_reason = f"brand_deal_cooldown_precheck;{base_reason};memory_price_drop"
+        elif notification is not None:
+            mem_reason = f"push_queued:price_drop;{base_reason};memory_price_drop"
+        else:
+            mem_reason = f"{drop_reason};{base_reason};memory_price_drop"
         return AnalysisOutcome(
             decision=DECISION_ANALYZED,
             reason=mem_reason,
@@ -912,6 +1024,9 @@ async def evaluate_analysis(
             category_mode=category_mode,
             notification=notification,
             deal_key=memory_alert_key(str(memory_compare.get("memory_key") or "")),
+            brand_cooldown_suppressed=brand_suppressed,
+            brand_cooldown_precheck=brand_suppressed,
+            brand_cooldown_minutes=effective_brand_minutes,
             **meta,
         )
     if classification.tier is None:
@@ -995,8 +1110,21 @@ async def evaluate_analysis(
             item_match_key=match_key,
             category_mode=category_mode,
             deal_key=deal_key,
+            brand_cooldown_minutes=effective_brand_minutes,
             **meta,
         )
+
+    brand_suppressed = not _brand_cooldown_allows(
+        db_path,
+        now=now,
+        minutes=effective_brand_minutes,
+        owner_chat_id=chat_id,
+        kind=classification.tier,
+        calc=calc,
+        dedup_key=deal_key,
+        item_match_key=match_key,
+        event_id=event_id,
+    )
 
     personal_compare = build_personal_compare(db_path, analysis, calc, now=now, deal=deal)
     snapshot_data = build_card_snapshot_data(
@@ -1018,10 +1146,15 @@ async def evaluate_analysis(
         region_city=region_city,
         region_hard_filter=region_hard_filter,
     )
+    outcome_reason = (
+        f"brand_deal_cooldown_precheck;{base_reason}"
+        if brand_suppressed
+        else f"push_queued:{classification.tier};{base_reason}"
+    )
     # NOTE: delivery cooldown is written by mark_notification_sent() only after confirmed send.
     return AnalysisOutcome(
         decision=DECISION_ANALYZED,
-        reason=f"push_queued:{classification.tier};{base_reason}",
+        reason=outcome_reason,
         calc=calc,
         benchmark=benchmark,
         classification=classification,
@@ -1038,7 +1171,11 @@ async def evaluate_analysis(
             dedup_key=deal_key,
             unit_price=float(calc.effective_unit_price),
             snapshot_data=snapshot_data,
+            brand_cooldown_suppressed=brand_suppressed,
         ),
         deal_key=deal_key,
+        brand_cooldown_suppressed=brand_suppressed,
+        brand_cooldown_precheck=brand_suppressed,
+        brand_cooldown_minutes=effective_brand_minutes,
         **meta,
     )

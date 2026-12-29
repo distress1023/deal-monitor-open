@@ -16,8 +16,10 @@ No existing data is ever dropped or cleared. Phase 2.1 additions:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +27,7 @@ from typing import Any
 
 from app.models import RawDeal
 from app.prefilter import PrefilterResult, find_dynamic_block
+from app.identity_compat import lookup_identity_variants
 
 WECOM_QUEUE_PREFIX = "wecom:"
 WECOM_PRODUCT_QUEUE_KINDS = frozenset(
@@ -1412,6 +1415,274 @@ def _enqueue_tx(
     return "enqueued", qid
 
 
+def _cooldown_brand_key(value: Any) -> str:
+    """Normalize brand for near-price cooldown using verified aliases only."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        from app.benchmark import _norm_brand_key
+        from app.prefilter import UNKNOWN_BRAND_VALUES, normalize_field_text
+    except Exception:
+        return ""
+    raw_norm = normalize_field_text(raw)
+    raw_cf = unicodedata.normalize("NFKC", raw).casefold().strip()
+    if raw_cf in UNKNOWN_BRAND_VALUES or raw_norm in UNKNOWN_BRAND_VALUES:
+        return ""
+    if not raw_norm:
+        return ""
+    key = str(_norm_brand_key(raw) or "").strip()
+    if not key:
+        return ""
+    key_norm = normalize_field_text(key)
+    key_low = unicodedata.normalize("NFKC", key).casefold().strip()
+    if key_norm in UNKNOWN_BRAND_VALUES or key_low in UNKNOWN_BRAND_VALUES:
+        return ""
+    return key_norm
+
+
+def _cooldown_positive_price(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _cooldown_tissue_size(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        from app.calculator import normalize_tissue_size
+    except Exception:
+        return None
+    try:
+        return normalize_tissue_size(value)
+    except Exception:
+        return None
+
+
+def check_brand_deal_cooldown(
+    db_path: str | Path | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    now: int | None = None,
+    minutes: int = 0,
+    owner_chat_id: int | None = None,
+    chat_id: int | None = None,
+    owner: int | None = None,
+    kind: str | None = None,
+    category: Any = None,
+    brand: Any = None,
+    standard_unit_label: Any = None,
+    unit_label: Any = None,
+    effective_unit_price: Any = None,
+    unit_price: Any = None,
+    price: Any = None,
+    order_total_known: Any = True,
+    ledger_eligible: Any = True,
+    display_only: Any = False,
+    calc_ok: Any = True,
+    tissue_size: Any = None,
+    same_item_key: str | None = None,
+    dedup_key: str | None = None,
+    current_dedup_key: str | None = None,
+    item_match_key: str | None = None,
+    exclude_event_id: int | None = None,
+) -> bool:
+    """Return True to allow, False to suppress via same-brand near-price layer.
+
+    Only owner private primary ``hot``/``normal``/``price_drop`` tasks with a
+    complete comparable standard unit price participate. Uses only SELECTs;
+    when ``conn`` is supplied it neither opens a connection nor starts/commits
+    a transaction. No schema/index changes.
+    """
+    try:
+        cooldown_minutes = int(minutes)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if cooldown_minutes <= 0:
+        return True
+    current_kind = str(kind or "").strip().lower()
+    if current_kind not in {"hot", "normal", "price_drop"}:
+        return True
+    if not bool(calc_ok) or not bool(order_total_known) or not bool(ledger_eligible) or bool(display_only):
+        return True
+    current_owner = (
+        owner_chat_id if owner_chat_id is not None
+        else (chat_id if chat_id is not None else owner)
+    )
+    if current_owner is None:
+        return True
+    try:
+        owner_id = int(current_owner)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    current_category = str(category or "").strip()
+    current_unit = str(
+        standard_unit_label if standard_unit_label is not None else unit_label or ""
+    ).strip()
+    if not current_category or not current_unit:
+        return True
+    current_brand_key = _cooldown_brand_key(brand)
+    if not current_brand_key:
+        return True
+    current_price_value = (
+        effective_unit_price if effective_unit_price is not None
+        else (unit_price if unit_price is not None else price)
+    )
+    current_price = _cooldown_positive_price(current_price_value)
+    if current_price is None:
+        return True
+    current_tissue = _cooldown_tissue_size(tissue_size)
+    current_key = str(
+        same_item_key or dedup_key or current_dedup_key or ""
+    ).strip()
+    current_item_key = str(item_match_key or "").strip()
+    current_ts = int(time.time() if now is None else now)
+
+    def _run(cx: sqlite3.Connection) -> bool:
+        exclude_sql = ""
+        exclude_params: list[Any] = []
+        if exclude_event_id is not None:
+            exclude_sql = " AND (q.event_id IS NULL OR q.event_id != ?)"
+            exclude_params.append(int(exclude_event_id))
+
+        # 1) Already-proven same-item price drop protects against the brand layer.
+        same_window = max(12 * 3600, cooldown_minutes * 60)
+        same_cutoff = current_ts - same_window
+        if current_key or current_item_key:
+            same_sql = f"""
+                SELECT q.id AS queue_id, q.dedup_key, q.sent_at, q.created_at AS q_created_at,
+                       c.card_id, c.category, c.brand, c.standard_unit_label,
+                       c.effective_unit_price, c.order_total_known, c.tissue_size,
+                       c.item_match_key, COALESCE(q.sent_at, q.created_at) AS delivered_at
+                FROM notify_queue q
+                JOIN card_snapshots c ON c.card_id = q.card_id
+                WHERE q.parent_queue_id IS NULL
+                  AND q.chat_id = ?
+                  AND q.kind IN ('hot', 'normal', 'price_drop')
+                  AND q.status = 'sent'
+                  AND c.card_kind = 'deal'
+                  AND c.order_total_known = 1
+                  AND c.effective_unit_price > 0
+                  AND c.category = ?
+                  AND c.standard_unit_label = ?
+                  AND NOT (c.standard_unit_label = '元/卷')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM deal_feedback f
+                    WHERE f.card_id = q.card_id AND f.feedback_type = 'wrong_calc'
+                  )
+                  AND COALESCE(q.sent_at, q.created_at) > ?
+                  {exclude_sql}
+                  AND (
+                    (? <> '' AND q.dedup_key = ?)
+                    OR (? <> '' AND c.item_match_key = ?)
+                  )
+                ORDER BY COALESCE(q.sent_at, q.created_at) DESC, q.id DESC
+            """
+            same_params = (
+                owner_id,
+                current_category,
+                current_unit,
+                same_cutoff,
+                *exclude_params,
+                current_key,
+                current_key,
+                current_item_key,
+                current_item_key,
+            )
+            for row in cx.execute(same_sql, same_params).fetchall():
+                prev = _cooldown_positive_price(row["effective_unit_price"])
+                if prev is None:
+                    continue
+                hist_tissue = _cooldown_tissue_size(row["tissue_size"])
+                if current_tissue and hist_tissue and current_tissue != hist_tissue:
+                    continue
+                if current_price <= prev * 0.95 + 1e-9:
+                    return True
+                break
+
+        # 2) Same-category/brand/unit near-price window across valid primary rows.
+        brand_cutoff = current_ts - cooldown_minutes * 60
+        brand_sql = f"""
+            SELECT q.id AS queue_id, q.event_id, q.kind, q.status, q.dedup_key,
+                   q.created_at AS q_created_at, q.sent_at, q.expires_at,
+                   c.card_id, c.brand, c.category, c.standard_unit_label,
+                   c.effective_unit_price, c.order_total_known, c.tissue_size,
+                   c.created_at AS c_created_at, c.item_match_key
+            FROM notify_queue q
+            JOIN card_snapshots c ON c.card_id = q.card_id
+            WHERE q.parent_queue_id IS NULL
+              AND q.chat_id = ?
+              AND q.kind IN ('hot', 'normal', 'price_drop')
+              AND c.category = ?
+              AND c.standard_unit_label = ?
+              AND c.card_kind = 'deal'
+              AND c.order_total_known = 1
+              AND c.effective_unit_price > 0
+              AND NOT (c.standard_unit_label = '元/卷')
+              AND NOT EXISTS (
+                SELECT 1 FROM deal_feedback f
+                WHERE f.card_id = q.card_id AND f.feedback_type = 'wrong_calc'
+              )
+              AND (
+                (q.status = 'sent' AND COALESCE(q.sent_at, q.created_at) > ?)
+                OR (
+                  q.status IN ('pending', 'sending')
+                  AND q.expires_at > ?
+                  AND CASE
+                        WHEN q.created_at > COALESCE(c.created_at, q.created_at)
+                        THEN q.created_at
+                        ELSE COALESCE(c.created_at, q.created_at)
+                      END > ?
+                )
+              )
+              {exclude_sql}
+        """
+        brand_params = (
+            owner_id,
+            current_category,
+            current_unit,
+            brand_cutoff,
+            current_ts,
+            brand_cutoff,
+            *exclude_params,
+        )
+        for row in cx.execute(brand_sql, brand_params).fetchall():
+            if (
+                current_key
+                and str(row["status"] or "") == "pending"
+                and str(row["dedup_key"] or "") == current_key
+            ):
+                # Same-key pending row is handled by the existing _enqueue_tx
+                # updated_lower/pending_kept path; never exempt sending.
+                continue
+            hist_brand_key = _cooldown_brand_key(row["brand"])
+            if not hist_brand_key or hist_brand_key != current_brand_key:
+                continue
+            hist_tissue = _cooldown_tissue_size(row["tissue_size"])
+            if current_tissue and hist_tissue and current_tissue != hist_tissue:
+                continue
+            prev = _cooldown_positive_price(row["effective_unit_price"])
+            if prev is None:
+                continue
+            if prev * 0.95 + 1e-9 < current_price < prev * 1.05 - 1e-9:
+                return False
+        return True
+
+    if conn is not None:
+        return _run(conn)
+    if db_path is None:
+        return True
+    with closing(connect(db_path)) as cx:
+        return _run(cx)
+
+
 CARD_SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "card_id", "event_id", "price_history_id", "chat_id", "message_id", "tier", "card_kind",
     "product_name", "brand", "category", "series_or_product", "platform", "spec_summary",
@@ -1762,6 +2033,8 @@ def commit_event_outcome(
     below_lower_bound: bool = False,
     blb_public_enabled: bool = False,
     blb_public_cap: int = 3,
+    brand_deal_cooldown_minutes: int = 0,
+    clock: Any = None,
 ) -> dict[str, Any]:
     """ONE short BEGIN IMMEDIATE transaction for the whole event finalization.
 
@@ -1782,6 +2055,49 @@ def commit_event_outcome(
             broadcast_queue_ids: list[int] = []
             wecom_queue_id: int | None = None
             watch_result: dict[str, Any] | None = None
+            brand_suppressed = False
+            brand_now = int(clock()) if callable(clock) else int(now)
+            if (
+                notification
+                and card_snapshot
+                and int(brand_deal_cooldown_minutes or 0) > 0
+            ):
+                brand_kind = str(notification.get("kind") or "").strip().lower()
+                snapshot_kind = str(card_snapshot.get("card_kind") or "deal").strip().lower()
+                if brand_kind in {"hot", "normal", "price_drop"} and snapshot_kind == "deal":
+                    display_only_value = notification.get(
+                        "display_only", card_snapshot.get("display_only", None)
+                    )
+                    if display_only_value is None:
+                        display_only_value = bool(
+                            str(card_snapshot.get("category") or "").strip() == "纸品-卷纸"
+                            and str(card_snapshot.get("standard_unit_label") or "").strip() == "元/卷"
+                        )
+                    ledger_value = notification.get(
+                        "ledger_eligible",
+                        card_snapshot.get("ledger_eligible", not bool(display_only_value)),
+                    )
+                    brand_allowed = check_brand_deal_cooldown(
+                        conn=conn,
+                        now=brand_now,
+                        minutes=int(brand_deal_cooldown_minutes or 0),
+                        owner_chat_id=notification.get("chat_id", card_snapshot.get("chat_id")),
+                        kind=brand_kind,
+                        category=card_snapshot.get("category"),
+                        brand=card_snapshot.get("brand"),
+                        standard_unit_label=card_snapshot.get("standard_unit_label"),
+                        effective_unit_price=card_snapshot.get("effective_unit_price"),
+                        order_total_known=card_snapshot.get("order_total_known", 0),
+                        ledger_eligible=ledger_value,
+                        display_only=display_only_value,
+                        calc_ok=True,
+                        tissue_size=card_snapshot.get("tissue_size"),
+                        same_item_key=notification.get("dedup_key"),
+                        current_dedup_key=notification.get("dedup_key"),
+                        item_match_key=card_snapshot.get("item_match_key"),
+                        exclude_event_id=int(event_id),
+                    )
+                    brand_suppressed = not brand_allowed
             if persist_side_effects:
                 from app.pipeline import persist_analysis_side_effects
 
@@ -1801,112 +2117,133 @@ def commit_event_outcome(
                     if card_snapshot is not None and price_id is not None:
                         card_snapshot = dict(card_snapshot)
                         card_snapshot["price_history_id"] = price_id
-            if card_snapshot:
-                if not card_snapshot.get("card_id"):
-                    card_snapshot = dict(card_snapshot)
-                    card_snapshot["card_id"] = str(event_id)
-                _insert_card_snapshot_tx(conn, card_snapshot)
-            if notification:
-                card_id = notification.get("card_id") or (
-                    str(card_snapshot.get("card_id")) if card_snapshot and card_snapshot.get("card_id") else None
-                )
-                queue_status, queue_id = _enqueue_tx(
-                    conn,
-                    event_id=int(event_id),
-                    chat_id=int(notification["chat_id"]),
-                    html_text=str(notification["html_text"]),
-                    reply_markup_json=notification.get("reply_markup_json"),
-                    kind=notification.get("kind"),
-                    dedup_key=notification.get("dedup_key"),
-                    unit_price=notification.get("unit_price"),
-                    now=int(now),
-                    ttl_seconds=int(notification.get("ttl_seconds") or 7200),
-                    card_id=card_id,
-                )
-                final_reason = f"{final_reason};queue={queue_status}"
-                if queue_status in {"enqueued", "updated_lower"}:
-                    bcast_card_id = str(card_id) if card_id is not None else str(event_id)
-                    candidate_broadcasts = list(broadcast_notifications or [])
-                    candidate_wecom = wecom_notification
-                    public_allowed = True
-                    if below_lower_bound:
-                        public_allowed = False
-                        if (
-                            bool(blb_public_enabled)
-                            and int(blb_public_cap) > 0
-                            and (candidate_broadcasts or candidate_wecom)
-                        ):
-                            day_prefix = f"blb_public:{_beijing_day_str(now)}:"
-                            used_public = conn.execute(
-                                "SELECT COUNT(*) AS c FROM alert_dedup "
-                                "WHERE substr(dedup_key, 1, ?) = ?",
-                                (len(day_prefix), day_prefix),
-                            ).fetchone()["c"]
-                            if int(used_public or 0) < int(blb_public_cap):
-                                conn.execute(
-                                    "INSERT OR IGNORE INTO alert_dedup "
-                                    "(dedup_key, last_unit_price, last_pushed_at) VALUES (?, NULL, ?)",
-                                    (day_prefix + str(event_id), int(now)),
-                                )
-                                public_allowed = True
-                        if not public_allowed:
-                            candidate_broadcasts = []
-                            candidate_wecom = None
-                            wecom_cancel_reason = (
-                                wecom_cancel_reason or "below_lower_bound_public_disabled"
-                            )
-                    broadcasts_for_tx = []
-                    for bcast in candidate_broadcasts:
-                        item = dict(bcast)
-                        if not item.get("ttl_seconds"):
-                            item["ttl_seconds"] = int(notification.get("ttl_seconds") or 7200)
-                        broadcasts_for_tx.append(item)
-                    broadcast_queue_ids = _sync_broadcast_rows_tx(
-                        conn,
-                        parent_queue_id=int(queue_id) if queue_id is not None else -1,
-                        event_id=int(event_id),
-                        card_id=bcast_card_id,
-                        broadcasts=broadcasts_for_tx,
-                        now=int(now),
+            if not brand_suppressed:
+                if card_snapshot:
+                    if not card_snapshot.get("card_id"):
+                        card_snapshot = dict(card_snapshot)
+                        card_snapshot["card_id"] = str(event_id)
+                    _insert_card_snapshot_tx(conn, card_snapshot)
+                if notification:
+                    card_id = notification.get("card_id") or (
+                        str(card_snapshot.get("card_id")) if card_snapshot and card_snapshot.get("card_id") else None
                     )
-                    wecom_queue_id = _sync_wecom_row_tx(
+                    queue_status, queue_id = _enqueue_tx(
                         conn,
-                        parent_queue_id=int(queue_id) if queue_id is not None else -1,
                         event_id=int(event_id),
-                        card_id=bcast_card_id,
-                        wecom_notification=candidate_wecom,
+                        chat_id=int(notification["chat_id"]),
+                        html_text=str(notification["html_text"]),
+                        reply_markup_json=notification.get("reply_markup_json"),
+                        kind=notification.get("kind"),
+                        dedup_key=notification.get("dedup_key"),
                         unit_price=notification.get("unit_price"),
-                        source_article_id=(
-                            (candidate_wecom or {}).get("source_article_id")
-                            if isinstance(candidate_wecom, dict) else None
-                        ),
                         now=int(now),
                         ttl_seconds=int(notification.get("ttl_seconds") or 7200),
-                        cancel_reason=wecom_cancel_reason,
+                        card_id=card_id,
                     )
-            if below_lower_bound:
-                if queue_status in {"enqueued", "updated_lower"}:
-                    final_reason = f"{final_reason};below_lower_bound_queued"
-                else:
-                    final_reason = (
-                        f"{final_reason};below_lower_bound_not_queued:"
-                        f"{queue_status or 'suppressed'}"
-                    )
-            if watch_seen_for_deal:
-                from app.watches import record_watch_seen_for_deal
+                    final_reason = f"{final_reason};queue={queue_status}"
+                    if queue_status in {"enqueued", "updated_lower"}:
+                        bcast_card_id = str(card_id) if card_id is not None else str(event_id)
+                        candidate_broadcasts = list(broadcast_notifications or [])
+                        candidate_wecom = wecom_notification
+                        public_allowed = True
+                        if below_lower_bound:
+                            public_allowed = False
+                            if (
+                                bool(blb_public_enabled)
+                                and int(blb_public_cap) > 0
+                                and (candidate_broadcasts or candidate_wecom)
+                            ):
+                                day_prefix = f"blb_public:{_beijing_day_str(now)}:"
+                                used_public = conn.execute(
+                                    "SELECT COUNT(*) AS c FROM alert_dedup "
+                                    "WHERE substr(dedup_key, 1, ?) = ?",
+                                    (len(day_prefix), day_prefix),
+                                ).fetchone()["c"]
+                                if int(used_public or 0) < int(blb_public_cap):
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO alert_dedup "
+                                        "(dedup_key, last_unit_price, last_pushed_at) VALUES (?, NULL, ?)",
+                                        (day_prefix + str(event_id), int(now)),
+                                    )
+                                    public_allowed = True
+                            if not public_allowed:
+                                candidate_broadcasts = []
+                                candidate_wecom = None
+                                wecom_cancel_reason = (
+                                    wecom_cancel_reason or "below_lower_bound_public_disabled"
+                                )
+                        broadcasts_for_tx = []
+                        for bcast in candidate_broadcasts:
+                            item = dict(bcast)
+                            if not item.get("ttl_seconds"):
+                                item["ttl_seconds"] = int(notification.get("ttl_seconds") or 7200)
+                            broadcasts_for_tx.append(item)
+                        broadcast_queue_ids = _sync_broadcast_rows_tx(
+                            conn,
+                            parent_queue_id=int(queue_id) if queue_id is not None else -1,
+                            event_id=int(event_id),
+                            card_id=bcast_card_id,
+                            broadcasts=broadcasts_for_tx,
+                            now=int(now),
+                        )
+                        wecom_queue_id = _sync_wecom_row_tx(
+                            conn,
+                            parent_queue_id=int(queue_id) if queue_id is not None else -1,
+                            event_id=int(event_id),
+                            card_id=bcast_card_id,
+                            wecom_notification=candidate_wecom,
+                            unit_price=notification.get("unit_price"),
+                            source_article_id=(
+                                (candidate_wecom or {}).get("source_article_id")
+                                if isinstance(candidate_wecom, dict) else None
+                            ),
+                            now=int(now),
+                            ttl_seconds=int(notification.get("ttl_seconds") or 7200),
+                            cancel_reason=wecom_cancel_reason,
+                        )
+                if below_lower_bound:
+                    if queue_status in {"enqueued", "updated_lower"}:
+                        final_reason = f"{final_reason};below_lower_bound_queued"
+                    else:
+                        final_reason = (
+                            f"{final_reason};below_lower_bound_not_queued:"
+                            f"{queue_status or 'suppressed'}"
+                        )
+                if watch_seen_for_deal:
+                    from app.watches import record_watch_seen_for_deal
 
-                wm = dict(watch_seen_for_deal)
-                wm.pop("conn", None)
-                wm.setdefault("now", int(now))
-                record_watch_seen_for_deal(db_path, conn=conn, **wm)
-            if watch_direct:
-                from app.watches import handle_webhook_watch_alerts
+                    wm = dict(watch_seen_for_deal)
+                    wm.pop("conn", None)
+                    wm.setdefault("now", int(now))
+                    record_watch_seen_for_deal(db_path, conn=conn, **wm)
+                if watch_direct:
+                    from app.watches import handle_webhook_watch_alerts
 
-                wd = dict(watch_direct)
-                wd.pop("conn", None)
-                wd.setdefault("event_id", int(event_id))
-                wd.setdefault("now", int(now))
-                watch_result = handle_webhook_watch_alerts(db_path, conn=conn, **wd)
+                    wd = dict(watch_direct)
+                    wd.pop("conn", None)
+                    wd.setdefault("event_id", int(event_id))
+                    wd.setdefault("now", int(now))
+                    watch_result = handle_webhook_watch_alerts(db_path, conn=conn, **wd)
+            if brand_suppressed:
+                kept_parts = [
+                    part
+                    for part in final_reason.split(";")
+                    if part
+                    and part != "brand_deal_cooldown_precheck"
+                    and "price_drop_queued" not in part
+                    and part != "brand_deal_cooldown"
+                    and not part.startswith("push_queued")
+                    and not part.startswith("queue=")
+                ]
+                kept_parts.extend(["queue=brand_cooldown", "brand_deal_cooldown"])
+                final_reason = ";".join(kept_parts)
+                queue_status = "brand_cooldown"
+            elif "brand_deal_cooldown_precheck" in final_reason:
+                final_reason = ";".join(
+                    part
+                    for part in final_reason.split(";")
+                    if part and part != "brand_deal_cooldown_precheck"
+                )
             conn.execute(
                 """
                 UPDATE event_log
@@ -1931,7 +2268,7 @@ def commit_event_outcome(
                 ),
             )
             conn.execute("COMMIT")
-            return {
+            result_payload = {
                 "queue_status": queue_status,
                 "notification_id": queue_id,
                 "broadcast_queue_ids": broadcast_queue_ids,
@@ -1940,6 +2277,9 @@ def commit_event_outcome(
                 "reason": final_reason,
                 "watch_result": watch_result,
             }
+            if brand_suppressed:
+                result_payload["brand_cooldown_suppressed"] = True
+            return result_payload
         except Exception:
             _rollback_quietly(conn)
             raise
@@ -2798,13 +3138,25 @@ def _steal_count_from_row(row: sqlite3.Row | None) -> int:
         return 0
 
 
+def _steal_seen_keys(identity: Any) -> list[str]:
+    return [STEAL_SEEN_PREFIX + variant for variant in lookup_identity_variants(identity)]
+
+
+def _steal_seen_exists_conn(conn: sqlite3.Connection, identity: Any) -> bool:
+    keys = _steal_seen_keys(identity)
+    if not keys:
+        return False
+    placeholders = ",".join("?" for _ in keys)
+    row = conn.execute(
+        f"SELECT 1 FROM alert_dedup WHERE dedup_key IN ({placeholders}) LIMIT 1",
+        tuple(keys),
+    ).fetchone()
+    return row is not None
+
+
 def is_steal_seen(db_path: str | Path, identity: str) -> bool:
     with closing(connect(db_path)) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM alert_dedup WHERE dedup_key = ?",
-            (STEAL_SEEN_PREFIX + str(identity),),
-        ).fetchone()
-    return row is not None
+        return _steal_seen_exists_conn(conn, identity)
 
 
 def mark_steal_seen(
@@ -2832,14 +3184,23 @@ def acquire_steal_claim(
 
     timestamp = int(now)
     ttl = max(1, int(ttl_seconds))
-    key = STEAL_CLAIM_PREFIX + str(identity)
+    primary_identity = str(identity or "").strip()
+    if not primary_identity:
+        return None
+    key = STEAL_CLAIM_PREFIX + primary_identity
+    claim_keys = [
+        STEAL_CLAIM_PREFIX + variant
+        for variant in lookup_identity_variants(primary_identity)
+    ]
     with closing(connect(db_path)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT last_pushed_at FROM alert_dedup WHERE dedup_key = ?", (key,)
-            ).fetchone()
-            if row is not None and int(row["last_pushed_at"] or 0) > timestamp:
+            placeholders = ",".join("?" for _ in claim_keys)
+            rows = conn.execute(
+                f"SELECT last_pushed_at FROM alert_dedup WHERE dedup_key IN ({placeholders})",
+                tuple(claim_keys),
+            ).fetchall()
+            if any(int(row["last_pushed_at"] or 0) > timestamp for row in rows):
                 conn.execute("COMMIT")
                 return None
             holder = secrets.randbelow(2_000_000_000) + 1
@@ -2955,11 +3316,7 @@ def reserve_steal_eval(
             if not _steal_claim_held(conn, identity, holder, timestamp):
                 conn.execute("COMMIT")
                 return {"ok": False, "reason": "claim_lost"}
-            seen = conn.execute(
-                "SELECT 1 FROM alert_dedup WHERE dedup_key = ?",
-                (STEAL_SEEN_PREFIX + str(identity),),
-            ).fetchone()
-            if seen is not None:
+            if _steal_seen_exists_conn(conn, identity):
                 conn.execute("COMMIT")
                 return {"ok": False, "reason": "seen"}
             push_row = conn.execute(
@@ -3068,11 +3425,7 @@ def confirm_steal_push(
             if not _steal_claim_held(conn, identity, holder, timestamp):
                 conn.execute("COMMIT")
                 return {"ok": False, "reason": "claim_lost"}
-            seen = conn.execute(
-                "SELECT 1 FROM alert_dedup WHERE dedup_key = ?",
-                (STEAL_SEEN_PREFIX + str(identity),),
-            ).fetchone()
-            if seen is not None:
+            if _steal_seen_exists_conn(conn, identity):
                 return _fail("seen")
             raw_text = check_text
             if raw_text is None:
