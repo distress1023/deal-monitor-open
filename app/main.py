@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse
 from app import __version__
 from app.adapters.xianbao import parse_xianbao_payload
 from app.benchmark import XianbaoPriceClient, beijing_day
-from app.calculator import CALC_VERSION, SPEC_WARNING_REASONS
+from app.calculator import CALC_VERSION, CONTROLLED_CATEGORIES, SPEC_WARNING_REASONS
 from app.config import BASE_DIR, RuleSet, Settings, load_rules, load_settings
 from app.db import (
     DECISION_ANALYZED,
@@ -226,6 +226,32 @@ def _load_rules_with_fallback(settings: Settings) -> tuple[RuleSet, str, str | N
             logger.error(warning)
             return load_rules(example), str(example), warning
         raise
+
+
+def _warn_unknown_rule_categories(rules: RuleSet) -> list[str]:
+    """Warn (never block startup) on rule keys outside CONTROLLED_CATEGORIES."""
+    controlled = set(CONTROLLED_CATEGORIES)
+    unknown: list[str] = []
+    for field_name in ("disabled_categories",):
+        values = getattr(rules, field_name, []) or []
+        if isinstance(values, (list, tuple)):
+            for item in values:
+                name = str(item or "").strip()
+                if name and name not in controlled and f"{field_name}:{name}" not in unknown:
+                    unknown.append(f"{field_name}:{name}")
+    for field_name in ("category_allowed_brands", "category_blocked_terms"):
+        mapping = getattr(rules, field_name, {}) or {}
+        if isinstance(mapping, dict):
+            for key in mapping.keys():
+                name = str(key or "").strip()
+                if name and name not in controlled and f"{field_name}:{name}" not in unknown:
+                    unknown.append(f"{field_name}:{name}")
+    if unknown:
+        logger.warning(
+            "规则文件包含不在 CONTROLLED_CATEGORIES 中的品类键（请核对拼写；已忽略，不阻断启动）：%s",
+            ", ".join(unknown),
+        )
+    return unknown
 
 
 async def _maybe_close(obj: Any) -> None:
@@ -612,6 +638,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
             event_id=event_id,
             cold_start_baselines=cold_start_baselines,
             dairy_import_only=bool(getattr(app.state, "dairy_import_only", False)),
+            rules=runtime_rules,
         )
     except asyncio.CancelledError:
         raise
@@ -715,6 +742,7 @@ async def _process_pending_event(app: FastAPI, event_id: int) -> None:
                 event_id=event_id,
                 cold_start_baselines=cold_start_baselines,
                 dairy_import_only=bool(getattr(app.state, "dairy_import_only", False)),
+                rules=runtime_rules,
             )
             if _reprice_improved(second_outcome):
                 outcome = second_outcome
@@ -1056,6 +1084,7 @@ async def lifespan(app: FastAPI):
 
     init_db(settings.db_path)
     rules, rules_used, rules_warning = _load_rules_with_fallback(settings)
+    _warn_unknown_rule_categories(rules)
     effective_dairy_import_only = (
         settings.dairy_import_only
         if settings.dairy_import_only is not None
@@ -1107,7 +1136,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.10 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.11 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -1379,7 +1408,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.10: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.11: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

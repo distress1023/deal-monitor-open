@@ -13,10 +13,12 @@ Design (validated against 470 real samples):
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
@@ -52,6 +54,14 @@ _AIR_FRYER_FOOD_WORDS = (
     "鸡", "肉", "肠", "排", "块", "米花", "翅", "爪", "腿", "胸", "牛", "羊", "虾",
     "饺", "包", "饼", "半成品", "食材", "速冻", "冷冻",
 )
+# v1.1.11: baking-flour exemption for gate_blocklist bread/toast keywords.
+# Deliberately excludes bare '高筋'/'全麦' so 面包机/面包糠/高筋面粉零食 cannot slip through.
+_FLOUR_CLUE_TERMS = (
+    "面粉", "面包粉", "吐司粉", "面包专用粉", "吐司专用粉", "面包用粉", "吐司用粉",
+    "高筋粉", "低筋粉", "中筋粉", "烘焙粉", "烘焙用粉", "全麦粉", "小麦粉", "黑麦粉",
+    "法粉", "蛋糕粉", "饺子粉", "馒头粉", "制粉", "磨坊",
+)
+_FLOUR_GRADE_RE = re.compile(r"(?<![a-z0-9])t(?:45|55|65|80|110|150)(?![a-z0-9])")
 
 # Explicit price signal when price_raw is empty (e.g. "9.9元", "3块", "¥19.9").
 _PRICE_SIGNAL_RE = re.compile(r"[¥￥]\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:元|块钱|块)")
@@ -337,6 +347,118 @@ def _is_small_spec_bucket(title_cf: str, rules: RuleSet) -> bool:
     return any(kw and kw.casefold() in title_cf for kw in buckets)
 
 
+# ---------------------------------------------------------------------------
+# v1.1.11 unified brand-token matching (Stage 1 + Stage 2)
+# ---------------------------------------------------------------------------
+def normalize_brand_text(text: object) -> str:
+    """NFKC + casefold + collapsed whitespace for brand-token matching."""
+    if text is None:
+        return ""
+    normalized = unicodedata.normalize("NFKC", str(text)).casefold()
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_brand_patterns(normalized_tokens: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    """Compile boundary-safe token regexes once per immutable normalized token tuple."""
+    patterns: list[re.Pattern[str]] = []
+    for token in normalized_tokens:
+        parts = [part for part in token.split(" ") if part]
+        if not parts:
+            continue
+        body = r"\s+".join(re.escape(part) for part in parts)
+        first = token[0]
+        last = token[-1]
+        # Never use Python Unicode \b (it breaks around CJK). Only guard ASCII
+        # alphanumeric edges so a2 rejects a200/ga2 while 得宝 still matches Tempo得宝.
+        prefix = r"(?<![a-z0-9])" if (first.isascii() and first.isalnum()) else ""
+        suffix = r"(?![a-z0-9])" if (last.isascii() and last.isalnum()) else ""
+        patterns.append(re.compile(prefix + body + suffix))
+    return tuple(patterns)
+
+
+def brand_token_matches(token: str, text_cf: str) -> bool:
+    """Return True if one brand token occurs in text with ASCII-safe boundaries."""
+    normalized_token = normalize_brand_text(token)
+    normalized_text = normalize_brand_text(text_cf)
+    if not normalized_token or not normalized_text:
+        return False
+    patterns = _compile_brand_patterns((normalized_token,))
+    return bool(patterns and patterns[0].search(normalized_text))
+
+
+def any_brand_token_matches(tokens: tuple[str, ...], text_cf: str) -> bool:
+    """Return True if any token matches text. Regex cache is keyed by token tuple."""
+    if isinstance(tokens, str):
+        tokens = (tokens,)
+    normalized_text = normalize_brand_text(text_cf)
+    if not normalized_text:
+        return False
+    normalized_tokens = tuple(
+        dict.fromkeys(
+            tok for tok in (normalize_brand_text(item) for item in (tokens or ())) if tok
+        )
+    )
+    if not normalized_tokens:
+        return False
+    patterns = _compile_brand_patterns(normalized_tokens)
+    return any(pattern.search(normalized_text) for pattern in patterns)
+
+
+def expand_allowed_brand_tokens(
+    brands: Iterable[str], brand_aliases: dict[str, list[str]]
+) -> tuple[str, ...]:
+    """Expand whitelist brands with aliases in the positive direction only.
+
+    Aliases are looked up by case-insensitive key for each listed brand; we never
+    reverse-scan alias values, so listing 胡姬花 can never pull in 金龙鱼.
+    """
+    if isinstance(brands, str):
+        brand_values: list[object] = [brands]
+    else:
+        brand_values = list(brands or [])
+    alias_map: dict[str, list[str]] = {}
+    if isinstance(brand_aliases, dict):
+        for canonical, aliases in brand_aliases.items():
+            key = normalize_brand_text(canonical)
+            if not key:
+                continue
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            cleaned = [
+                str(alias).strip()
+                for alias in (aliases or [])
+                if alias is not None and str(alias).strip()
+            ]
+            if cleaned:
+                alias_map.setdefault(key, []).extend(cleaned)
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw in brand_values:
+        if raw is None:
+            continue
+        brand = str(raw).strip()
+        if not brand:
+            continue
+        candidates = [brand, *alias_map.get(normalize_brand_text(brand), [])]
+        for candidate in candidates:
+            text = str(candidate).strip()
+            if not text:
+                continue
+            key = normalize_brand_text(text)
+            if key and key not in seen:
+                seen.add(key)
+                expanded.append(text)
+    return tuple(expanded)
+
+
+def _has_flour_clue(title_cf: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", title_cf or "").casefold()
+    if any(term in normalized for term in _FLOUR_CLUE_TERMS):
+        return True
+    return bool(_FLOUR_GRADE_RE.search(normalized))
+
+
 def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
     """Return a gate-failure reason (without ``gate:`` prefix) or None to pass.
 
@@ -383,6 +505,10 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
                 # 迷你/便携/旅行装/随身装 only restrict paper/wipes/wash buckets;
                 # food items like「迷你小馒头 1kg 9.9元」must pass.
                 continue
+            if keyword in {"面包", "吐司"} and _has_flour_clue(title_cf):
+                # v1.1.11: baking flour (面包粉/吐司粉/T45-T150/磨坊 etc.) is not bakery food;
+                # 面包机/面包糠 contain no flour clue and stay blocked.
+                continue
             return f"blocklist:{keyword}"
 
     # v1.1.8 pure milk / yogurt strict original-import gate (only when rules enable it).
@@ -419,19 +545,48 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
                 if not (import_brand or import_clue):
                     return "dairy_import_required"
 
-    # Paper gate: reliable brand required for paper buckets.
+    # Paper gate: reliable brand required for paper buckets (v1.1.11 sub-buckets).
     paper_hit = next(
         (kw for kw in rules.paper_keywords if kw and kw.casefold() in title_cf), None
     )
+    if paper_hit is None and "厨房用纸" in title_cf:
+        paper_hit = "厨房用纸"
     if paper_hit is None:
         spec_match = _PAPER_SPEC_RE.search(title_cf)
         if spec_match:
             paper_hit = spec_match.group(0).replace(" ", "")
     if paper_hit:
-        allowed = any(
-            brand and brand.casefold() in title_cf for brand in rules.paper_allowed_brands
+        category_allowed = getattr(rules, "category_allowed_brands", {}) or {}
+        if not isinstance(category_allowed, dict):
+            category_allowed = {}
+        paper_brands = list(getattr(rules, "paper_allowed_brands", []) or [])
+        if "厨房纸" in title_cf or "厨房用纸" in title_cf:
+            bucket_brands = [
+                *paper_brands,
+                *(getattr(rules, "kitchen_paper_allowed_brands", []) or []),
+                *(category_allowed.get("纸品-厨房用纸", []) or []),
+            ]
+        elif "湿厕纸" in title_cf:
+            bucket_brands = [
+                *paper_brands,
+                *(category_allowed.get("纸品-湿厕纸", []) or []),
+            ]
+        elif "棉柔巾" in title_cf or "洗脸巾" in title_cf:
+            bucket_brands = [
+                *paper_brands,
+                *(category_allowed.get("纸品-棉柔巾洗脸巾", []) or []),
+            ]
+        elif "云柔巾" in title_cf or "乳霜纸" in title_cf:
+            bucket_brands = [
+                *paper_brands,
+                *(category_allowed.get("纸品-抽纸加厚4层乳霜", []) or []),
+            ]
+        else:
+            bucket_brands = paper_brands
+        allowed_tokens = expand_allowed_brand_tokens(
+            bucket_brands, getattr(rules, "brand_aliases", {}) or {}
         )
-        if not allowed:
+        if not any_brand_token_matches(allowed_tokens, title_cf):
             return f"paper_untrusted_brand:{paper_hit}"
 
     # Import-only gate for laundry detergent / capsules / toothpaste.
@@ -453,5 +608,37 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
         )
         if not (import_brand or import_clue):
             return "wash_import_required"
+
+    # v1.1.11 Stage 1 unified strict brand whitelist (only when explicitly enabled).
+    if bool(getattr(rules, "strict_brand_whitelist", False)):
+        whitelist_brands: list[str] = []
+        category_allowed = getattr(rules, "category_allowed_brands", {}) or {}
+        if isinstance(category_allowed, dict):
+            for brands_in_category in category_allowed.values():
+                if isinstance(brands_in_category, (list, tuple)):
+                    whitelist_brands.extend(
+                        str(item) for item in brands_in_category if item is not None and str(item).strip()
+                    )
+        for field_name in (
+            "paper_allowed_brands",
+            "kitchen_paper_allowed_brands",
+            "dairy_import_brands",
+            "wash_import_brands",
+        ):
+            values = getattr(rules, field_name, []) or []
+            if isinstance(values, (list, tuple)):
+                whitelist_brands.extend(
+                    str(item) for item in values if item is not None and str(item).strip()
+                )
+        whitelist_tokens = expand_allowed_brand_tokens(
+            whitelist_brands, getattr(rules, "brand_aliases", {}) or {}
+        )
+        if whitelist_tokens:
+            haystack = f"{deal.title or ''}\n{deal.summary or ''}"
+            # Strip URLs / bare shortlinks first so tokens like a2/gmp in links never match.
+            haystack = _URL_RE.sub(" ", haystack)
+            haystack = _BARE_SHORTLINK_RE.sub(" ", haystack)
+            if not any_brand_token_matches(whitelist_tokens, haystack):
+                return "brand_not_in_whitelist"
 
     return None

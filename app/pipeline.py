@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +34,7 @@ from app.calculator import (
     CalcResult,
     compute_price,
 )
+from app.config import RuleSet
 from app.cards import (
     build_card_snapshot_data,
     build_item_match_key,
@@ -59,11 +61,67 @@ from app.notifications import (
     build_spec_warning_card,
     is_region_excluded,
 )
+from app.prefilter import (
+    _is_negated,
+    any_brand_token_matches,
+    brand_token_matches,
+    expand_allowed_brand_tokens,
+    normalize_brand_text,
+)
 
 logger = logging.getLogger("deal_monitor.pipeline")
 
 _DROP_AMOUNT_RE = re.compile(r"较上次降\s*([0-9]+(?:\.[0-9]+)?)\s*元")
 _STRONG_SIGNAL_WORDS = ("历史低价", "史低", "神价", "漏洞", "绝对值", "新低", "bug", "Bug")
+_UNKNOWN_BRAND_VALUES = frozenset(
+    {"", "unknown", "none", "null", "n/a", "na", "无", "未知", "其他"}
+)
+_BRAND_FIELD_SEPARATORS_RE = re.compile(r"[\s·•/|+,_-]+")
+
+
+def _tokens_cover_brand_field(normalized_tokens: tuple[str, ...], field: str) -> bool:
+    """True when the brand field is fully composed of allowed tokens (plus separators)."""
+    text = _BRAND_FIELD_SEPARATORS_RE.sub(" ", field).strip()
+    if not text:
+        return False
+    n = len(text)
+    reachable = [False] * (n + 1)
+    reachable[0] = True
+    for index in range(n):
+        if not reachable[index]:
+            continue
+        if text[index] == " ":
+            reachable[index + 1] = True
+            continue
+        for token in normalized_tokens:
+            if token and text.startswith(token, index):
+                reachable[index + len(token)] = True
+    return reachable[n]
+
+
+def _brand_field_matches_tokens(expanded_tokens: tuple[str, ...], brand_cf: str) -> bool:
+    """Strict Stage-2 brand-field match.
+
+    Allows exact/allowed bilingual composites (Tempo得宝/德亚Weidendorf/澳洲a2纯牛奶)
+    and pure-token concatenations while rejecting qualifier/prefix junk such as
+    平替维达 or a shorter unrelated company suffix like 日清食品.
+    """
+    field = normalize_brand_text(brand_cf)
+    if not field:
+        return False
+    normalized_tokens = tuple(
+        dict.fromkeys(t for t in (normalize_brand_text(item) for item in expanded_tokens) if t)
+    )
+    if not normalized_tokens:
+        return False
+    if field in normalized_tokens:
+        return True
+    ascii_tokens = tuple(
+        token for token in normalized_tokens if any(ch.isascii() and ch.isalnum() for ch in token)
+    )
+    if ascii_tokens and any_brand_token_matches(ascii_tokens, field):
+        return True
+    return _tokens_cover_brand_field(normalized_tokens, field)
 
 
 @dataclass
@@ -347,6 +405,7 @@ async def evaluate_analysis(
     event_id: int | None = None,
     cold_start_baselines: dict[str, float] | None = None,
     dairy_import_only: bool = False,
+    rules: RuleSet | None = None,
 ) -> AnalysisOutcome:
     llm_json = analysis.model_dump_json()
     meta = dict(
@@ -371,6 +430,76 @@ async def evaluate_analysis(
             reason=f"category_invalid:{category or 'empty'}",
             **meta,
         )
+
+    # v1.1.11 Stage-2 precision gates run before pricing/memory/ledger/notifications
+    # (and apply equally to parse-cache hits because they execute on every analysis).
+    disabled_categories = getattr(rules, "disabled_categories", ()) if rules is not None else ()
+    if category in (disabled_categories or ()):
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_NON_TARGET,
+            reason=f"category_disabled:{category}",
+            **meta,
+        )
+
+    blocked_terms_map = (
+        getattr(rules, "category_blocked_terms", {}) if rules is not None else {}
+    ) or {}
+    blocked_terms = (
+        blocked_terms_map.get(category, []) if isinstance(blocked_terms_map, dict) else []
+    ) or []
+    if blocked_terms:
+        term_haystack = f"{deal.title or ''}\n{analysis.series_or_product or ''}".casefold()
+        negation_prefixes = [
+            str(prefix).casefold()
+            for prefix in (getattr(rules, "negation_prefixes", ()) or ())
+            if prefix
+        ]
+        for term in blocked_terms:
+            needle = str(term or "").strip().casefold()
+            if not needle:
+                continue
+            for match in re.finditer(re.escape(needle), term_haystack):
+                if _is_negated(term_haystack, match.start(), negation_prefixes):
+                    continue
+                return AnalysisOutcome(
+                    decision=DECISION_DROPPED_NON_TARGET,
+                    reason=f"category_blocked_term:{category}:{str(term).strip()}",
+                    **meta,
+                )
+
+    allowed_brands_map = (
+        getattr(rules, "category_allowed_brands", {}) if rules is not None else {}
+    ) or {}
+    allowed_brands = (
+        allowed_brands_map.get(category, []) if isinstance(allowed_brands_map, dict) else []
+    ) or []
+    if allowed_brands:
+        expanded_tokens = expand_allowed_brand_tokens(
+            allowed_brands, getattr(rules, "brand_aliases", {}) or {}
+        )
+        brand_raw = str(analysis.brand or "").strip()
+        brand_cf = unicodedata.normalize("NFKC", brand_raw).casefold()
+        if brand_cf not in _UNKNOWN_BRAND_VALUES:
+            matched = _brand_field_matches_tokens(expanded_tokens, brand_cf)
+            if not matched and len(brand_cf) >= 2:
+                brand_contain = normalize_brand_text(brand_cf)
+                title_text = str(deal.title or "")
+                for token in expanded_tokens:
+                    if (
+                        brand_contain
+                        and brand_contain in normalize_brand_text(token)
+                        and brand_token_matches(token, title_text)
+                    ):
+                        matched = True
+                        break
+        else:
+            matched = any_brand_token_matches(expanded_tokens, str(deal.title or ""))
+        if not matched:
+            return AnalysisOutcome(
+                decision=DECISION_DROPPED_NON_TARGET,
+                reason=f"category_brand_not_allowed:{category}:{brand_raw or 'unknown'}",
+                **meta,
+            )
 
     calc = compute_price(
         analysis, title=deal.title, summary=deal.summary, dairy_import_only=dairy_import_only

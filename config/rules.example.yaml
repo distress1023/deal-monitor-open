@@ -852,3 +852,12 @@ repurchase_days:
   paper: 35
   frozen: 25
   imported: 60
+
+# ---------------------------------------------------------------------------
+# v1.1.11 配置驱动品类停用 + 按品类严格品牌白名单 + 纸品分桶（默认全空/关闭，保持 38 品类全开）
+# ---------------------------------------------------------------------------
+disabled_categories: []
+category_allowed_brands: {}
+category_blocked_terms: {}
+kitchen_paper_allowed_brands: []
+strict_brand_whitelist: false

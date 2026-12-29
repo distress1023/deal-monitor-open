@@ -45,7 +45,7 @@ from app.calculator import (
     normalize_tissue_size,
 )
 from app.db import connect
-from app.prefilter import normalize_field_text
+from app.prefilter import any_brand_token_matches, normalize_field_text
 from app.xianbao_public import (
     SlidingWindowLimiter,
     extract_xianbao_article_id,
@@ -805,6 +805,9 @@ _HEAD_BRAND_SETS: dict[str, frozenset[str]] = {
             "百钻", "中盐", "新良", "河套", "金沙河", "陈克明", "香满园", "乔府大院", "裕道府",
             "太粮", "华润五丰", "多力", "长寿花", "西王", "鹰唛", "道道全", "刀唛", "东古",
             "加加", "水塔", "保宁", "宁化府", "紫林", "味事达",
+            # v1.1.11 verified baking-flour and seasoning head brands
+            "金像", "日清制粉", "日本制粉", "鸟越制粉", "江别制粉", "维荣", "莫比",
+            "巴黎大磨坊", "安东磨坊", "马克发", "艾利客", "雪兔", "皇冠", "欣和", "六月鲜",
         }
     ),
     "breakfast": frozenset(
@@ -812,6 +815,8 @@ _HEAD_BRAND_SETS: dict[str, frozenset[str]] = {
             "三全", "思念", "湾仔码头", "安井", "冻品先生", "海霸王", "千味央厨", "船歌鱼",
             "皇家小虎", "粮全其美", "龙凤", "缸鸭狗", "稻香村", "避风塘", "点都德", "巴比",
             "桃李", "盼盼", "曼可顿", "宾堡",
+            # v1.1.11 verified dim-sum / breakfast head brands
+            "必品阁", "广州酒家", "陶陶居",
         }
     ),
     "paper": frozenset(
@@ -870,6 +875,29 @@ _VERIFIED_BRAND_ALIASES: dict[str, str] = {
     "valio": "蔚优",
     "emmi": "艾美",
     "pascual": "帕斯卡",
+    # v1.1.11 grain / baking-flour aliases
+    "金像牌": "金像",
+    "日清": "日清制粉",
+    "nisshin": "日清制粉",
+    "山茶花": "日清制粉",
+    "紫罗兰": "日清制粉",
+    "nippn": "日本制粉",
+    "凯瑟琳": "日本制粉",
+    "鸟越": "鸟越制粉",
+    "torigoe": "鸟越制粉",
+    "江别": "江别制粉",
+    "viron": "维荣",
+    "moulins bourgeois": "莫比",
+    "bourgeois": "莫比",
+    "gmp": "巴黎大磨坊",
+    "grands moulins de paris": "巴黎大磨坊",
+    "moulins d'antoine": "安东磨坊",
+    "antoine": "安东磨坊",
+    "makfa": "马克发",
+    "aleika": "艾利客",
+    # v1.1.11 breakfast aliases
+    "bibigo": "必品阁",
+    "利口福": "广州酒家",
 }
 _CATEGORY_HEAD_GROUP = (
     ("米-", "grain"), ("面粉-", "grain"), ("油-", "grain"), ("调味-", "grain"),
@@ -887,6 +915,19 @@ def _norm_brand_key(value: Any) -> str:
     return _VERIFIED_BRAND_ALIASES.get(text, text)
 
 
+def _brand_matches_set(brand: Any, brands: frozenset[str]) -> bool:
+    key = _norm_brand_key(brand)
+    if not key:
+        return False
+    if key in brands:
+        return True
+    tokens: list[str] = list(brands)
+    for alias, canonical in _VERIFIED_BRAND_ALIASES.items():
+        if canonical in brands:
+            tokens.append(alias)
+    return any_brand_token_matches(tuple(tokens), key)
+
+
 def is_verified_head_brand(brand: Any, category: Any = "") -> bool:
     """Built-in per-category head-brand verification (never trusts a bare LLM head claim)."""
     key = _norm_brand_key(brand)
@@ -899,8 +940,8 @@ def is_verified_head_brand(brand: Any, category: Any = "") -> bool:
             group = name
             break
     if not group:
-        return any(key in brands for brands in _HEAD_BRAND_SETS.values())
-    return key in _HEAD_BRAND_SETS.get(group, frozenset())
+        return any(_brand_matches_set(brand, brands) for brands in _HEAD_BRAND_SETS.values())
+    return _brand_matches_set(brand, _HEAD_BRAND_SETS.get(group, frozenset()))
 
 
 def verified_brand_tier(analysis_or_brand: Any, category: Any = "", declared_tier: Any = None) -> str:

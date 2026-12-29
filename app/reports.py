@@ -296,7 +296,14 @@ def get_or_freeze_purchase_reference(db_path: str, purchase: dict[str, Any]) -> 
     return ref
 
 
-def _build_reminders(db_path: str, now: int, thresholds: dict[str, int]) -> list[dict[str, Any]]:
+def _build_reminders(
+    db_path: str, now: int, thresholds: dict[str, int], rules: Any = None
+) -> list[dict[str, Any]]:
+    disabled_categories = {
+        str(item).strip()
+        for item in (getattr(rules, "disabled_categories", ()) or ())
+        if str(item).strip()
+    } if rules is not None else set()
     with closing(connect(db_path)) as conn:
         rows = conn.execute(
             "SELECT * FROM purchase_history WHERE is_deleted = 0 ORDER BY bought_at DESC, id DESC"
@@ -322,6 +329,8 @@ def _build_reminders(db_path: str, now: int, thresholds: dict[str, int]) -> list
             continue
         category = str(latest.get("category") or "").strip()
         if not category:
+            continue
+        if category in disabled_categories:
             continue
         state = get_effective_category_state(db_path, category, int(now))
         if state is not None and str(state.get("stock_mode") or "").lower() in {"low", "muted"}:
@@ -433,7 +442,7 @@ def build_monthly_report(
             "above_reference": round(above, 2),
         })
     thresholds_map = repurchase_thresholds(rules, thresholds)
-    reminders = _build_reminders(db_path, current, thresholds_map)
+    reminders = _build_reminders(db_path, current, thresholds_map, rules)
     return {
         "year": int(year),
         "month": int(month),

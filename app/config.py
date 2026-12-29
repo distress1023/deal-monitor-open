@@ -596,6 +596,12 @@ class RuleSet:
     dairy_domestic_brands: list[str] = field(default_factory=list)
     dairy_import_brands: list[str] = field(default_factory=list)
     dairy_import_clues: list[str] = field(default_factory=list)
+    # v1.1.11: config-driven category disabling, strict brand whitelist and paper sub-buckets
+    disabled_categories: list[str] = field(default_factory=list)
+    category_allowed_brands: dict[str, list[str]] = field(default_factory=dict)
+    category_blocked_terms: dict[str, list[str]] = field(default_factory=dict)
+    kitchen_paper_allowed_brands: list[str] = field(default_factory=list)
+    strict_brand_whitelist: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuleSet":
@@ -607,6 +613,11 @@ class RuleSet:
             dairy_only = raw_dairy
         else:
             dairy_only = str(raw_dairy or "").strip().lower() in {"1", "true", "yes", "on", "y"}
+        raw_strict = data.get("strict_brand_whitelist", False)
+        if isinstance(raw_strict, bool):
+            strict_whitelist = raw_strict
+        else:
+            strict_whitelist = str(raw_strict or "").strip().lower() in {"1", "true", "yes", "on", "y"}
         return cls(
             version=str(data.get("version", "2")),
             hard_blacklist=_clean_str_list(data.get("hard_blacklist")),
@@ -629,6 +640,11 @@ class RuleSet:
             dairy_domestic_brands=_clean_str_list(data.get("dairy_domestic_brands")),
             dairy_import_brands=_clean_str_list(data.get("dairy_import_brands")),
             dairy_import_clues=_clean_str_list(data.get("dairy_import_clues")),
+            disabled_categories=_clean_str_list(data.get("disabled_categories")),
+            category_allowed_brands=_clean_str_list_map(data.get("category_allowed_brands")),
+            category_blocked_terms=_clean_str_list_map(data.get("category_blocked_terms")),
+            kitchen_paper_allowed_brands=_clean_str_list(data.get("kitchen_paper_allowed_brands")),
+            strict_brand_whitelist=strict_whitelist,
         )
 
 

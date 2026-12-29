@@ -1,8 +1,10 @@
-# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.10）
+# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.11）
 
 用一个 Telegram 私聊机器人，查看快消日用品好价、记录个人实付、回看家庭月度花费。适合个人在 **Linux / VPS / NAS** 上用 **Docker Compose V2** 自托管，也支持先在空目录完成本机自检，再逐项接入 Telegram、DeepSeek 与线报酷。
 
 本仓库为脱敏后的通用版本，不包含任何个人地区偏好、真实订单截图、实盘统计或私有部署路径。模板默认采用保守配置：干跑（`DRY_RUN=true`）、关闭商品图片、关闭自动月报、关闭关注群广播（`WATCH_BROADCAST_ENABLED=false`，关注提醒默认仅私聊）、纯牛奶/酸奶进口门禁默认关闭（`dairy_import_only: false`，可用 `DAIRY_IMPORT_ONLY` 显式覆盖）、企业微信自建应用默认关闭（五项 `WECOM_*` 全部留空）、每日模型调用上限 10 次、地区留空，方便先跑通再按需开启。
+
+**v1.1.11 配置驱动品类停用、按品类严格品牌白名单、纸品分桶与面粉智能豁免（零 Schema 变更，示例默认全关且 38 品类全开）：** `RuleSet` 新增 5 个可选字段 `disabled_categories`、`category_allowed_brands`、`category_blocked_terms`、`kitchen_paper_allowed_brands`、`strict_brand_whitelist`（示例全部为空/`false`，`dairy_import_only: false`，不预置任何个性化白名单；启动时未知品类键仅打印非致命 `WARNING`）。`app/prefilter.py` 新增统一品牌词匹配工具：`expand_allowed_brand_tokens` 对 `brand_aliases` 键名大小写不敏感且仅正向展开（从子品牌绝不反向拉入母品牌）；`brand_token_matches` / `any_brand_token_matches` 统一 NFKC + `casefold()` + 折叠空白，词内空格用 `\s+`，严禁 Unicode `\b`，仅对 ASCII 字母数字边缘加边界断言，正则以不可变 token `tuple` 做 `@functools.lru_cache` 缓存。`evaluate_gates` 增强：① `gate_blocklist` 的 `面包`/`吐司` 对烘焙面粉线索（面粉/面包粉/吐司粉/高筋粉/法粉/制粉/磨坊等或 `T45/T55/T65/T80/T110/T150`，不含裸词 `高筋`/`全麦`）豁免，`面包机`/`面包糠` 仍拦截；② 纸品门禁补齐 `厨房用纸` 并按厨房用纸/湿厕纸/棉柔巾洗脸巾/云柔巾乳霜纸子桶合并白名单；③ 最末新增 `strict_brand_whitelist` 总门禁，仅 `True` 且汇总白名单非空时启用，剥离 URL/裸短链后在标题+摘要匹配任一白名单品牌，否则 `brand_not_in_whitelist`（关注直通车不受影响）。`evaluate_analysis(..., rules=None)` 在算价/记忆/账本/通知前执行 `disabled_categories` → `category_blocked_terms`（仅标题+系列，支持否定前缀豁免，不扫 summary 面包屑）→ `category_allowed_brands`（正向别名展开、未知品牌仅回退标题、支持中英文复合品牌与缩写、拒绝 `日清食品`/`平替维达` 等杂牌），`main.py` 主分析与步骤补算均透传 `rules`，解析缓存命中同样生效。`app/benchmark.py` 补齐烘焙面粉/调味/早餐头部品牌与中英文别名并支持复合输出识别；`app/reports.py` 月报补货提醒跳过已停用品类。全量测试扩至 **340 项**（新增 `tests/test_phase43.py` 19 项）。
 
 **v1.1.10 企微卡片多行美化与公开参考行情（零 Schema 变更，`WECOM_FORMAT_VERSION="1"` 不变）：** 商品卡标题按类型增加徽章：`🔥 破底漏价｜品名`、`🟢 常规好价｜品名`、`🟢 降价提醒｜品名`、`⚠️ 规格不全｜品名`，未知类型回退 `{单价} {品名}`；显式 `spec`、`card_kind=spec_warning`、`tier∈{spec,spec_warning}` 统一归为 `spec_warning`，并继续严格排除 `price_reference`。正文改为安全保留 `\n` 的 5 行结构化纯文本（仅单字段调用清洗函数、不对拼装多行二次清洗、逐行截断）：Line1 平台 · 规格；Line2 价格（规格不全省略；返卡分支用 `effective_total_cents` 防重复扣返卡；其他分支写实付/单价并附积分或返卡说明且绝不出现 `¥0.00`/不捏造扣减；无克重 `price_drop` 写 `本次 ¥X`）；Line3 公开参考行情按 `price_drop` 同款上次见过记忆 → 本地 90 天均价（`local_days≥3` 且 `median_unit>0`）→ 同品类 90 天均价（`cohort_days≥3` 且 `cohort_median_unit>0`）→ 品类常识好价线严格只取首项；Line4 必显警示（调理拼接肉/未标抽纸尺寸/规格到手价证据不足/限区）以 `\n` 连接；Line5 `▸ 怎么买：` 买法步骤。严格 512 UTF-8 字节预算：预截平台 ≤36B、规格 ≤96B、返卡文字 ≤48B、限区 ≤100B，优先级 `Line4 > Line2 > Line1 > Line3 > Line5`（`\n` 计 1 字节）；Line5 前缀占 16B，剩余正文不足 9B 时整行省略，绝不留下悬空前缀或截断 UTF-8。`main.py` 将 `outcome.benchmark` 传入卡片构建用于本地参考行情；零 Schema 变更（仍 20 表、`notify_queue` 23 列、23 索引不变）。
 
@@ -369,7 +371,7 @@ docker compose up -d --no-deps deal-monitor
 python -m unittest discover -s tests
 ```
 
-- 当前版本 `1.1.10`；`/healthz` 返回 `status/version/db/telegram/wecom/llm/webhook_token_configured/rules_warning` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播与企业微信子任务复用 `notify_queue`（v1.1.9/v1.1.10 不新增/不修改任何表列或索引，仅复用渠道子任务）。当前全量测试 321 项（含 v1.1.10 新增 5 项多行企微卡片回归、v1.1.9 `tests/test_phase42.py` 26 项、v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
+- 当前版本 `1.1.11`；`/healthz` 返回 `status/version/db/telegram/wecom/llm/webhook_token_configured/rules_warning` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播与企业微信子任务复用 `notify_queue`（v1.1.9/v1.1.10/v1.1.11 不新增/不修改任何表列或索引，仅复用渠道子任务）。当前全量测试 340 项（含 v1.1.11 新增 `tests/test_phase43.py` 19 项、v1.1.10 新增 5 项多行企微卡片回归、v1.1.9 `tests/test_phase42.py` 26 项、v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
 
 
 ### 企业微信自建应用通知（v1.1.9/v1.1.10，可选，默认关闭）
@@ -393,9 +395,9 @@ python -m unittest discover -s tests
 - **回退与停发**：先停止新版本核心并等待在途工作结束；在停写状态下用新版本停发工具只取消/隔离未完成的 `wecom:%` 任务并确认 `pending + sending = 0` 后再启动 v1.1.8（不得直接切旧镜像造成跨渠道投递，也不得用旧库覆盖上线后新增实买）：
   ```sh
   docker compose stop deal-monitor
-  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.10 \
+  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.11 \
     -m app.wecom --db /app/data/deal_monitor.db --cancel-pending
-  # 确认输出 remaining_pending_sending 为 0 后，再切回 v1.1.8 启动核心
+  # 确认输出 remaining_pending_sending 为 0 后，再切回上一版镜像（v1.1.10）启动核心
   ```
   已经提交给企业微信的外部请求无法撤回；回退只保证本机不再继续重试或投递。
 
