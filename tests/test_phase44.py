@@ -1974,9 +1974,9 @@ class ReportsGettersAndTelegramTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 3)
             self.assertEqual(len(sent), before)
             self.assertIsNotNone(get_active_bot_session(db, OWNER, session_now + 10))
-            # command menu ends status, reload, ping and has 22 entries
+            # command menu ends status, reload, ping and has 23 entries
             names = [c["command"] for c in BOT_COMMANDS]
-            self.assertEqual(len(names), 22)
+            self.assertEqual(len(names), 23)
             self.assertEqual(names[-3:], ["status", "reload", "ping"])
             self.assertIn("重载规则", HELP_TEXT)
             self.assertIn("/reload", HELP_TEXT)

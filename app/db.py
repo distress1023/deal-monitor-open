@@ -1211,6 +1211,15 @@ def _reserve_llm_call_conn(
         """,
         (day, calls, int(timestamp)),
     )
+    if cap > 0 and calls == cap:
+        # v1.1.24: first successful reservation that reaches a positive daily cap,
+        # recorded once in the same transaction. INSERT OR IGNORE preserves the
+        # first timestamp/cap; rollback of this transaction removes the marker too.
+        conn.execute(
+            "INSERT OR IGNORE INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at) "
+            "VALUES (?, ?, ?)",
+            (f"ops_cap:{day}", float(cap), int(timestamp)),
+        )
     return True, calls, cap, False
 
 

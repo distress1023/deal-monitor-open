@@ -13,7 +13,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.23}
+    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.24}
     container_name: ${DEAL_MONITOR_CONTAINER_NAME:-deal-monitor}
     restart: unless-stopped
     init: true
@@ -45,6 +45,7 @@ services:
       ENABLE_PHOTO_CARDS: ${ENABLE_PHOTO_CARDS:-false}
       CARD_ACTION_LAYOUT: ${CARD_ACTION_LAYOUT:-compact_3row}
       ENABLE_MONTHLY_REPORT: ${ENABLE_MONTHLY_REPORT:-false}
+      ENABLE_ADMIN_DAILY_REPORT: ${ENABLE_ADMIN_DAILY_REPORT:-false}
       USER_REGION_PROVINCE: ${USER_REGION_PROVINCE:-}
       USER_REGION_CITY: ${USER_REGION_CITY:-}
       REGION_HARD_FILTER: ${REGION_HARD_FILTER:-false}

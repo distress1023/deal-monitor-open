@@ -126,6 +126,7 @@ from app.prefilter import (
     strict_whitelist_brand_tokens,
 )
 from app.reports import monthly_report_loop
+from app.ops_report import admin_daily_report_loop, next_admin_daily_run_at
 from app.telegram_bot import TelegramBot
 from app.watches import (
     handle_webhook_watch_alerts,
@@ -2367,7 +2368,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.23 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.24 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2459,6 +2460,14 @@ async def lifespan(app: FastAPI):
     logger.info(
         "线报酷公开查询已就绪（直连｜每端点≤20次/分钟｜限流尊重 Retry-After｜MCP 社区共识5分钟缓存）；月报自动推送 ENABLE_MONTHLY_REPORT=%s（每月1日10:00 北京时间推送上月，空月跳过）",
         settings.enable_monthly_report,
+    )
+    _daily_next_ts = next_admin_daily_run_at(started_at)
+    _daily_next_label = time.strftime("%Y-%m-%d %H:%M", time.gmtime(_daily_next_ts + 8 * 3600))
+    logger.info(
+        "管理员日报：ENABLE_ADMIN_DAILY_REPORT=%s（%s）；下次自动运行=%s（Asia/Shanghai 每日 08:30，仅管理员正数私聊）",
+        settings.enable_admin_daily_report,
+        "干跑/未启用时不自动发送也不占标记" if (settings.dry_run or not settings.enable_admin_daily_report) else "已启用",
+        _daily_next_label,
     )
 
     monitor = HeartbeatMonitor(settings.db_path, started_at)
@@ -2620,11 +2629,32 @@ async def lifespan(app: FastAPI):
             monthly_report_loop(settings.db_path, bot, rules=lambda: app.state.rules),
             name="monthly-report-loop",
         )
+    admin_daily_task: asyncio.Task[Any] | None = None
+    if (
+        settings.enable_admin_daily_report
+        and not settings.dry_run
+        and bot is not None
+        and settings.tg_allowed_chat_id is not None
+        and int(settings.tg_allowed_chat_id) > 0
+    ):
+        admin_daily_task = asyncio.create_task(
+            admin_daily_report_loop(
+                settings.db_path,
+                bot,
+                daily_llm_cap=settings.daily_llm_cap,
+                admin_chat_id=int(settings.tg_allowed_chat_id),
+                dry_run=settings.dry_run,
+                enabled=settings.enable_admin_daily_report,
+            ),
+            name="admin-daily-report-loop",
+        )
     app.state.cleanup_task = cleanup_task
     app.state.heartbeat_task = heartbeat_task
     app.state.dispatcher_task = dispatcher_task
     app.state.watch_task = watch_task
     app.state.monthly_task = monthly_task
+    app.state.admin_daily_task = admin_daily_task
+    app.state.admin_daily_next_run_at = _daily_next_ts
 
     pending_sweep_task = asyncio.create_task(
         pending_sweep_loop(app), name="pending-sweep-loop"
@@ -2654,6 +2684,8 @@ async def lifespan(app: FastAPI):
         loop_tasks = [dispatcher_task, cleanup_task, heartbeat_task, watch_task, pending_sweep_task]
         if monthly_task is not None:
             loop_tasks.append(monthly_task)
+        if admin_daily_task is not None:
+            loop_tasks.append(admin_daily_task)
         for task in loop_tasks:
             task.cancel()
         bg_tasks = list(getattr(app.state, "background_tasks", set()))
@@ -2694,7 +2726,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.23: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.24: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

@@ -103,6 +103,13 @@ from app.reports import (
     format_monthly_report_messages,
     parse_month_argument,
 )
+from app.ops_report import (
+    OpsReportTooLong,
+    OpsStatsUnavailable,
+    aggregate_ops_report,
+    format_ops_report,
+    validate_ops_report_text,
+)
 from app.xianbao_public import (
     XianbaoPublicClient,
     XianbaoPublicError,
@@ -193,13 +200,14 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "block", "description": "拉黑 关键词：加入全局总闸（下一条生效）"},
     {"command": "blocks", "description": "黑名单：查看当前动态黑名单"},
     {"command": "unblock", "description": "解封 关键词：移出动态黑名单"},
+    {"command": "ops", "description": "运行统计：管理员私聊查看今日或昨日日报与实时积压"},
     {"command": "status", "description": "状态：运行状态、24小时过滤与DeepSeek用量"},
     {"command": "reload", "description": "重载规则：主人私聊安全重载 config/rules.yaml（失败保留原规则）"},
     {"command": "ping", "description": "连通性检查并返回当前北京时间"},
 ]
 
 HELP_TEXT = (
-    "💡 <b>deal-monitor 使用帮助（v1.1.23）</b>\n\n"
+    "💡 <b>deal-monitor 使用帮助（v1.1.24）</b>\n\n"
     "<b>【日常逛车】</b>\n"
     "<b>最近 [条数]</b>（<code>/recent 5</code>）：查看最新入站好价，默认 5 条、最多 10 条。\n"
     "<b>热榜 [今日|3小时]</b>（<code>/hot</code>）：线报酷公开热榜，默认 1 小时榜，可切今日或 3 小时榜。\n"
@@ -224,6 +232,7 @@ HELP_TEXT = (
     "<b>解封 关键词</b>（<code>/unblock 关键词</code>）：把关键词移出动态黑名单。\n\n"
     "<b>【系统状态】</b>\n"
     "<b>状态</b>（<code>/status</code>）：运行模式、24 小时收信/本地拦截/DeepSeek 用量、账本与推送情况。\n"
+    "<b>运行统计</b>（<code>/ops</code> 或 <code>/ops yesterday</code>）：仅管理员私聊查看今日截至当前或昨日运行日报、模型额度与实时队列积压；只读，不占自动日报标记。\n"
     "<b>重载规则</b>（<code>/reload</code> 或「重载规则」）：仅主人私聊可用；完整保存 config/rules.yaml 后安全重载，失败继续使用原规则。\n"
     "<b>帮助 / 菜单</b>（<code>/help</code>）：查看本帮助。\n"
     "<b>ping</b>（<code>/ping</code>）：检查连通性并返回当前北京时间。\n\n"
@@ -941,8 +950,8 @@ class TelegramBot:
     @property
     def startup_text(self) -> str:
         if self._dry_run:
-            return "✅ deal-monitor v1.1.23 已启动（实时监控 · 干跑采样模式）"
-        return "✅ deal-monitor v1.1.23 已启动（实时响铃推送模式）"
+            return "✅ deal-monitor v1.1.24 已启动（实时监控 · 干跑采样模式）"
+        return "✅ deal-monitor v1.1.24 已启动（实时响铃推送模式）"
 
     # ------------------------------------------------------------------ public
     async def start(self) -> None:
@@ -2222,6 +2231,72 @@ class TelegramBot:
         for message in format_coupon_messages(items, now_ts=int(time.time())):
             await self.send_message(message)
 
+    def _ops_identity_ok(self, update: dict[str, Any], message: dict[str, Any]) -> bool:
+        """Strict /ops identity: admin positive private chat + matching from.id, no forwarding."""
+        if not isinstance(update, dict) or not isinstance(message, dict):
+            return False
+        allowed = int(self._allowed_chat_id or 0)
+        if allowed <= 0:
+            return False
+        chat = message.get("chat")
+        from_user = message.get("from")
+        if not isinstance(chat, dict) or not isinstance(from_user, dict):
+            return False
+        if str(chat.get("type") or "").strip().lower() != "private":
+            return False
+        chat_id = chat.get("id")
+        from_id = from_user.get("id")
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id != allowed:
+            return False
+        if isinstance(from_id, bool) or not isinstance(from_id, int) or from_id != allowed:
+            return False
+        if bool(from_user.get("is_bot")):
+            return False
+        if bool(message.get("is_automatic_forward")):
+            return False
+        for key in (
+            "forward_origin", "forward_from", "forward_from_chat",
+            "forward_from_message_id", "forward_sender_name", "forward_date",
+            "forward_signature", "sender_chat",
+        ):
+            if message.get(key) is not None:
+                return False
+        return True
+
+    async def _cmd_ops(self, args: list[str]) -> None:
+        if args == []:
+            mode = "today"
+        elif len(args) == 1 and str(args[0]).strip().lower() == "yesterday":
+            mode = "yesterday"
+        else:
+            await self._send_plain("用法：/ops 查看今日实时统计；/ops yesterday 查看昨日日报。")
+            return
+        now = int(time.time())
+        try:
+            report = await asyncio.to_thread(
+                aggregate_ops_report,
+                self._db_path,
+                now=now,
+                day=mode,
+                daily_llm_cap=self._daily_llm_cap,
+                admin_chat_id=self._allowed_chat_id,
+            )
+            text = format_ops_report(report)
+            validate_ops_report_text(text)
+        except (OpsStatsUnavailable, OpsReportTooLong):
+            await self._send_plain("⚠️ 运行统计暂不可用（数据库忙或读取失败），未生成报告。")
+            return
+        except Exception:
+            await self._send_plain("⚠️ 运行统计暂不可用，未生成报告。")
+            return
+        await self._send_plain(text)
+
+    async def _send_plain(self, text: str) -> None:
+        try:
+            await self.send_message(text, parse_mode=None)
+        except TypeError:
+            await self.send_message(text)
+
     async def _cmd_report(self, args: list[str]) -> None:
         now = int(time.time())
         parsed_month = parse_month_argument(args, now=now)
@@ -2679,6 +2754,12 @@ class TelegramBot:
                 await self.send_message("暂不支持该指令。\n\n" + HELP_TEXT)
             return
         command, args = parsed
+
+        if command == "ops":
+            if not self._ops_identity_ok(update, message):
+                return
+            await self._cmd_ops(args)
+            return
 
         if command == "ping":
             await self.send_message(f"pong · 北京时间 {beijing_now().strftime('%Y-%m-%d %H:%M:%S')}")

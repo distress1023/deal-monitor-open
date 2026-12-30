@@ -323,6 +323,7 @@ class Settings:
     enable_photo_cards: bool = False
     card_action_layout: str = "compact_3row"
     enable_monthly_report: bool = False
+    enable_admin_daily_report: bool = False
     user_region_province: str = ""
     user_region_city: str = ""
     region_hard_filter: bool = False
@@ -482,6 +483,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = None, *, seed_dotenv
         enable_photo_cards=_env_bool("ENABLE_PHOTO_CARDS", False),
         card_action_layout=_normalize_card_layout(os.environ.get("CARD_ACTION_LAYOUT", "compact_3row")),
         enable_monthly_report=_env_bool("ENABLE_MONTHLY_REPORT", False),
+        enable_admin_daily_report=_env_bool("ENABLE_ADMIN_DAILY_REPORT", False),
         user_region_province=os.environ.get("USER_REGION_PROVINCE", "").strip(),
         user_region_city=os.environ.get("USER_REGION_CITY", "").strip(),
         region_hard_filter=_env_bool("REGION_HARD_FILTER", False),

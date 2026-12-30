@@ -1,4 +1,4 @@
-"""Pure deterministic guards for v1.1.23 (no DB/network/model/client dependencies).
+"""Pure deterministic guards for v1.1.24 (no DB/network/model/client dependencies).
 
 Covers:
   * price/spec/scope consistency checks against original title/summary;
@@ -552,6 +552,50 @@ def _remove_gift_text(text: str) -> str:
     return _remove_gift_clauses(text)
 
 
+_SEPARATE_OFFER_RE = re.compile(
+    r"(?:或|或者|单卖|单售|另卖|另售|另标价|另拍|另购|单独买|单独卖|单独拍|"
+    r"单买|可单买|单拍|分开卖|分开买|分别|任选|可选|另有|换购|加购)"
+)
+
+
+def _standalone_spec_is_explanatory(
+    body: str,
+    start: int,
+    end: int,
+    canon: tuple[str, Decimal],
+    composites: list[_SpecTier],
+) -> bool:
+    """True when a standalone single-unit spec only explains the same composite tier.
+
+    Keep a standalone spec as a real second tier when it has an explicit alternative/
+    separate-sale marker or its own immediately attached price.
+    """
+    dim, base = canon
+    same = [
+        t for t in composites
+        if t.dim == dim and t.base == base and t.count is not None and t.count > 1
+    ]
+    if not same:
+        return False
+    boundaries = "。；;\n，,"
+    clause_start = max([0] + [body.rfind(ch, 0, start) for ch in boundaries]) + 1
+    ends = [i for i in (body.find(ch, end) for ch in boundaries) if i >= 0]
+    clause_end = min(ends) if ends else len(body)
+    clause = body[clause_start:clause_end]
+    if _SEPARATE_OFFER_RE.search(clause):
+        return False
+    after = body[end: min(len(body), end + 28)]
+    if re.match(
+        r"\s*(?:(?:单瓶|单件|单卖|单买|单售|装|规格|售价|标价|价|仅|只要)\s*)*"
+        r"[:：]?\s*(?:[¥￥]\s*\d+(?:\.\d+)?|"
+        r"\d+(?:\.\d+)?\s*(?:元|块|块钱)|"
+        r"\d+(?:\.\d+)?(?!\s*(?:瓶|件|盒|包|袋|支|罐|桶|箱|ml|毫升|升|g|kg|斤)))",
+        after,
+    ):
+        return False
+    return True
+
+
 def _extract_spec_tiers(text: str) -> list[_SpecTier]:
     body = _remove_gift_text(_norm_text(text))
     tiers: list[_SpecTier] = []
@@ -569,9 +613,11 @@ def _extract_spec_tiers(text: str) -> list[_SpecTier]:
             cunit = str(m.groupdict().get("cunit") or "").strip()
             tiers.append(_SpecTier(dim, base, cnt, cunit, span[0], span[1]))
             used_spans.append(span)
+    composite_tiers = list(tiers)
     # Also detect standalone single-unit specs alongside composite tiers (e.g.
     # "600ml×2瓶 或 800ml 单瓶"). Skip spans already consumed by composite
-    # patterns, gifts, duplicate descriptions, and aggregate-capacity summaries.
+    # patterns, gifts, duplicate descriptions, aggregate-capacity summaries, and
+    # same-composite unit explanations such as "单瓶600ml".
     for m in _SPEC_SINGLE_RE.finditer(body):
         span = (m.start(), m.end())
         if _overlaps(span, used_spans):
@@ -587,6 +633,8 @@ def _extract_spec_tiers(text: str) -> list[_SpecTier]:
         dim, base = canon
         # A single spec immediately after an explicit multiplier is part of that composite.
         if re.match(r"^\s*[×xX✕✖*]\s*\d", body[m.end(): m.end() + 8]):
+            continue
+        if _standalone_spec_is_explanatory(body, span[0], span[1], canon, composite_tiers):
             continue
         tiers.append(_SpecTier(dim, base, None, "", span[0], span[1]))
         used_spans.append(span)
@@ -1728,7 +1776,26 @@ def _clean_model_purchase_steps(
                 cleaned_trusted.append(piece)
     if _source_required_deleted_by_traffic(source_raw):
         return [], True
+    source_steps = _extract_source_steps(source_raw)
     if cleaned_trusted:
+        if source_steps:
+            trusted_joined = "；".join(cleaned_trusted)
+            missing_source = [
+                s for s in source_steps if not _clause_supported(s, trusted_joined)
+            ]
+            if missing_source:
+                merged = list(source_steps)
+                for step in cleaned_trusted:
+                    if step in merged:
+                        continue
+                    if any(
+                        _clause_supported(step, existing)
+                        and _clause_supported(existing, step)
+                        for existing in merged
+                    ):
+                        continue
+                    merged.append(step)
+                cleaned_trusted = merged
         kept, cap_rejected = _select_steps_with_cap(cleaned_trusted, max_len)
         if cap_rejected:
             return [], True
@@ -1742,7 +1809,6 @@ def _clean_model_purchase_steps(
         if c.strip(" ；;，,,")
     ]
     clauses = [c for c in clauses if not is_traffic_diversion_text(c)]
-    source_steps = _extract_source_steps(source_raw)
 
     def _fallback() -> tuple[list[str], bool]:
         if source_steps:
@@ -2086,6 +2152,41 @@ def _classic_exception_ok(title: Any, rules: Any, series: dict[str, Any]) -> boo
     return True
 
 
+_CLASSIC_MARKETING_RE = re.compile(
+    r"(?:好价|优惠|推荐|值得买|值友|爆料|速冲|手慢无|历史低价|白菜价|绝对值|"
+    r"抓紧|快冲|好单|线报|超值|特价|热卖|包邮|自营|官方|旗舰店|限时|活动价?)"
+)
+_CLASSIC_PRICE_RE = re.compile(r"[¥￥]?\d+(?:\.\d+)?\s*(?:元|块钱|块)")
+_CLASSIC_PUNCT_RE = re.compile(r"[\s,，。；;:：!！?？、|·\-—–_/\\()（）\[\]【】]+")
+_CLASSIC_RESIDUAL_RE = re.compile(
+    r"(?:[0-9a-z×x*.]|ml|g|kg|l|支|瓶|盒|包|袋|件|罐|桶|片|抽|卷|个|只|条|根|把|颗|粒|枚|斤|克|千克|公斤|毫升|升)+"
+)
+
+
+def _classic_duplicate_core(text: Any) -> str:
+    raw = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    raw = _CLASSIC_PRICE_RE.sub("", raw)
+    raw = _CLASSIC_MARKETING_RE.sub("", raw)
+    raw = _CLASSIC_PUNCT_RE.sub("", raw)
+    return raw
+
+
+def _is_duplicate_classic_description(extra: str, approved_title: str) -> bool:
+    extra_core = _classic_duplicate_core(extra)
+    title_core = _classic_duplicate_core(approved_title)
+    if not extra_core or not title_core:
+        return False
+    if extra_core == title_core:
+        return True
+    if title_core in extra_core:
+        residual = extra_core.replace(title_core, "", 1)
+        return not residual or bool(_CLASSIC_RESIDUAL_RE.fullmatch(residual))
+    if extra_core in title_core:
+        residual = title_core.replace(extra_core, "", 1)
+        return not residual or bool(_CLASSIC_RESIDUAL_RE.fullmatch(residual))
+    return False
+
+
 def match_global_product_exclusion(
     *, title: Any, summary: Any = "", content: Any = "", rules: Any = None
 ) -> str | None:
@@ -2129,9 +2230,22 @@ def match_global_product_exclusion(
                 return "frozen_raw_pork"
     series, series_tokens, _parent_aliases = _global_config_series(rules, cfg)
     if series and series_tokens:
+        approved_title_segments: list[str] = []
+        for seg, is_title in segments:
+            if not is_title:
+                continue
+            if not any(_token_matches(seg, token, prefixes) for token in series_tokens):
+                continue
+            if _classic_exception_ok(seg, rules, series):
+                approved_title_segments.append(seg)
         for seg, is_title in segments:
             if any(_token_matches(seg, token, prefixes) for token in series_tokens):
                 if is_title and _classic_exception_ok(seg, rules, series):
+                    continue
+                if not is_title and any(
+                    _is_duplicate_classic_description(seg, approved)
+                    for approved in approved_title_segments
+                ):
                     continue
                 return "series_only"
     return None
