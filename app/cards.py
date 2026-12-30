@@ -45,6 +45,7 @@ from app.notifications import (
     is_region_warning,
     one_line,
 )
+from app.deal_validation import sanitize_purchase_fields
 from app.prefilter import normalize_field_text
 
 logger = logging.getLogger("deal_monitor.cards")
@@ -364,8 +365,25 @@ def build_card_snapshot_data(
             spec_summary = f"{_fmt_num(unit_v)}{unit_u}"
     if not spec_summary and memory_compare and memory_compare.get("missing_weight"):
         spec_summary = "规格/克重待确认"
-    how_to_buy = str(_get(analysis, "how_to_buy", "") or "").strip()
-    token = extract_taokouling(getattr(deal, "summary", ""), getattr(deal, "title", ""), how_to_buy)
+    model_how_to_buy = str(_get(analysis, "how_to_buy", "") or "").strip()
+    trusted_steps = [
+        str(s).strip() for s in ((source_media or {}).get("buy_steps") or []) if str(s or "").strip()
+    ]
+    how_to_buy, steps, _rejected_step = sanitize_purchase_fields(
+        model_how_to_buy=model_how_to_buy,
+        source_texts=[
+            getattr(deal, "title", "") or "",
+            getattr(deal, "summary", "") or "",
+            getattr(deal, "content", "") or "",
+            getattr(deal, "markdown", "") or "",
+        ],
+        trusted_steps=trusted_steps or None,
+    )
+    token = extract_taokouling(
+        getattr(deal, "summary", ""),
+        getattr(deal, "title", ""),
+        " ".join(trusted_steps),
+    )
     region = str(_get(analysis, "region_restriction", None) or "").strip()
     region_warning = 1 if is_region_warning(
         region, region_province, region_city, hard_filter=region_hard_filter
@@ -381,9 +399,6 @@ def build_card_snapshot_data(
     elif not order_known:
         units_per_order = float(getattr(calc, "partial_units_per_item", 0.0) or 0.0) or None
     item_key = build_item_match_key(analysis, calc, deal)
-    steps = list((source_media or {}).get("buy_steps") or [])
-    if not steps and how_to_buy:
-        steps = [how_to_buy]
     classification_reasons = ",".join(getattr(classification, "reasons", []) or []) if classification is not None else ""
     cold_baseline_unit = getattr(classification, "cold_baseline_unit", None) if classification is not None else None
     cohort_days = int(getattr(classification, "cohort_days", 0) or 0) if classification is not None else 0
@@ -510,9 +525,9 @@ def build_card_snapshot_data(
         snapshot["post_id"] = source_media.get("post_id")
         if not snapshot.get("buy_url"):
             snapshot["buy_url"] = validate_buy_url(source_media.get("buy_url"))
-        steps = list(source_media.get("buy_steps") or [])
-        if steps:
-            snapshot["buy_steps_json"] = json.dumps(steps, ensure_ascii=False)
+        # Trusted source steps are already synchronized by sanitize_purchase_fields above.
+        snapshot["how_to_buy"] = how_to_buy
+        snapshot["buy_steps_json"] = json.dumps(steps, ensure_ascii=False)
         snapshot["media_role"] = "price" if snapshot.get("detail_image_url") else "product"
         snapshot["how_open"] = 1
     return snapshot
@@ -698,6 +713,43 @@ def _assemble_caption(
     return "\n".join(lines)
 
 
+_CRITICAL_STEP_RE = re.compile(
+    r"(?:仅限|不含|需拍|需领|限新客|限会员|限购|不发货|不发|除外|不包邮)[^，。；;\n]{0,20}"
+)
+
+
+def _safe_truncate_step(text: str, max_len: int) -> tuple[str, bool]:
+    raw = str(text or "")
+    if len(raw) <= max_len:
+        return raw, False
+    if max_len <= 1:
+        return "…", True
+    prefix = raw[: max_len - 1]
+    critical = _CRITICAL_STEP_RE.findall(raw)
+    if critical:
+        # Do not cut off critical limitation wording. Keep full restriction clauses
+        # (whole clauses only) and omit optional excess text before them.
+        kept_parts = []
+        for clause in re.split(r"([，,；;。])", raw):
+            if not clause or clause in "，,；;。":
+                if kept_parts and kept_parts[-1] not in "，,；;。":
+                    kept_parts.append(clause)
+                continue
+            if _CRITICAL_STEP_RE.search(clause):
+                kept_parts.append(clause)
+        safe = "".join(kept_parts).strip()
+        if safe and len(safe) <= max_len:
+            return safe, True
+        # Last resort: begin with the first complete critical clause itself.
+        first = _CRITICAL_STEP_RE.search(raw)
+        if first:
+            clause = first.group(0).strip()
+            if len(clause) <= max_len - 1:
+                return clause + "…", True
+            return clause[: max_len - 1] + "…", True
+    return raw[: max_len - 1].rstrip() + "…", True
+
+
 def render_card_caption(
     snapshot: Any,
     *,
@@ -800,8 +852,8 @@ def render_card_caption(
                 truncated = True
                 break
             text = step.strip()
-            if len(text) > max_len:
-                text = text[: max(1, max_len - 1)].rstrip() + "…"
+            text, was_truncated = _safe_truncate_step(text, max_len)
+            if was_truncated:
                 truncated = True
             trimmed_steps.append(text)
         candidate = _assemble_caption(

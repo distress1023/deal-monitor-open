@@ -1072,6 +1072,7 @@ KNOWN_RULE_KEYS: frozenset[str] = frozenset(
         "require_spec_unit_in_gate", "steal_radar", "below_lower_bound_broadcast",
         "below_lower_bound_daily_public_cap", "brand_deal_cooldown_minutes",
         "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap",
+        "global_product_exclusions",
     }
 )
 _LIST_RULE_FIELDS = frozenset(
@@ -1099,6 +1100,7 @@ _CRITICAL_KEYS = (
         "custom_categories", "steal_radar", "below_lower_bound_daily_public_cap",
         "brand_deal_cooldown_minutes",
         "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap",
+        "global_product_exclusions",
     }
 )
 
@@ -1247,6 +1249,10 @@ def _validate_critical_types(data: dict[str, Any]) -> None:
                 raise ValueError("关键字段类型错误：custom_categories 需为映射")
         elif field_name == "steal_radar":
             _validate_steal_radar_types(value)
+        elif field_name == "global_product_exclusions":
+            _partial, g_errors = _inspect_global_product_exclusions(value)
+            if g_errors:
+                raise ValueError(g_errors[0])
         elif field_name == "below_lower_bound_daily_public_cap":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("关键字段类型错误：below_lower_bound_daily_public_cap 需为整数")
@@ -1317,6 +1323,9 @@ class RuleSet:
     wecom_cover_daily_cap: int = 200
     wecom_cover_monthly_cap: int = 2600
     wecom_cover_warnings: list[str] = field(default_factory=list)
+    # v1.1.22: optional configured global product exclusions (default disabled)
+    global_product_exclusions: dict[str, Any] = field(default_factory=dict)
+    global_product_exclusions_warnings: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuleSet":
@@ -1391,6 +1400,137 @@ def _parse_wecom_cover_config(
     return mode, int(daily), int(monthly)
 
 
+_GLOBAL_EXCLUSION_FIELDS = frozenset({"terms", "series_only", "frozen_raw_pork"})
+_GLOBAL_SERIES_FIELDS = frozenset({"category", "brand", "parent_aliases"})
+
+
+def _inspect_global_product_exclusions(raw: Any) -> tuple[dict[str, Any], list[str]]:
+    """Validate raw shape/types/terms/unknown keys. Returns (partial, errors)."""
+    errors: list[str] = []
+    if not isinstance(raw, dict) or not raw:
+        return {}, ["global_product_exclusions 必须为非空映射"]
+    unknown = [str(k) for k in raw.keys() if not isinstance(k, str) or k not in _GLOBAL_EXCLUSION_FIELDS]
+    if unknown:
+        return {}, ["global_product_exclusions 含未知字段"]
+    partial: dict[str, Any] = {}
+    if "terms" in raw:
+        raw_terms = raw.get("terms")
+        if not isinstance(raw_terms, list):
+            return {}, ["global_product_exclusions.terms 需为非空字符串列表"]
+        terms: list[str] = []
+        seen: set[str] = set()
+        for item in raw_terms:
+            if not isinstance(item, str) or not item.strip():
+                return {}, ["global_product_exclusions.terms 含空词或非字符串"]
+            text = _CUSTOM_NAME_CONTROL_RE.sub(" ", item).strip()
+            text = _WS_RE.sub(" ", text)
+            key = _normalize_series_key(text)
+            if not key:
+                return {}, ["global_product_exclusions.terms 含空词"]
+            if key in seen:
+                return {}, ["global_product_exclusions.terms 含规范化重复词"]
+            seen.add(key)
+            terms.append(text)
+        partial["terms"] = terms
+    if "series_only" in raw:
+        rs = raw.get("series_only")
+        if not isinstance(rs, dict) or not rs:
+            return {}, ["global_product_exclusions.series_only 必须为非空映射"]
+        if any(not isinstance(k, str) or k not in _GLOBAL_SERIES_FIELDS for k in rs.keys()):
+            return {}, ["global_product_exclusions.series_only 含未知字段"]
+        for key in ("category", "brand"):
+            val = rs.get(key)
+            if not isinstance(val, str) or not val.strip():
+                return {}, [f"global_product_exclusions.series_only.{key} 需为非空字符串"]
+        raw_aliases = rs.get("parent_aliases", [])
+        if not isinstance(raw_aliases, list):
+            return {}, ["global_product_exclusions.series_only.parent_aliases 需为非空字符串列表"]
+        aliases: list[str] = []
+        seen_a: set[str] = set()
+        for item in raw_aliases:
+            if not isinstance(item, str) or not item.strip():
+                return {}, ["global_product_exclusions.series_only.parent_aliases 含空词"]
+            text = _WS_RE.sub(" ", item).strip()
+            key = _normalize_series_key(text)
+            if key in seen_a:
+                return {}, ["global_product_exclusions.series_only.parent_aliases 含规范化重复词"]
+            seen_a.add(key)
+            aliases.append(text)
+        partial["series_only"] = {
+            "category": rs.get("category").strip(),
+            "brand": rs.get("brand").strip(),
+            "parent_aliases": aliases,
+        }
+    if "frozen_raw_pork" in raw:
+        val = raw.get("frozen_raw_pork")
+        if not isinstance(val, bool):
+            return {}, ["global_product_exclusions.frozen_raw_pork 需为布尔值"]
+        partial["frozen_raw_pork"] = val
+    return partial, errors
+
+
+def _parse_global_product_exclusions(
+    raw: Any,
+    *,
+    custom_categories: dict[str, dict[str, Any]],
+    category_allowed_brands: dict[str, list[str]],
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    partial, errors = _inspect_global_product_exclusions(raw)
+    warnings: list[str] = []
+    if errors:
+        warnings.extend(errors)
+        return {}, warnings, errors
+    parsed: dict[str, Any] = {}
+    if "terms" in partial:
+        parsed["terms"] = list(partial["terms"])
+    if "frozen_raw_pork" in partial:
+        parsed["frozen_raw_pork"] = bool(partial["frozen_raw_pork"])
+    if "series_only" in partial:
+        rs = partial["series_only"]
+        category = str(rs["category"]).strip()
+        brand = str(rs["brand"]).strip()
+        cfg = custom_categories.get(category) if isinstance(custom_categories, dict) else None
+        if not isinstance(cfg, dict):
+            errors.append("global_product_exclusions.series_only 引用的自定义品类无效")
+        elif cfg.get("import_only") is not False:
+            errors.append("global_product_exclusions.series_only 目标品类未显式关闭进口限制")
+        else:
+            allowed_vals = category_allowed_brands.get(category) if isinstance(category_allowed_brands, dict) else None
+            canonical_brand = None
+            bnorm = _normalize_series_key(brand)
+            if isinstance(allowed_vals, (list, tuple)):
+                for item in allowed_vals:
+                    if isinstance(item, str) and _normalize_series_key(item) == bnorm:
+                        canonical_brand = item.strip()
+                        break
+            if not canonical_brand:
+                errors.append("global_product_exclusions.series_only.brand 非本品类白名单正名")
+            else:
+                bindings = cfg.get("series_bindings")
+                binding = None
+                if isinstance(bindings, dict):
+                    for child, entry in bindings.items():
+                        if _normalize_series_key(child) == bnorm and isinstance(entry, dict):
+                            binding = entry
+                            break
+                parent = str(binding.get("parent") or "").strip() if isinstance(binding, dict) else ""
+                required = str(binding.get("required_title") or "").strip() if isinstance(binding, dict) else ""
+                if not parent or not required:
+                    errors.append("global_product_exclusions.series_only 引用的系列绑定无效或缺少必需标题")
+                else:
+                    parsed["series_only"] = {
+                        "category": category,
+                        "brand": canonical_brand,
+                        "parent": parent,
+                        "required_title": required,
+                        "parent_aliases": list(rs.get("parent_aliases") or []),
+                    }
+    if errors:
+        warnings.extend(errors)
+        return {}, warnings, errors
+    return parsed, warnings, errors
+
+
 def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str, Any]]:
     if not isinstance(data, dict):
         raise ValueError("rules.yaml 顶层必须是映射（mapping）")
@@ -1419,6 +1559,17 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         "custom_categories": custom_categories,
         "custom_category_warnings": custom_warnings,
     }
+    category_allowed_map = _clean_str_list_map(data.get("category_allowed_brands"))
+    if "global_product_exclusions" in data:
+        global_exclusions, global_exclusion_warnings, global_exclusion_errors = (
+            _parse_global_product_exclusions(
+                data.get("global_product_exclusions"),
+                custom_categories=custom_categories,
+                category_allowed_brands=category_allowed_map,
+            )
+        )
+    else:
+        global_exclusions, global_exclusion_warnings, global_exclusion_errors = {}, [], []
     if "steal_radar" in data:
         steal_radar, steal_warnings, steal_meta = _parse_steal_radar(data.get("steal_radar"))
     else:
@@ -1480,7 +1631,7 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         dairy_import_brands=_clean_str_list(data.get("dairy_import_brands")),
         dairy_import_clues=_clean_str_list(data.get("dairy_import_clues")),
         disabled_categories=_clean_str_list(data.get("disabled_categories")),
-        category_allowed_brands=_clean_str_list_map(data.get("category_allowed_brands")),
+        category_allowed_brands=category_allowed_map,
         category_blocked_terms=_clean_str_list_map(data.get("category_blocked_terms")),
         kitchen_paper_allowed_brands=_clean_str_list(data.get("kitchen_paper_allowed_brands")),
         strict_brand_whitelist=strict_whitelist,
@@ -1497,6 +1648,8 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         wecom_cover_daily_cap=wecom_cover_daily_cap,
         wecom_cover_monthly_cap=wecom_cover_monthly_cap,
         wecom_cover_warnings=wecom_cover_warnings,
+        global_product_exclusions=global_exclusions,
+        global_product_exclusions_warnings=global_exclusion_warnings,
     )
     meta = {
         "present_keys": {str(k) for k in data.keys() if isinstance(k, str)},
@@ -1521,6 +1674,8 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         "steal_non_mapping": bool(steal_meta.get("non_mapping")),
         "steal_present_keys": sorted(str(k) for k in (steal_meta.get("present_keys") or set())),
         "steal_unknown_keys": sorted(str(k) for k in (steal_meta.get("unknown_keys") or set())),
+        "global_exclusions_present": "global_product_exclusions" in data,
+        "global_exclusion_errors": list(global_exclusion_errors),
     }
     return rules, meta
 
@@ -1549,6 +1704,10 @@ def parse_rules_text(
     if strict_types and meta.get("series_binding_errors"):
         raise ValueError(
             "自定义品类 series_bindings 配置错误（类型/空值/重复键/未知键/缺少显式 import_only false 或白名单）"
+        )
+    if strict_types and meta.get("global_exclusion_errors"):
+        raise ValueError(
+            "全局商品排除配置错误（类型/空词/规范化重复/未知字段/无效绑定）"
         )
     return rules, meta
 

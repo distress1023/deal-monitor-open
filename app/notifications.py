@@ -18,6 +18,10 @@ from urllib.parse import urlsplit
 
 from app.benchmark import BenchmarkSnapshot
 from app.calculator import PROCESSED_MEAT_RISK_FLAG, CalcResult
+from app.deal_validation import (
+    GLOBAL_EXCLUDED_REASON,
+    global_product_exclusion_reason,
+)
 from app.db import (
     cancel_below_lower_bound_public_tasks,
     cancel_removed_broadcasts,
@@ -841,6 +845,202 @@ class NotificationDispatcher:
             return None
 
     @staticmethod
+    def _unwrap_rules(rules: Any) -> Any:
+        if rules is None:
+            return None
+        if hasattr(rules, "global_product_exclusions"):
+            return rules
+        inner = getattr(rules, "rules", None)
+        return inner if inner is not None else rules
+
+    @staticmethod
+    def _parse_watch_meta(raw: Any) -> dict[str, Any] | None:
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(parsed, dict) and any(
+            k in parsed for k in ("title", "summary", "content", "original_title")
+        ):
+            return parsed
+        return None
+
+    def _event_identity_texts_sync(
+        self, event_id: Any, timeout: float = 5.0
+    ) -> tuple[str, str, str] | None:
+        eid = _safe_int(event_id)
+        if not eid:
+            return None
+        with closing(connect(self.db_path, timeout=float(timeout))) as conn:
+            row = conn.execute(
+                "SELECT raw_title, raw_payload FROM event_log WHERE id = ?",
+                (int(eid),),
+            ).fetchone()
+        if row is None:
+            return None
+        title = str(row["raw_title"] or "").strip()
+        summary = ""
+        content = ""
+        raw_payload = str(row["raw_payload"] or "").strip()
+        if raw_payload:
+            try:
+                from app.adapters.xianbao import parse_xianbao_payload
+                from app.payload_parse import parse_webhook_payload
+
+                payload = parse_webhook_payload(raw_payload, None)
+                deal = parse_xianbao_payload(payload, raw_text=raw_payload)
+                if deal.title:
+                    title = title or str(deal.title)
+                summary = str(deal.summary or "")
+                content = str(deal.content or deal.markdown or "")
+            except Exception:
+                try:
+                    parsed = json.loads(raw_payload)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    title = title or str(parsed.get("title") or "")
+                    summary = str(parsed.get("summary") or "")
+                    content = str(parsed.get("content") or parsed.get("markdown") or "")
+        if not (title or summary or content):
+            return None
+        return title, summary, content
+
+    def _snapshot_identity_texts_sync(
+        self, card_id: Any, event_id: Any, timeout: float = 5.0
+    ) -> tuple[str, str, str] | None:
+        with closing(connect(self.db_path, timeout=float(timeout))) as conn:
+            row = None
+            if card_id:
+                row = conn.execute(
+                    "SELECT product_name, brand, series_or_product FROM card_snapshots "
+                    "WHERE card_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (str(card_id),),
+                ).fetchone()
+            if row is None and event_id:
+                row = conn.execute(
+                    "SELECT product_name, brand, series_or_product FROM card_snapshots "
+                    "WHERE event_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (int(event_id),),
+                ).fetchone()
+        if row is None:
+            return None
+        title = str(row["product_name"] or "").strip()
+        summary = " ".join(
+            p for p in (str(row["brand"] or "").strip(), str(row["series_or_product"] or "").strip()) if p
+        )
+        if not (title or summary):
+            return None
+        return title, summary, ""
+
+    @staticmethod
+    def _steal_identity_texts(meta: dict[str, Any]) -> tuple[str, str, str] | None:
+        original_title = str(meta.get("original_title") or "").strip()
+        detail_title = str(meta.get("detail_title") or "").strip()
+        current_title = str(meta.get("title") or "").strip()
+        title = original_title or current_title or detail_title
+        details: list[str] = []
+        for value in (
+            meta.get("original_snippet"),
+            meta.get("detail_snippet"),
+            meta.get("snippet"),
+        ):
+            text = str(value or "").strip()
+            if text and text not in details:
+                details.append(text)
+        if detail_title and detail_title != title:
+            details.append(detail_title)
+        content = str(meta.get("detail_snippet") or meta.get("snippet") or "").strip()
+        if not (title or details or content):
+            return None
+        return title, "\n".join(details), content
+
+    def _global_identity_texts_sync(
+        self,
+        item: dict[str, Any],
+        timeout: float = 5.0,
+    ) -> tuple[str, str, str] | None:
+        kind = str(item.get("kind") or "").strip().lower()
+        if self._steal_kind(item):
+            meta = self._parse_steal_meta(item)
+            return self._steal_identity_texts(meta) if meta is not None else None
+        if kind in {"watch_alert", "broadcast:watch_alert", WECOM_WATCH_KIND}:
+            meta = self._parse_watch_meta(item.get("source"))
+            if meta is None:
+                parent_id = _safe_int(item.get("parent_queue_id"))
+                if parent_id:
+                    with closing(connect(self.db_path, timeout=float(timeout))) as conn:
+                        prow = conn.execute(
+                            "SELECT source FROM notify_queue WHERE id = ?",
+                            (int(parent_id),),
+                        ).fetchone()
+                    if prow is not None:
+                        meta = self._parse_watch_meta(prow["source"])
+            if meta is not None:
+                title = str(meta.get("title") or meta.get("original_title") or "").strip()
+                summary = str(meta.get("summary") or "").strip()
+                content = str(meta.get("content") or meta.get("desc") or "").strip()
+                if title or summary or content:
+                    return title, summary, content
+            if _safe_int(item.get("event_id")):
+                return self._event_identity_texts_sync(item.get("event_id"), timeout=timeout)
+            return None
+        event_id = _safe_int(item.get("event_id"))
+        if event_id:
+            texts = self._event_identity_texts_sync(event_id, timeout=timeout)
+            if texts is not None:
+                return texts
+        card_id = item.get("card_id")
+        if card_id or event_id:
+            return self._snapshot_identity_texts_sync(card_id, event_id, timeout=timeout)
+        return None
+
+    def _queue_global_invalid_sync(
+        self,
+        item: dict[str, Any],
+        rules: Any,
+        timeout: float = 5.0,
+    ) -> str | None:
+        """Pre-send latest-rules global exclusion check; None when identity/rules unavailable."""
+        rules_obj = self._unwrap_rules(rules)
+        if rules_obj is None:
+            return None
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind and any(
+            marker in kind
+            for marker in ("monthly", "heartbeat", "report", "admin", "ops", "maintenance")
+        ):
+            return None
+        is_product_kind = (
+            self._steal_kind(item)
+            or kind in {"watch_alert", "broadcast:watch_alert", WECOM_WATCH_KIND}
+            or kind in {
+                "hot", "normal", "price_drop", "spec_warning",
+                "below_lower_bound", "price_reference", "drop", "steal",
+            }
+            or kind.startswith(("broadcast:hot", "broadcast:normal", "broadcast:price_drop",
+                                "broadcast:spec_warning", "broadcast:below_lower_bound"))
+            or kind in WECOM_PRODUCT_QUEUE_KINDS
+        )
+        if not is_product_kind and not kind:
+            is_product_kind = bool(_safe_int(item.get("event_id")))
+        if not is_product_kind:
+            return None
+        texts = self._global_identity_texts_sync(item, timeout=timeout)
+        if texts is None:
+            return None
+        title, summary, content = texts
+        if global_product_exclusion_reason(
+            title=title, summary=summary, content=content, rules=rules_obj
+        ):
+            return GLOBAL_EXCLUDED_REASON
+        return None
+
+    @staticmethod
     def _steal_kind(item: Any) -> str:
         kind = str((item or {}).get("kind") or "").strip().lower() if isinstance(item, dict) else ""
         return kind if kind in {"steal_alert", "broadcast:steal_alert", WECOM_STEAL_KIND} else ""
@@ -986,6 +1186,15 @@ class NotificationDispatcher:
                         return "steal_excluded_keyword"
         if self._dynamic_block_hit(check_text):
             return "steal_dynamic_block"
+        if rules is not None:
+            identity_texts = self._steal_identity_texts(meta)
+            if identity_texts is not None:
+                g_title, g_summary, g_content = identity_texts
+                if global_product_exclusion_reason(
+                    title=g_title, summary=g_summary, content=g_content,
+                    rules=self._unwrap_rules(rules),
+                ):
+                    return GLOBAL_EXCLUDED_REASON
         return None
 
     async def _steal_liveness_state(
@@ -1489,6 +1698,11 @@ class NotificationDispatcher:
             return "watch_broadcast_disabled"
         if not is_wecom_queue_item(item):
             return "wecom_unknown_kind"
+        global_invalid = self._queue_global_invalid_sync(
+            item, self._latest_rules(), timeout=timeout
+        )
+        if global_invalid:
+            return self._safe_wecom_reason(global_invalid, "wecom_state_busy")
         if kind == WECOM_WATCH_KIND:
             invalid = self._watch_queue_invalid(item)
             if invalid:
@@ -2729,6 +2943,37 @@ class NotificationDispatcher:
                 actions.append(f"expired:{item_id}")
                 continue
             latest_rules = self._latest_rules()
+            expected_version = _safe_int(item.get("version")) or 1
+            expected_claimed_at = _safe_int(item.get("claimed_at")) or 0
+            try:
+                global_invalid = await self._sqlite_retry(
+                    "tg_global_exclude",
+                    self._queue_global_invalid_sync,
+                    item,
+                    latest_rules,
+                    timeout=_SQLITE_SHORT_TIMEOUT,
+                    budget=0.8,
+                )
+            except asyncio.CancelledError:
+                raise
+            except SQLiteLockDeferred:
+                outcome = await self._defer_claimed_row(
+                    "tg", item, "global_rules_busy",
+                    expected_version, expected_claimed_at, delay=1,
+                )
+                actions.append(
+                    f"retry:{item_id}:1" if outcome is True
+                    else (f"deferred:{item_id}" if outcome == "deferred" else f"unconfirmed:{item_id}")
+                )
+                continue
+            if global_invalid:
+                await self._maintenance_db(
+                    "tg_mark_failed", mark_notification_failed,
+                    self.db_path, item_id, "cancelled", global_invalid,
+                )
+                actions.append(f"cancelled:{item_id}")
+                logger.info("商品任务全局排除复核未通过（队列 #%s，%s），已取消发送", item_id, global_invalid)
+                continue
             if self._steal_kind(item):
                 invalid_reason = self._steal_sync_invalid(item, latest_rules, current)
                 if invalid_reason:
@@ -4310,6 +4555,33 @@ class NotificationDispatcher:
                 actions.append(f"wecom_expired:{item_id}")
                 continue
             latest_rules = self._latest_rules()
+            try:
+                global_invalid = await self._sqlite_retry(
+                    "wecom_global_exclude",
+                    self._queue_global_invalid_sync,
+                    item,
+                    latest_rules,
+                    timeout=_SQLITE_SHORT_TIMEOUT,
+                    budget=0.8,
+                )
+            except asyncio.CancelledError:
+                raise
+            except SQLiteLockDeferred:
+                outcome = await self._defer_claimed_row(
+                    "wecom", item, "wecom_state_busy",
+                    expected_version, expected_claimed_at, delay=1,
+                )
+                actions.append(
+                    f"wecom_retry:{item_id}:1" if outcome is True
+                    else (f"wecom_deferred:{item_id}" if outcome == "deferred" else f"wecom_unconfirmed:{item_id}")
+                )
+                continue
+            if global_invalid:
+                safe_reason = self._safe_wecom_reason(global_invalid, "wecom_state_busy")
+                await _strict_terminal("cancelled", safe_reason)
+                actions.append(f"wecom_cancelled:{item_id}")
+                logger.info("WeCom 商品任务全局排除复核未通过（队列 #%s，%s），已取消", item_id, safe_reason)
+                continue
             if kind == WECOM_STEAL_KIND:
                 steal_invalid = self._steal_sync_invalid(item, latest_rules, current)
                 invalid_reason = self._safe_wecom_reason(

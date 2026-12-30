@@ -28,6 +28,12 @@ from typing import Any
 
 from app.models import RawDeal
 from app.prefilter import PrefilterResult, find_dynamic_block
+from app.deal_validation import (
+    GLOBAL_EXCLUDED_REASON,
+    PRICE_CONFLICT_REASONS,
+    detect_pre_model_price_conflict,
+    global_product_exclusion_reason,
+)
 from app.identity_compat import lookup_identity_variants
 
 WECOM_QUEUE_PREFIX = "wecom:"
@@ -883,6 +889,7 @@ def ingest_webhook_deal(
     now: int,
     llm_enabled: bool,
     watch_direct: dict[str, Any] | None = None,
+    rules: Any = None,
 ) -> IngestOutcome:
     """Single short transaction: dynamic blocklist -> raw dedup -> blacklist/gate -> persist raw.
 
@@ -946,7 +953,31 @@ def ingest_webhook_deal(
 
             pending = False
             processing_status = "done"
-            if prefilter.blacklist_hits:
+            rules_obj = rules
+            if rules_obj is None and isinstance(watch_direct, dict):
+                rules_obj = watch_direct.get("rules")
+            global_hit = global_product_exclusion_reason(
+                title=getattr(deal, "title", "") or "",
+                summary=getattr(deal, "summary", "") or "",
+                content=getattr(deal, "content", "") or "",
+                rules=rules_obj,
+            )
+            if not global_hit and gate_reason == GLOBAL_EXCLUDED_REASON:
+                global_hit = GLOBAL_EXCLUDED_REASON
+            price_conflict = detect_pre_model_price_conflict(
+                getattr(deal, "title", "") or "",
+                getattr(deal, "summary", "") or "",
+                getattr(deal, "price_raw", "") or "",
+            )
+            if price_conflict is None and gate_reason in PRICE_CONFLICT_REASONS:
+                price_conflict = gate_reason
+            if global_hit:
+                decision = DECISION_DROPPED_RULE
+                reason = GLOBAL_EXCLUDED_REASON
+            elif price_conflict in PRICE_CONFLICT_REASONS:
+                decision = DECISION_DROPPED_UNPRICEABLE
+                reason = price_conflict
+            elif prefilter.blacklist_hits:
                 decision = DECISION_DROPPED_RULE
                 reason = "blacklist:" + ",".join(prefilter.blacklist_hits)
             elif gate_reason:

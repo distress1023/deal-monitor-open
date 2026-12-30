@@ -31,6 +31,11 @@ from app.calculator import (
 )
 from app.categories import custom_category_config, valid_custom_categories
 from app.db import connect
+from app.deal_validation import (
+    PRICE_CONFLICT_REASONS,
+    global_product_exclusion_reason,
+    validate_price_fields,
+)
 from app.prefilter import normalize_field_text
 
 PRICE_MEMORY_DROP_PERCENT = 5
@@ -159,9 +164,25 @@ def build_price_memory_observation(
     analysis: Any,
     calc: Any,
     custom_categories: dict[str, Any] | None = None,
+    rules: Any = None,
 ) -> PriceMemoryObservation | None:
     """Create a normalized observation from a gated target quote with a clear price."""
     category = str(_get(analysis, "category", "") or "").strip()
+    if rules is not None and global_product_exclusion_reason(
+        title=str(getattr(deal, "title", "") or ""),
+        summary=str(getattr(deal, "summary", "") or ""),
+        content=str(getattr(deal, "content", "") or ""),
+        rules=rules,
+    ):
+        return None
+    if validate_price_fields(
+        analysis,
+        title=str(getattr(deal, "title", "") or ""),
+        summary=str(getattr(deal, "summary", "") or ""),
+        price_raw=str(getattr(deal, "price_raw", "") or ""),
+        custom_categories=custom_categories,
+    ) in PRICE_CONFLICT_REASONS:
+        return None
     if not _has_gate_evidence(analysis, category):
         return None
     custom_cfg = (
@@ -179,7 +200,7 @@ def build_price_memory_observation(
             custom_categories=custom_categories,
         )
     invalid_reason = str(getattr(calc, "invalid_reason", "") or "") if calc is not None else ""
-    if invalid_reason in {"non_import", "out_of_range", "quantity_conflict"}:
+    if invalid_reason in {"non_import", "out_of_range", "quantity_conflict", *PRICE_CONFLICT_REASONS}:
         return None
     if invalid_reason == "missing_spec" and str(getattr(calc, "detail", "") or "").startswith(
         "roll_paper_"
@@ -449,10 +470,12 @@ def preview_price_memory_drop(
     calc: Any,
     now: int,
     custom_categories: dict[str, Any] | None = None,
+    rules: Any = None,
 ) -> dict[str, Any] | None:
     """Read-only preview used by evaluate_analysis(persist=False); never writes."""
     obs = build_price_memory_observation(
-        deal=deal, analysis=analysis, calc=calc, custom_categories=custom_categories
+        deal=deal, analysis=analysis, calc=calc, custom_categories=custom_categories,
+        rules=rules,
     )
     if obs is None:
         return None
@@ -476,6 +499,7 @@ def record_price_memory_observation(
     card_id: str | None = None,
     conn: Any = None,
     custom_categories: dict[str, Any] | None = None,
+    rules: Any = None,
 ) -> dict[str, Any] | None:
     """Record one observation; derive aggregate recent/min values from active observations.
 
@@ -485,7 +509,8 @@ def record_price_memory_observation(
     historical event ids never fail migration.
     """
     obs = build_price_memory_observation(
-        deal=deal, analysis=analysis, calc=calc, custom_categories=custom_categories
+        deal=deal, analysis=analysis, calc=calc, custom_categories=custom_categories,
+        rules=rules,
     )
     if obs is None:
         return None

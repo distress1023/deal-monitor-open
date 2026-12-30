@@ -31,6 +31,11 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.config import RuleSet
+from app.deal_validation import (
+    GLOBAL_EXCLUDED_REASON,
+    detect_pre_model_price_conflict,
+    global_product_exclusion_reason,
+)
 from app.db import connect, list_dynamic_blocklist
 from app.media_fetcher import extract_buy_url_from_text, validate_buy_url
 from app.wecom import build_wecom_watch_notification
@@ -1075,6 +1080,7 @@ def _enqueue_watch_alert_conn(
     seen_identity: str | None,
     wecom_context: dict[str, Any] | None = None,
     watch_broadcast_enabled: bool = False,
+    rules: Any = None,
 ) -> dict[str, Any]:
     try:
         watch_id = int(watch.get("id"))
@@ -1113,6 +1119,15 @@ def _enqueue_watch_alert_conn(
                 }
         except (TypeError, ValueError):
             pass
+    if rules is not None:
+        rules_obj = _resolve_rules(rules)
+        block_reason = _watch_item_block_reason(item, rules_obj, None)
+        if block_reason:
+            return {
+                "enqueued": 0, "private_queue_id": None, "broadcast_queue_ids": [],
+                "wecom_queue_id": None, "watch_id": watch_id,
+                "skipped": block_reason, "claimed_new": False,
+            }
     price_ok, price_cents = watch_item_price_ok(item, fresh["max_price_cents"])
     if not price_ok:
         return {
@@ -1217,6 +1232,17 @@ def _enqueue_watch_alert_conn(
     event_value = int(event_id) if event_id is not None else None
     source_value = watch_item_source(item)
     source_article_id = watch_source_article_id(item)
+    watch_meta_json = json.dumps(
+        {
+            "title": str(_get(item, "title") or _get(item, "raw_title") or ""),
+            "summary": str(_get(item, "summary") or ""),
+            "content": str(_get(item, "content") or _get(item, "desc") or ""),
+            "price_raw": str(_get(item, "price_raw") or _get(item, "price") or ""),
+            "url": str(_get(item, "url") or _get(item, "source_url") or ""),
+            "source": source_value,
+        },
+        ensure_ascii=False,
+    )
     primary_id: int | None = None
     broadcast_ids: list[int] = []
     wecom_queue_id: int | None = None
@@ -1233,7 +1259,7 @@ def _enqueue_watch_alert_conn(
             (
                 event_value, private_chat, private_html, private_markup_json,
                 expiry, timestamp, WATCH_ALERT_KIND, unit_price,
-                watch_id, fresh_version, source_value, source_article_id,
+                watch_id, fresh_version, watch_meta_json, source_article_id,
             ),
         )
         primary_id = int(cur.lastrowid)
@@ -1250,7 +1276,7 @@ def _enqueue_watch_alert_conn(
             (
                 event_value, group_chat, public_html, broadcast_markup_json,
                 expiry, timestamp, WATCH_BROADCAST_KIND, unit_price, primary_id,
-                watch_id, fresh_version, source_value, source_article_id,
+                watch_id, fresh_version, watch_meta_json, source_article_id,
             ),
         )
         broadcast_ids.append(int(cur.lastrowid))
@@ -1275,7 +1301,7 @@ def _enqueue_watch_alert_conn(
                 primary_id,
                 watch_id,
                 fresh_version,
-                source_value,
+                source_value if primary_id is not None else watch_meta_json,
                 wecom_payload.get("source_article_id") or source_article_id,
             ),
         )
@@ -1311,6 +1337,7 @@ def enqueue_watch_alert(
     conn: sqlite3.Connection | None = None,
     wecom_context: dict[str, Any] | None = None,
     watch_broadcast_enabled: bool = False,
+    rules: Any = None,
 ) -> dict[str, Any]:
     """Queue private watch_alert + independent public broadcast/WeCom rows (2h TTL).
 
@@ -1327,6 +1354,7 @@ def enqueue_watch_alert(
         seen_identity=seen_identity,
         wecom_context=wecom_context,
         watch_broadcast_enabled=watch_broadcast_enabled,
+        rules=rules,
     )
     if conn is not None:
         return _enqueue_watch_alert_conn(conn, watch, item, **kwargs)
@@ -1386,11 +1414,52 @@ def _resolve_rules(rules: Any) -> RuleSet:
     return rules
 
 
-def _is_blocked_local(db_path: str, title: str, summary: str, rules: Any) -> str:
+def _is_blocked_local(
+    db_path: str,
+    title: str,
+    summary: str,
+    rules: Any,
+    *,
+    content: str = "",
+    price_raw: Any = "",
+) -> str:
     keywords = list_dynamic_blocklist(db_path)
     if keywords and find_dynamic_block(title, summary, keywords):
         return "dynamic_block"
     rules_obj = _resolve_rules(rules)
+    if global_product_exclusion_reason(
+        title=title, summary=summary, content=content, rules=rules_obj
+    ):
+        return GLOBAL_EXCLUDED_REASON
+    price_conflict = detect_pre_model_price_conflict(title, summary, price_raw)
+    if price_conflict:
+        return price_conflict
+    haystack = "\n".join(part for part in (title, summary) if part).casefold()
+    if haystack:
+        hits, _negated, _deferred = evaluate_blacklist(haystack, rules_obj)
+        if hits:
+            return "hard_blacklist"
+    return ""
+
+
+def _watch_item_block_reason(
+    item: Any, rules_obj: Any, dynamic_keywords: Any
+) -> str:
+    """Shared pure pre-model rejection for watch patrol/direct enqueue paths."""
+    title = str(_get(item, "title") or _get(item, "raw_title") or "")
+    summary = str(_get(item, "summary") or "")
+    content = str(_get(item, "content") or _get(item, "desc") or "")
+    if dynamic_keywords and find_dynamic_block(title, summary, dynamic_keywords):
+        return "dynamic_block"
+    if global_product_exclusion_reason(
+        title=title, summary=summary, content=content, rules=rules_obj
+    ):
+        return GLOBAL_EXCLUDED_REASON
+    price_conflict = detect_pre_model_price_conflict(
+        title, summary, _get(item, "price_raw") or _get(item, "price") or ""
+    )
+    if price_conflict:
+        return price_conflict
     haystack = "\n".join(part for part in (title, summary) if part).casefold()
     if haystack:
         hits, _negated, _deferred = evaluate_blacklist(haystack, rules_obj)
@@ -1424,7 +1493,10 @@ def handle_webhook_watch_alerts(
     summary_text = str(summary or "")
     if not title_text:
         return {"matched": 0, "new": 0, "queued": 0, "alerts": []}
-    blocked = _is_blocked_local(db_path, title_text, summary_text, rules)
+    blocked = _is_blocked_local(
+        db_path, title_text, summary_text, rules,
+        content=str(content or ""), price_raw=price_raw,
+    )
     if blocked:
         return {"matched": 0, "new": 0, "queued": 0, "alerts": [], "skipped": blocked}
     watches = matching_watches(db_path, title_text)
@@ -1438,6 +1510,7 @@ def handle_webhook_watch_alerts(
     if not identity:
         return {"matched": len(watches), "new": 0, "queued": 0, "alerts": []}
     effective_groups = broadcast_chat_ids if watch_broadcast_enabled else ()
+    rules_obj = _resolve_rules(rules)
     new_count = 0
     queued = 0
     alerts: list[dict[str, Any]] = []
@@ -1465,6 +1538,7 @@ def handle_webhook_watch_alerts(
                         seen_identity=identity, conn=conn,
                         wecom_context=wecom_context if watch_broadcast_enabled else None,
                         watch_broadcast_enabled=watch_broadcast_enabled,
+                        rules=rules_obj,
                     )
                     if result.get("claimed_new"):
                         new_count += 1
@@ -1735,6 +1809,10 @@ async def patrol_watches_once(
             identity = watch_item_identity(item)
             if not identity:
                 continue
+            if _watch_item_block_reason(item, rules_obj, dynamic_keywords):
+                if claim_watch_seen(db_path, wid, identity, timestamp):
+                    result["new"] += 1
+                continue
 
             def _claim_filtered() -> None:
                 if claim_watch_seen(db_path, wid, identity, timestamp):
@@ -1771,6 +1849,7 @@ async def patrol_watches_once(
                                 seen_identity=identity,
                                 wecom_context=wecom_context if watch_broadcast_enabled else None,
                                 watch_broadcast_enabled=watch_broadcast_enabled,
+                                rules=rules_obj,
                             )
                             if enqueued.get("claimed_new"):
                                 result["new"] += 1
@@ -1815,6 +1894,7 @@ async def patrol_watches_once(
                 seen_identity=identity,
                 wecom_context=wecom_context if watch_broadcast_enabled else None,
                 watch_broadcast_enabled=watch_broadcast_enabled,
+                rules=rules_obj,
             )
             if enqueued.get("claimed_new"):
                 result["new"] += 1

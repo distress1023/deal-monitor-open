@@ -29,6 +29,10 @@ from app.categories import (
     valid_custom_categories,
 )
 from app.config import DEFAULT_NEGATION_PREFIXES, RuleSet
+from app.deal_validation import (
+    detect_pre_model_price_conflict,
+    global_product_exclusion_reason,
+)
 from app.models import RawDeal
 
 DEDUP_PREFIX = "raw:"
@@ -1151,6 +1155,23 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
 
     Title-only checks keep the gates precise and reproducible.
     """
+    # v1.1.22: configured global product exclusions and pre-model multi-tier
+    # starting-price ambiguity are checked first, before any model/allocation.
+    global_reason = global_product_exclusion_reason(
+        title=getattr(deal, "title", "") or "",
+        summary=getattr(deal, "summary", "") or "",
+        content=getattr(deal, "content", "") or "",
+        rules=rules,
+    )
+    if global_reason:
+        return global_reason
+    pre_conflict = detect_pre_model_price_conflict(
+        getattr(deal, "title", "") or "",
+        getattr(deal, "summary", "") or "",
+        getattr(deal, "price_raw", "") or "",
+    )
+    if pre_conflict:
+        return pre_conflict
     if not has_explicit_price(deal):
         return "no_price"
 

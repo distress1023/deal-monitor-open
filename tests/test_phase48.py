@@ -2262,7 +2262,7 @@ class ConfigHealthAndCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             r = client.get("/healthz")
             self.assertEqual(r.status_code, 200)
             body = r.json()
-            self.assertEqual(body["version"], "1.1.21")
+            self.assertEqual(body["version"], "1.1.22")
             self.assertEqual(set(body["wecom"].keys()), {
                 "configured", "partially_configured", "ready", "allowed",
                 "recipients", "custom_proxy", "reason",

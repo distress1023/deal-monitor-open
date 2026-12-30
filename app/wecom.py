@@ -1127,24 +1127,26 @@ def _desc_line4(snapshot: Any, kind: str | None) -> str | None:
 
 
 def _desc_line5(snapshot: Any) -> str | None:
-    how = _wecom_plain(_snapshot_get(snapshot, "how_to_buy") or "")
-    if not how:
-        steps_raw = _snapshot_get(snapshot, "buy_steps_json")
-        steps: list[str] = []
-        parsed_steps: Any = None
-        if isinstance(steps_raw, str) and steps_raw.strip():
-            try:
-                parsed_steps = json.loads(steps_raw)
-            except (TypeError, ValueError):
-                parsed_steps = None
-        elif isinstance(steps_raw, (list, tuple)):
-            parsed_steps = steps_raw
-        if isinstance(parsed_steps, (list, tuple)):
-            for step in parsed_steps:
-                cleaned = _wecom_plain(step)
-                if cleaned:
-                    steps.append(cleaned)
-        how = "；".join(steps)
+    # v1.1.22: finalized buy_steps_json is authoritative when present; keep
+    # how_to_buy only as a fallback for legacy snapshots without step arrays.
+    steps_raw = _snapshot_get(snapshot, "buy_steps_json")
+    steps: list[str] = []
+    parsed_steps: Any = None
+    if isinstance(steps_raw, str) and steps_raw.strip():
+        try:
+            parsed_steps = json.loads(steps_raw)
+        except (TypeError, ValueError):
+            parsed_steps = None
+    elif isinstance(steps_raw, (list, tuple)):
+        parsed_steps = steps_raw
+    if isinstance(parsed_steps, (list, tuple)):
+        for step in parsed_steps:
+            cleaned = _wecom_plain(step)
+            if cleaned:
+                steps.append(cleaned)
+    how = "；".join(steps) if steps else _wecom_plain(
+        _snapshot_get(snapshot, "how_to_buy") or ""
+    )
     if not how:
         return None
     return _WECOM_BUY_PREFIX + how

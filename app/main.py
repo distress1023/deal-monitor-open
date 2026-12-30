@@ -60,6 +60,7 @@ from app.db import (
     DECISION_DROPPED_NON_IMPORT,
     DECISION_DROPPED_NON_TARGET,
     DECISION_DROPPED_RULE,
+    DECISION_DROPPED_UNPRICEABLE,
     DECISION_SAMPLED,
     cancel_below_lower_bound_public_tasks,
     cancel_removed_broadcasts,
@@ -104,8 +105,16 @@ from app.media_fetcher import (
     validate_article_url,
 )
 from app.models import RawDeal, WebhookResponse
-from app.notifications import NotificationDispatcher
+from app.notifications import NotificationDispatcher, extract_taokouling
 from app.pipeline import evaluate_analysis, persist_analysis_side_effects
+from app.deal_validation import (
+    GLOBAL_EXCLUDED_REASON,
+    PRICE_CONFLICT_REASONS,
+    detect_pre_model_price_conflict,
+    global_product_exclusion_reason,
+    sanitize_purchase_fields,
+    validate_price_fields,
+)
 from app.steal_radar import StealRadarManager, identity_from_deal
 from app.prefilter import (
     build_fingerprint_key,
@@ -302,6 +311,7 @@ def _collect_rule_warnings(rules: RuleSet) -> list[str]:
         + list(getattr(rules, "steal_radar_warnings", []) or [])
         + list(getattr(rules, "brand_deal_cooldown_warnings", []) or [])
         + list(getattr(rules, "wecom_cover_warnings", []) or [])
+        + list(getattr(rules, "global_product_exclusions_warnings", []) or [])
     ):
         text = str(item or "").strip()
         if text and text not in seen:
@@ -603,6 +613,65 @@ def _validate_reload_transition(
                     raise ValueError(
                         "关键字段冲突：custom_categories series_bindings 原有 required_title 不能改动"
                     )
+
+    # v1.1.22: protect configured global product exclusions once enabled.
+    def _norm_ge_term(value: Any) -> str:
+        return _normalize_series_key(value)
+
+    old_ge = getattr(old_rules, "global_product_exclusions", {}) or {}
+    new_ge = getattr(new_rules, "global_product_exclusions", {}) or {}
+    if not isinstance(old_ge, dict):
+        old_ge = {}
+    if not isinstance(new_ge, dict):
+        new_ge = {}
+    old_ge_active = bool(
+        old_ge.get("terms") or old_ge.get("series_only") or old_ge.get("frozen_raw_pork")
+    )
+    if old_ge_active:
+        if "global_product_exclusions" not in new_present:
+            raise ValueError(
+                "关键字段缺失：global_product_exclusions（已启用的全局商品排除配置不能漏写）"
+            )
+        if not isinstance(new_ge, dict) or not new_ge:
+            raise ValueError("关键字段冲突：global_product_exclusions 无效或为空")
+        old_terms = [str(x) for x in (old_ge.get("terms") or []) if str(x or "").strip()]
+        new_terms_norm = {
+            _norm_ge_term(x) for x in (new_ge.get("terms") or []) if str(x or "").strip()
+        }
+        for term in old_terms:
+            if _norm_ge_term(term) not in new_terms_norm:
+                raise ValueError(
+                    "关键字段缺失：global_product_exclusions.terms 原有排除词不能漏写"
+                )
+        if bool(old_ge.get("frozen_raw_pork")):
+            if new_ge.get("frozen_raw_pork") is not True:
+                raise ValueError(
+                    "关键字段缺失：global_product_exclusions.frozen_raw_pork 原已启用不能关闭"
+                )
+        old_series = old_ge.get("series_only")
+        if isinstance(old_series, dict) and old_series:
+            new_series = new_ge.get("series_only")
+            if not isinstance(new_series, dict) or not new_series:
+                raise ValueError(
+                    "关键字段缺失：global_product_exclusions.series_only 原有系列限制不能漏写"
+                )
+            for key in ("category", "brand", "parent", "required_title"):
+                old_val = str(old_series.get(key) or "").strip()
+                new_val = str(new_series.get(key) or "").strip()
+                if not new_val or _norm_ge_term(old_val) != _norm_ge_term(new_val):
+                    raise ValueError(
+                        f"关键字段冲突：global_product_exclusions.series_only.{key} 不能丢失或改动"
+                    )
+            old_aliases = {
+                _norm_ge_term(x) for x in (old_series.get("parent_aliases") or []) if str(x or "").strip()
+            }
+            new_aliases = {
+                _norm_ge_term(x) for x in (new_series.get("parent_aliases") or []) if str(x or "").strip()
+            }
+            if not old_aliases.issubset(new_aliases):
+                raise ValueError(
+                    "关键字段缺失：global_product_exclusions.series_only.parent_aliases 原有别名不能漏写"
+                )
 
     # v1.1.13: protect enabled radar gate/radar switches/caps/keywords against
     # accidental omission, while explicit false/empty/disable remains legal.
@@ -978,6 +1047,17 @@ def _reprice_improved(outcome: Any) -> bool:
     )
 
 
+def _reprice_contradicts(outcome: Any) -> bool:
+    """True when reprice supplies explicit counter-evidence; never keep stale initial."""
+    decision = str(getattr(outcome, "decision", "") or "")
+    reason = str(getattr(outcome, "reason", "") or "")
+    if decision == DECISION_DROPPED_UNPRICEABLE and reason in PRICE_CONFLICT_REASONS:
+        return True
+    if decision == DECISION_DROPPED_RULE and reason == GLOBAL_EXCLUDED_REASON:
+        return True
+    return False
+
+
 async def _send_llm_config_alert(app: FastAPI, *, status_code: int | None, event_id: int) -> None:
     """One Chinese TG alert per config-error signature per 24h (never leaks secrets)."""
     settings: Settings = app.state.settings
@@ -1256,6 +1336,33 @@ async def _process_pending_event(
                 deal=deal,
             )
             return
+    # v1.1.22: global product exclusions / pre-model price ambiguity always guard
+    # direct, cached, recovered and step-repriced paths before spending model quota.
+    if global_product_exclusion_reason(
+        title=getattr(deal, "title", "") or "",
+        summary=getattr(deal, "summary", "") or "",
+        content=getattr(deal, "content", "") or "",
+        rules=runtime_rules,
+    ):
+        await _drop_recovered_pending_event(
+            app, event_id=event_id, decision=DECISION_DROPPED_RULE,
+            reason=GLOBAL_EXCLUDED_REASON, snapshot=snapshot, runtime=runtime,
+            deal=deal,
+        )
+        return
+    pre_model_price = detect_pre_model_price_conflict(
+        getattr(deal, "title", "") or "",
+        getattr(deal, "summary", "") or "",
+        getattr(deal, "price_raw", "") or "",
+    )
+    if pre_model_price:
+        await _drop_recovered_pending_event(
+            app, event_id=event_id, decision=DECISION_DROPPED_UNPRICEABLE,
+            reason=pre_model_price, snapshot=snapshot, runtime=runtime,
+            deal=deal,
+        )
+        return
+    if recovery_mode:
         prefilter_result = evaluate(deal, runtime_rules)
         if prefilter_result.blacklist_hits:
             await _drop_recovered_pending_event(
@@ -1265,6 +1372,20 @@ async def _process_pending_event(
             )
             return
         gate_reason = evaluate_gates(deal, runtime_rules)
+        if gate_reason == GLOBAL_EXCLUDED_REASON:
+            await _drop_recovered_pending_event(
+                app, event_id=event_id, decision=DECISION_DROPPED_RULE,
+                reason=GLOBAL_EXCLUDED_REASON, snapshot=snapshot, runtime=runtime,
+                deal=deal,
+            )
+            return
+        if gate_reason in PRICE_CONFLICT_REASONS:
+            await _drop_recovered_pending_event(
+                app, event_id=event_id, decision=DECISION_DROPPED_UNPRICEABLE,
+                reason=gate_reason, snapshot=snapshot, runtime=runtime,
+                deal=deal,
+            )
+            return
         if gate_reason:
             watch_direct = {
                 "title": deal.title,
@@ -1621,6 +1742,19 @@ async def _process_pending_event(
                     second_outcome.ledger_action,
                     getattr(second_outcome.notification, "kind", None),
                 )
+            elif _reprice_contradicts(second_outcome):
+                # v1.1.22: explicit counter-evidence from steps must not fall back
+                # to a stale/wrong initial quote.
+                outcome = second_outcome
+                analysis = second_analysis
+                llm_json = second_analysis.model_dump_json()
+                cache_hit = False
+                persist_deal = steps_deal
+                logger.info(
+                    "原帖怎么买步骤补算提供明确反证，已拒绝初判 event_id=%s reason=%s",
+                    event_id,
+                    getattr(second_outcome, "reason", ""),
+                )
             else:
                 logger.info("原帖怎么买步骤补算未改善，保留初判 event_id=%s", event_id)
         except asyncio.CancelledError:
@@ -1698,7 +1832,26 @@ async def _process_pending_event(
                 if getattr(media, "main_image_url", None) and getattr(media, "product_image", None) is not None:
                     snapshot["main_image_url"] = media.main_image_url
                 if getattr(media, "buy_steps", None):
-                    snapshot["buy_steps_json"] = json.dumps(media.buy_steps, ensure_ascii=False)
+                    trusted_steps = [
+                        str(s).strip() for s in (media.buy_steps or []) if str(s or "").strip()
+                    ]
+                    safe_how, safe_steps, _rejected_step = sanitize_purchase_fields(
+                        model_how_to_buy=getattr(analysis, "how_to_buy", "") or "",
+                        source_texts=[
+                            getattr(deal, "title", "") or "",
+                            getattr(deal, "summary", "") or "",
+                            getattr(deal, "content", "") or "",
+                            getattr(deal, "markdown", "") or "",
+                        ],
+                        trusted_steps=trusted_steps,
+                    )
+                    snapshot["how_to_buy"] = safe_how
+                    snapshot["buy_steps_json"] = json.dumps(safe_steps, ensure_ascii=False)
+                    snapshot["taokouling"] = extract_taokouling(
+                        getattr(deal, "summary", "") or "",
+                        getattr(deal, "title", "") or "",
+                        " ".join(trusted_steps),
+                    )
                 if getattr(media, "buy_url", None):
                     snapshot["buy_url"] = media.buy_url
             # Default first-screen state: steps expanded, price-detail image preferred.
@@ -2166,7 +2319,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.21 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.22 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2493,7 +2646,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.21: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.22: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
@@ -2595,6 +2748,7 @@ def create_app(
                 ),
                 "now": now,
             },
+            rules=rules,
         )
 
         if outcome.decision == DECISION_DROPPED_DYNAMIC_BLOCK:

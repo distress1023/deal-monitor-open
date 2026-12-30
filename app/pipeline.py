@@ -50,6 +50,7 @@ from app.db import (
     DECISION_ANALYZED,
     DECISION_DROPPED_NON_IMPORT,
     DECISION_DROPPED_NON_TARGET,
+    DECISION_DROPPED_RULE,
     DECISION_DROPPED_UNPRICEABLE,
     check_brand_deal_cooldown,
     get_effective_category_state,
@@ -57,6 +58,12 @@ from app.db import (
 )
 from app.llm_parser import LLMAnalysis, PROMPT_VERSION
 from app.models import RawDeal
+from app.deal_validation import (
+    GLOBAL_EXCLUDED_REASON,
+    PRICE_CONFLICT_REASONS,
+    global_product_exclusion_reason,
+    validate_price_fields,
+)
 from app.price_memory import (
     memory_alert_key,
     preview_price_memory_drop,
@@ -189,11 +196,12 @@ def _record_memory_compare(
     now: int,
     event_id: int | None = None,
     custom_categories: dict[str, Any] | None = None,
+    rules: RuleSet | None = None,
 ) -> dict[str, Any] | None:
     try:
         result = record_price_memory_observation(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id,
-            custom_categories=custom_categories,
+            custom_categories=custom_categories, rules=rules,
         )
     except Exception:
         logger.debug("同款价格记忆记录失败（已忽略）", exc_info=True)
@@ -211,11 +219,12 @@ def _preview_memory_compare(
     calc: CalcResult,
     now: int,
     custom_categories: dict[str, Any] | None = None,
+    rules: RuleSet | None = None,
 ) -> dict[str, Any] | None:
     try:
         return preview_price_memory_drop(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now,
-            custom_categories=custom_categories,
+            custom_categories=custom_categories, rules=rules,
         )
     except Exception:
         logger.debug("同款价格记忆预览失败（已忽略）", exc_info=True)
@@ -247,11 +256,28 @@ def persist_analysis_side_effects(
     if calc is None:
         return outcome
     resolved_custom = _resolved_custom_categories(rules, custom_categories)
+    if global_product_exclusion_reason(
+        title=getattr(deal, "title", "") or "",
+        summary=getattr(deal, "summary", "") or "",
+        content=getattr(deal, "content", "") or "",
+        rules=rules,
+    ):
+        return outcome
+    if validate_price_fields(
+        analysis,
+        title=getattr(deal, "title", "") or "",
+        summary=getattr(deal, "summary", "") or "",
+        price_raw=getattr(deal, "price_raw", "") or "",
+        custom_categories=resolved_custom,
+        strict_single_spec=True,
+    ) in PRICE_CONFLICT_REASONS:
+        outcome.calc = None
+        return outcome
     try:
         record_price_memory_observation(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now,
             event_id=event_id, card_id=card_id, conn=conn,
-            custom_categories=resolved_custom,
+            custom_categories=resolved_custom, rules=rules,
         )
     except Exception:
         if raise_on_error:
@@ -616,6 +642,17 @@ async def evaluate_analysis(
     region_blocked = bool(
         region_hard_filter and is_region_excluded(region_text, region_province, region_city)
     )
+    if global_product_exclusion_reason(
+        title=getattr(deal, "title", "") or "",
+        summary=getattr(deal, "summary", "") or "",
+        content=getattr(deal, "content", "") or "",
+        rules=rules,
+    ):
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_RULE,
+            reason=GLOBAL_EXCLUDED_REASON,
+            **meta,
+        )
 
     if not analysis.is_target_deal:
         return AnalysisOutcome(decision=DECISION_DROPPED_NON_TARGET, reason="non_target", **meta)
@@ -713,6 +750,22 @@ async def evaluate_analysis(
                 **meta,
             )
 
+    price_conflict = validate_price_fields(
+        analysis,
+        title=deal.title,
+        summary=deal.summary,
+        price_raw=deal.price_raw,
+        custom_categories=resolved_custom,
+        strict_single_spec=True,
+    )
+    if price_conflict:
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_UNPRICEABLE,
+            reason=price_conflict,
+            calc=None,
+            **meta,
+        )
+
     calc = compute_price(
         analysis,
         title=deal.title,
@@ -735,7 +788,7 @@ async def evaluate_analysis(
     # price memory or trigger a stale-memory price-drop push.
     _calc_detail = str(getattr(calc, "detail", "") or "")
     _memory_blocked = (
-        calc.invalid_reason in {"non_import", "out_of_range", "quantity_conflict"}
+        calc.invalid_reason in {"non_import", "out_of_range", "quantity_conflict", *PRICE_CONFLICT_REASONS}
         or (calc.invalid_reason == "missing_spec" and _calc_detail.startswith("roll_paper_"))
     )
     if _memory_blocked:
@@ -743,12 +796,12 @@ async def evaluate_analysis(
     elif persist:
         memory_compare = _record_memory_compare(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now, event_id=event_id,
-            custom_categories=resolved_custom,
+            custom_categories=resolved_custom, rules=rules,
         )
     else:
         memory_compare = _preview_memory_compare(
             db_path, deal=deal, analysis=analysis, calc=calc, now=now,
-            custom_categories=resolved_custom,
+            custom_categories=resolved_custom, rules=rules,
         )
 
     if not calc.ok:

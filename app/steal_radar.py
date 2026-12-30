@@ -23,6 +23,11 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.config import RuleSet
+from app.deal_validation import (
+    detect_pre_model_price_conflict,
+    global_product_exclusion_reason,
+    validate_steal_text_grounding,
+)
 from app.db import (
     acquire_steal_claim,
     confirm_steal_push,
@@ -378,6 +383,51 @@ def _source_label(source: Any) -> str:
     return mapping.get(str(source or "").strip().lower(), str(source or "线报")[:20])
 
 
+def _candidate_identity_texts(candidate: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (title, summary/detail, content) including preserved original title."""
+    original_title = str(candidate.get("original_title") or "").strip()
+    current_title = str(candidate.get("title") or "").strip()
+    title = original_title or current_title
+    if (
+        original_title
+        and current_title
+        and _WS_RE.sub("", unicodedata.normalize("NFKC", original_title)).casefold()
+        != _WS_RE.sub("", unicodedata.normalize("NFKC", current_title)).casefold()
+    ):
+        # Detail title may add new restricted evidence; check it as a main-text segment.
+        summary_extra = current_title
+    else:
+        summary_extra = ""
+    details = []
+    for value in (
+        candidate.get("original_snippet"),
+        candidate.get("snippet"),
+        candidate.get("summary"),
+        summary_extra,
+    ):
+        text = str(value or "").strip()
+        if text and text not in details:
+            details.append(text)
+    content = str(candidate.get("content") or "").strip()
+    return title, "\n".join(details), content
+
+
+def _candidate_global_reason(candidate: dict[str, Any], rules: Any) -> str | None:
+    if rules is None:
+        return None
+    title, details, content = _candidate_identity_texts(candidate)
+    return global_product_exclusion_reason(
+        title=title, summary=details, content=content, rules=rules
+    )
+
+
+def _candidate_premodel_price_reason(candidate: dict[str, Any]) -> str | None:
+    title, details, _content = _candidate_identity_texts(candidate)
+    return detect_pre_model_price_conflict(
+        title, details, str(candidate.get("price_raw") or "")
+    )
+
+
 def is_radar_candidate(
     deal: Any,
     rules: RuleSet,
@@ -395,6 +445,16 @@ def is_radar_candidate(
     if not bool(radar.get("webhook_enabled", True)):
         return False
     title = str(getattr(deal, "title", "") or "")
+    summary = str(getattr(deal, "summary", "") or "")
+    content = str(getattr(deal, "content", "") or "")
+    if global_product_exclusion_reason(
+        title=title, summary=summary, content=content, rules=rules
+    ):
+        return False
+    if detect_pre_model_price_conflict(
+        title, summary, str(getattr(deal, "price_raw", "") or "")
+    ):
+        return False
     summary = str(getattr(deal, "summary", "") or "")
     content = str(getattr(deal, "content", "") or "")
     candidate = {
@@ -553,6 +613,9 @@ def validate_steal_model_output(
         return None, "ungrounded_numeric_claim"
     if text_indicates_dead(" ".join(cleaned.values())):
         return None, "dead_claim"
+    cleaned, ground_reason = validate_steal_text_grounding(cleaned, source_text)
+    if cleaned is None:
+        return None, ground_reason or "ungrounded_numeric_claim"
     alert = {
         "deal_type": deal_type,
         "brand": cleaned["brand"],
@@ -1013,7 +1076,9 @@ class StealRadarManager:
             "url": src["url"],
             "article_id": article_id,
             "title": clean_display_text(title, 240),
+            "original_title": clean_display_text(title, 240),
             "snippet": clean_display_text(summary or content, 500),
+            "original_snippet": clean_display_text(summary or content, 500),
             "content": clean_display_text(content, 600),
             "source": str(getattr(deal, "source", "") or ""),
             "category_raw": str(getattr(deal, "category_raw", "") or ""),
@@ -1113,7 +1178,12 @@ class StealRadarManager:
     @staticmethod
     def _apply_article_detail(candidate: dict[str, Any], detail: dict[str, Any]) -> bool:
         """Apply sanitized detail fields to candidate; return True when body says dead/ended."""
+        if "original_title" not in candidate:
+            candidate["original_title"] = str(candidate.get("title") or "")
+        if "original_snippet" not in candidate:
+            candidate["original_snippet"] = str(candidate.get("snippet") or "")
         if detail.get("title"):
+            candidate["detail_title"] = clean_display_text(detail["title"], 240)
             candidate["title"] = clean_display_text(detail["title"], 240)
         text_parts = [
             str(detail.get("published_text") or ""),
@@ -1175,7 +1245,9 @@ class StealRadarManager:
             "url": src["url"],
             "article_id": article_id,
             "title": title,
+            "original_title": title,
             "snippet": snippet,
+            "original_snippet": snippet,
             "content": snippet,
             "source": source,
             "source_label": _source_label(source),
@@ -1358,6 +1430,13 @@ class StealRadarManager:
     ) -> bool:
         radar = self._radar_from_snapshot(snapshot)
         rules = getattr(snapshot, "rules", None) if snapshot is not None else None
+        if _candidate_global_reason(candidate, rules):
+            self._skip("global_product_excluded")
+            return False
+        pre_price_reason = _candidate_premodel_price_reason(candidate)
+        if pre_price_reason:
+            self._skip(pre_price_reason)
+            return False
         title_snip = {
             "title": candidate.get("title") or "",
             "snippet": candidate.get("snippet") or "",
@@ -1503,6 +1582,16 @@ class StealRadarManager:
         candidate["url"] = src["url"]
         candidate["article_id"] = candidate.get("article_id") or src.get("article_id")
         source_url = src["url"]
+        # v1.1.22: pre-detail exclusion/price checks on original candidate identity.
+        early_snap = self._latest_snapshot(snapshot)
+        early_rules = getattr(early_snap, "rules", None) if early_snap is not None else None
+        if _candidate_global_reason(candidate, early_rules):
+            self._skip("global_product_excluded")
+            return {"ok": False, "reason": "global_product_excluded"}
+        early_price_reason = _candidate_premodel_price_reason(candidate)
+        if early_price_reason:
+            self._skip(early_price_reason)
+            return {"ok": False, "reason": early_price_reason}
         # For webhook candidates not yet checked, fetch article detail before LLM and
         # fail closed on 404/dead-body (patrol candidates are fetched in patrol_once
         # with the 5-request/round budget).
@@ -1771,11 +1860,21 @@ class StealRadarManager:
                         binding=ctx.get("binding"),
                         source_article_id=candidate.get("article_id"),
                     )
+            original_title_meta = clean_display_text(
+                candidate.get("original_title") or candidate.get("title"), 240
+            )
+            original_snippet_meta = clean_display_text(
+                candidate.get("original_snippet") or candidate.get("snippet"), 500
+            )
             meta_persist = {
                 "identity": identity,
                 "article_id": candidate.get("article_id"),
-                "title": clean_display_text(candidate.get("title"), 240),
-                "snippet": clean_display_text(candidate.get("snippet"), 500),
+                "title": original_title_meta,
+                "original_title": original_title_meta,
+                "detail_title": clean_display_text(candidate.get("title"), 240),
+                "snippet": original_snippet_meta,
+                "original_snippet": original_snippet_meta,
+                "detail_snippet": clean_display_text(candidate.get("snippet"), 500),
                 "url": source_url,
                 "buy_url": buy_url,
                 "source": candidate.get("source"),
@@ -1793,6 +1892,15 @@ class StealRadarManager:
                 ),
             }
             # Final confirm gate uses latest switch/exclude/dynamic (DB-level checks also).
+            final_snap = self._latest_snapshot(snapshot)
+            final_rules = getattr(final_snap, "rules", None) if final_snap is not None else None
+            if _candidate_global_reason(candidate, final_rules):
+                self._skip("global_product_excluded")
+                return {"ok": False, "reason": "global_product_excluded"}
+            final_price_reason = _candidate_premodel_price_reason(candidate)
+            if final_price_reason:
+                self._skip(final_price_reason)
+                return {"ok": False, "reason": final_price_reason}
             if not bool(radar2.get("enabled", False)):
                 self._skip("disabled")
                 return {"ok": False, "reason": "disabled"}
