@@ -20,7 +20,10 @@ from app.benchmark import BenchmarkSnapshot
 from app.calculator import PROCESSED_MEAT_RISK_FLAG, CalcResult
 from app.deal_validation import (
     GLOBAL_EXCLUDED_REASON,
+    filter_traffic_text,
     global_product_exclusion_reason,
+    sanitize_purchase_fields,
+    source_purchase_restrictions,
 )
 from app.db import (
     cancel_below_lower_bound_public_tasks,
@@ -404,11 +407,23 @@ def extract_taokouling(*texts: Any) -> str:
     for text in texts:
         if not text:
             continue
-        match = _TAOKOU_RE.search(str(text))
+        # Never extract a token from a traffic-diversion sentence/clause.
+        safe_text = filter_traffic_text(str(text))
+        if not safe_text:
+            continue
+        match = _TAOKOU_RE.search(safe_text)
         if match:
             token = match.group(0)
             return "￥" + token[1:-1] + "￥"
     return ""
+
+
+def _deal_source_text(deal: Any) -> str:
+    return "\n".join(
+        str(getattr(deal, attr, "") or "")
+        for attr in ("title", "summary", "content", "markdown")
+        if str(getattr(deal, attr, "") or "").strip()
+    )
 
 
 def is_region_warning(
@@ -619,10 +634,26 @@ def build_deal_card(
 
     # ▸ 来源买法
     platform = one_line(_get(analysis, "platform", "") or "", 30)
-    how_to_buy = one_line(_get(analysis, "how_to_buy", "") or "", 120, strip_urls=True)
+    raw_how = str(_get(analysis, "how_to_buy", "") or "")
+    source_for_how = _deal_source_text(deal)
+    safe_how, _safe_steps, _how_rejected = sanitize_purchase_fields(
+        model_how_to_buy=raw_how,
+        source_texts=[source_for_how],
+    )
+    if _how_rejected:
+        safe_how = ""
+    elif not safe_how and "<" in raw_how:
+        # Preserve legacy HTML-escaping tests for untrusted markup; still traffic-filtered.
+        safe_how = filter_traffic_text(raw_how)
+    how_to_buy = one_line(
+        safe_how, 120, strip_urls=True
+    )
     source_parts = [p for p in (platform, how_to_buy) if p]
     if source_parts:
         lines.append(f"▸ <b>来源买法</b>：{esc('｜'.join(source_parts))}")
+    purchase_restrictions = source_purchase_restrictions(_deal_source_text(deal))
+    if purchase_restrictions:
+        lines.append(f"▸ <b>参与条件</b>：{esc(one_line('；'.join(purchase_restrictions), 60))}")
 
     # ▸ ⚠️ 限区提醒（未配置地区时仅展示提取到的限区原文提示）
     region = _get(analysis, "region_restriction", None)
@@ -654,10 +685,15 @@ def build_spec_warning_card(
         "本地未入账（规格/到手价证据不足），仅作线索提醒；不宣称新低，请点开链接核对规格与价格。",
     ]
     platform = one_line(_get(analysis, "platform", "") or "", 30)
-    how_to_buy = one_line(_get(analysis, "how_to_buy", "") or "", 100, strip_urls=True)
+    how_to_buy = one_line(
+        filter_traffic_text(_get(analysis, "how_to_buy", "") or ""), 100, strip_urls=True
+    )
     source_parts = [p for p in (platform, how_to_buy) if p]
     if source_parts:
         lines.extend(["", f"▸ <b>来源买法</b>：{esc('｜'.join(source_parts))}"])
+    purchase_restrictions = source_purchase_restrictions(_deal_source_text(deal))
+    if purchase_restrictions:
+        lines.append(f"▸ <b>参与条件</b>：{esc(one_line('；'.join(purchase_restrictions), 60))}")
     region = _get(analysis, "region_restriction", None)
     if is_region_warning(region, region_province, region_city, hard_filter=region_hard_filter):
         lines.append(f"▸ <b>⚠️ 限区提醒</b>：{esc(one_line(region, 60))}")
@@ -695,10 +731,15 @@ def build_partial_price_card(
     if PROCESSED_MEAT_RISK_FLAG in list(getattr(calc, "risk_flags", []) or []):
         lines.append("⚠️ <b>调理拼接肉提醒</b>：非原切肉，请核对配料表与烹饪说明")
     platform = one_line(_get(analysis, "platform", "") or "", 30)
-    how_to_buy = one_line(_get(analysis, "how_to_buy", "") or "", 100, strip_urls=True)
+    how_to_buy = one_line(
+        filter_traffic_text(_get(analysis, "how_to_buy", "") or ""), 100, strip_urls=True
+    )
     source_parts = [p for p in (platform, how_to_buy) if p]
     if source_parts:
         lines.extend(["", f"▸ <b>来源买法</b>：{esc('｜'.join(source_parts))}"])
+    purchase_restrictions = source_purchase_restrictions(_deal_source_text(deal))
+    if purchase_restrictions:
+        lines.append(f"▸ <b>参与条件</b>：{esc(one_line('；'.join(purchase_restrictions), 60))}")
     region = _get(analysis, "region_restriction", None)
     if is_region_warning(region, region_province, region_city, hard_filter=region_hard_filter):
         lines.append(f"▸ <b>⚠️ 限区提醒</b>：{esc(one_line(region, 60))}")

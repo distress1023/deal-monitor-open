@@ -45,7 +45,11 @@ from app.notifications import (
     is_region_warning,
     one_line,
 )
-from app.deal_validation import sanitize_purchase_fields
+from app.deal_validation import (
+    filter_traffic_text,
+    sanitize_purchase_fields,
+    source_purchase_restrictions,
+)
 from app.prefilter import normalize_field_text
 
 logger = logging.getLogger("deal_monitor.cards")
@@ -369,20 +373,27 @@ def build_card_snapshot_data(
     trusted_steps = [
         str(s).strip() for s in ((source_media or {}).get("buy_steps") or []) if str(s or "").strip()
     ]
+    source_texts = [
+        getattr(deal, "title", "") or "",
+        getattr(deal, "summary", "") or "",
+        getattr(deal, "content", "") or "",
+        getattr(deal, "markdown", "") or "",
+    ]
     how_to_buy, steps, _rejected_step = sanitize_purchase_fields(
         model_how_to_buy=model_how_to_buy,
-        source_texts=[
-            getattr(deal, "title", "") or "",
-            getattr(deal, "summary", "") or "",
-            getattr(deal, "content", "") or "",
-            getattr(deal, "markdown", "") or "",
-        ],
+        source_texts=source_texts,
         trusted_steps=trusted_steps or None,
     )
-    token = extract_taokouling(
+    safe_trusted_for_restrictions = [
+        filter_traffic_text(s) for s in trusted_steps if filter_traffic_text(s)
+    ]
+    restrictions = source_purchase_restrictions(
+        "\n".join([*source_texts, *safe_trusted_for_restrictions])
+    ) if not _rejected_step else []
+    token = "" if _rejected_step else extract_taokouling(
         getattr(deal, "summary", ""),
         getattr(deal, "title", ""),
-        " ".join(trusted_steps),
+        " ".join(steps),
     )
     region = str(_get(analysis, "region_restriction", None) or "").strip()
     region_warning = 1 if is_region_warning(
@@ -496,6 +507,8 @@ def build_card_snapshot_data(
         "detail_image_url": (source_media or {}).get("detail_image_url"),
         "buy_steps_json": json.dumps(steps, ensure_ascii=False),
         "how_to_buy": how_to_buy,
+        "purchase_restrictions": "；".join(restrictions),
+        "purchase_rejected": 1 if _rejected_step else 0,
         "taokouling": token,
         "region_text": one_line(region, 80) if region_warning else "",
         "region_warning": region_warning,
@@ -528,6 +541,8 @@ def build_card_snapshot_data(
         # Trusted source steps are already synchronized by sanitize_purchase_fields above.
         snapshot["how_to_buy"] = how_to_buy
         snapshot["buy_steps_json"] = json.dumps(steps, ensure_ascii=False)
+        snapshot["purchase_restrictions"] = "；".join(restrictions)
+        snapshot["purchase_rejected"] = 1 if _rejected_step else 0
         snapshot["media_role"] = "price" if snapshot.get("detail_image_url") else "product"
         snapshot["how_open"] = 1
     return snapshot
@@ -697,6 +712,9 @@ def _assemble_caption(
         lines.append("🎉 破个人实买史低")
     if region_raw:
         lines.append(f"⚠️ 限区提醒：{esc(region_raw)}")
+    restrictions_raw = str(_s(snapshot, "purchase_restrictions", "") or "").strip()
+    if restrictions_raw:
+        lines.append(f"▸ 参与条件：{esc(restrictions_raw)}")
     token = str(_s(snapshot, "taokouling", "") or "").strip()
     if token:
         lines.append(f"<code>{esc(token)}</code>")
@@ -714,7 +732,9 @@ def _assemble_caption(
 
 
 _CRITICAL_STEP_RE = re.compile(
-    r"(?:仅限|不含|需拍|需领|限新客|限会员|限购|不发货|不发|除外|不包邮)[^，。；;\n]{0,20}"
+    r"(?:仅限|不含|需拍|需领|必须先|务必|需先|领券|领[^，。；;\n]{0,6}券|"
+    r"限新客|限会员|限购|不发货|不发|除外|不包邮|满\s*\d+\s*减\s*\d+|拍\s*\d+|下单\s*\d+)"
+    r"[^，。；;\n]{0,20}"
 )
 
 

@@ -62,7 +62,10 @@ from app.deal_validation import (
     GLOBAL_EXCLUDED_REASON,
     PRICE_CONFLICT_REASONS,
     global_product_exclusion_reason,
+    purchase_eligibility_conflict,
+    sanitize_purchase_fields,
     validate_price_fields,
+    validate_purchase_claims,
 )
 from app.price_memory import (
     memory_alert_key,
@@ -750,19 +753,49 @@ async def evaluate_analysis(
                 **meta,
             )
 
-    price_conflict = validate_price_fields(
-        analysis,
-        title=deal.title,
-        summary=deal.summary,
-        price_raw=deal.price_raw,
-        custom_categories=resolved_custom,
-        strict_single_spec=True,
+    _purchase_source_text = "\n".join(
+        str(x or "") for x in (
+            getattr(deal, "title", "") or "",
+            getattr(deal, "summary", "") or "",
+            getattr(deal, "content", "") or "",
+            getattr(deal, "markdown", "") or "",
+        ) if str(x or "").strip()
     )
-    if price_conflict:
+    _eligibility_conflict = purchase_eligibility_conflict(
+        _purchase_source_text,
+        [
+            getattr(analysis, "how_to_buy", "") or "",
+            getattr(analysis, "rebate_desc", "") or "",
+            getattr(analysis, "rebate_points_text", "") or "",
+        ],
+    )
+    if _eligibility_conflict:
         return AnalysisOutcome(
-            decision=DECISION_DROPPED_UNPRICEABLE,
-            reason=price_conflict,
-            calc=None,
+            decision=DECISION_DROPPED_RULE,
+            reason=_eligibility_conflict,
+            **meta,
+        )
+    _claim_error = validate_purchase_claims(
+        _purchase_source_text,
+        [
+            getattr(analysis, "rebate_desc", "") or "",
+            getattr(analysis, "rebate_points_text", "") or "",
+        ],
+    )
+    if _claim_error:
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_RULE,
+            reason=_claim_error,
+            **meta,
+        )
+    _, _, _purchase_rejected = sanitize_purchase_fields(
+        model_how_to_buy=getattr(analysis, "how_to_buy", "") or "",
+        source_texts=[_purchase_source_text],
+    )
+    if _purchase_rejected:
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_RULE,
+            reason="purchase_step_missing",
             **meta,
         )
 
@@ -778,6 +811,22 @@ async def evaluate_analysis(
             decision=DECISION_DROPPED_NON_IMPORT,
             reason=f"non_import:{calc.detail}",
             calc=calc,
+            **meta,
+        )
+    price_conflict = validate_price_fields(
+        analysis,
+        title=deal.title,
+        summary=deal.summary,
+        price_raw=deal.price_raw,
+        custom_categories=resolved_custom,
+        strict_single_spec=True,
+        check_explicit_cash=bool(resolved_custom),
+    )
+    if price_conflict:
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_UNPRICEABLE,
+            reason=price_conflict,
+            calc=None,
             **meta,
         )
 

@@ -111,8 +111,10 @@ from app.deal_validation import (
     GLOBAL_EXCLUDED_REASON,
     PRICE_CONFLICT_REASONS,
     detect_pre_model_price_conflict,
+    filter_traffic_text,
     global_product_exclusion_reason,
     sanitize_purchase_fields,
+    source_purchase_restrictions,
     validate_price_fields,
 )
 from app.steal_radar import StealRadarManager, identity_from_deal
@@ -1613,6 +1615,15 @@ async def _process_pending_event(
         )
         return
 
+    purchase_suppressed = False
+    if (
+        outcome.notification is not None
+        and outcome.notification.snapshot_data
+        and outcome.notification.snapshot_data.get("purchase_rejected")
+    ):
+        purchase_suppressed = True
+        outcome.notification = None
+
     # On-demand public SMZDM fetch + compliant 线报酷 native Webhook images fallback
     # ONLY for confirmed live pushes (existing policy). Network work stays outside DB txns.
     media = None
@@ -1692,7 +1703,12 @@ async def _process_pending_event(
     # steps below" contradiction. Any failure keeps the original initial outcome.
     reprice_ok = False
     persist_deal = deal
-    if media is not None and deepseek is not None and _needs_steps_reprice(outcome, deal, media):
+    if (
+        not purchase_suppressed
+        and media is not None
+        and deepseek is not None
+        and _needs_steps_reprice(outcome, deal, media)
+    ):
         try:
             steps_deal = _deal_with_post_steps(deal, getattr(media, "buy_steps", None))
 
@@ -1773,9 +1789,20 @@ async def _process_pending_event(
                 "原帖步骤补算失败，保留初判 event_id=%s：%s", event_id, type(exc).__name__
             )
 
+    if (
+        not purchase_suppressed
+        and outcome.notification is not None
+        and outcome.notification.snapshot_data
+        and outcome.notification.snapshot_data.get("purchase_rejected")
+    ):
+        purchase_suppressed = True
+        outcome.notification = None
+
     # Side effects are NOT written here: commit_event_outcome writes them once inside the
     # same BEGIN IMMEDIATE transaction as snapshot/queue/event completion (rollback on failure).
     reason = outcome.reason
+    if purchase_suppressed:
+        reason = f"{reason};purchase_step_rejected"
     if cache_hit:
         reason = f"{reason};cache=hit"
     if reprice_ok:
@@ -1835,38 +1862,56 @@ async def _process_pending_event(
                     trusted_steps = [
                         str(s).strip() for s in (media.buy_steps or []) if str(s or "").strip()
                     ]
-                    safe_how, safe_steps, _rejected_step = sanitize_purchase_fields(
+                    source_texts = [
+                        getattr(deal, "title", "") or "",
+                        getattr(deal, "summary", "") or "",
+                        getattr(deal, "content", "") or "",
+                        getattr(deal, "markdown", "") or "",
+                    ]
+                    safe_how, safe_steps, rejected_step = sanitize_purchase_fields(
                         model_how_to_buy=getattr(analysis, "how_to_buy", "") or "",
-                        source_texts=[
-                            getattr(deal, "title", "") or "",
-                            getattr(deal, "summary", "") or "",
-                            getattr(deal, "content", "") or "",
-                            getattr(deal, "markdown", "") or "",
-                        ],
+                        source_texts=source_texts,
                         trusted_steps=trusted_steps,
                     )
-                    snapshot["how_to_buy"] = safe_how
-                    snapshot["buy_steps_json"] = json.dumps(safe_steps, ensure_ascii=False)
-                    snapshot["taokouling"] = extract_taokouling(
-                        getattr(deal, "summary", "") or "",
-                        getattr(deal, "title", "") or "",
-                        " ".join(trusted_steps),
-                    )
+                    if rejected_step:
+                        purchase_suppressed = True
+                        outcome.notification = None
+                    else:
+                        safe_trusted = [
+                            filter_traffic_text(str(s or "")) for s in trusted_steps
+                        ]
+                        restrictions = source_purchase_restrictions(
+                            "\n".join([*source_texts, *[s for s in safe_trusted if s]])
+                        )
+                        snapshot["how_to_buy"] = safe_how
+                        snapshot["buy_steps_json"] = json.dumps(safe_steps, ensure_ascii=False)
+                        snapshot["purchase_restrictions"] = "；".join(restrictions)
+                        snapshot["purchase_rejected"] = 0
+                        snapshot["taokouling"] = extract_taokouling(
+                            getattr(deal, "summary", "") or "",
+                            getattr(deal, "title", "") or "",
+                            " ".join(safe_steps),
+                        )
                 if getattr(media, "buy_url", None):
                     snapshot["buy_url"] = media.buy_url
-            # Default first-screen state: steps expanded, price-detail image preferred.
-            snapshot["how_open"] = 1
-            snapshot["media_role"] = "price" if snapshot.get("detail_image_url") else "product"
-            # Store expanded native card text in queue (used only for plain fallbacks/tools;
-            # actual delivery is driven by the immutable snapshot).
-            notification["html_text"] = render_card_plain(
-                snapshot, how_open=True, layout=runtime.effective_layout
-            )
-            notification["reply_markup_json"] = json.dumps(
-                build_reply_markup(snapshot, how_open=True, layout=runtime.effective_layout, is_photo=False),
-                ensure_ascii=False,
-            )
-            card_snapshot = snapshot
+            if purchase_suppressed:
+                snapshot["purchase_rejected"] = 1
+                notification = None
+                card_snapshot = None
+            else:
+                # Default first-screen state: steps expanded, price-detail image preferred.
+                snapshot["how_open"] = 1
+                snapshot["media_role"] = "price" if snapshot.get("detail_image_url") else "product"
+                # Store expanded native card text in queue (used only for plain fallbacks/tools;
+                # actual delivery is driven by the immutable snapshot).
+                notification["html_text"] = render_card_plain(
+                    snapshot, how_open=True, layout=runtime.effective_layout
+                )
+                notification["reply_markup_json"] = json.dumps(
+                    build_reply_markup(snapshot, how_open=True, layout=runtime.effective_layout, is_photo=False),
+                    ensure_ascii=False,
+                )
+                card_snapshot = snapshot
 
     # Optional pure read-only group/channel broadcasts: ONLY product cards (hot/normal/
     # price_drop/spec_warning), sanitized (no personal compare, row-1 URL buttons only).
@@ -1991,7 +2036,10 @@ async def _process_pending_event(
     watch_seen_for_deal: dict[str, Any] | None = None
     watch_direct: dict[str, Any] | None = None
     watch_broadcast_ids = runtime.tg_broadcast_chat_ids
-    if outcome.notification is not None:
+    if purchase_suppressed:
+        watch_seen_for_deal = None
+        watch_direct = None
+    elif outcome.notification is not None:
         watch_seen_for_deal = {
             "title": deal.title, "url": deal.url, "now": finished_at,
         }
@@ -2319,7 +2367,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.22 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.23 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2646,7 +2694,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.22: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.23: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

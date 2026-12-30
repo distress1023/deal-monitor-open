@@ -814,7 +814,10 @@ def _titles_match(og_title: str, other_title: str) -> bool:
 
 
 def _clean_steps(description_text: str) -> list[str]:
+    from app.deal_validation import filter_traffic_text
     text = html_lib.unescape(description_text or "").replace("\xa0", " ").replace("\r", "\n")
+    # Drop traffic-diversion clauses/sentences before extracting display steps.
+    text = filter_traffic_text(text)
     steps: list[str] = []
     for raw_line in text.splitlines():
         line = re.sub(r"[ \t]+", " ", raw_line).strip()

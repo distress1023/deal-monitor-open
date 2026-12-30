@@ -1,4 +1,4 @@
-"""Pure deterministic guards for v1.1.22 (no DB/network/model/client dependencies).
+"""Pure deterministic guards for v1.1.23 (no DB/network/model/client dependencies).
 
 Covers:
   * price/spec/scope consistency checks against original title/summary;
@@ -84,6 +84,22 @@ _MONEY_MARKERS_TOTAL = ("实付", "到手", "合计", "总计", "一共", "总�
 _PER_UNIT_PREFIX_RE = re.compile(
     rf"(?:每\s*(?P<u1>{_UNIT_QTY})|每\s*(?P<u2>{_SPEC_UNIT_RE})|单价|折合\s*每?)\s*$",
     re.IGNORECASE,
+)
+_PER_UNIT_SUFFIX_RE = re.compile(
+    rf"^\s*/\s*(?P<u>{_UNIT_QTY}|{_SPEC_UNIT_RE})(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_PACKAGE_INFO_RE = re.compile(
+    rf"(?:每|一|1)?\s*(?P<outer>{_UNIT_QTY})\s*(?:内含|含|包含|内有|内装|装有|装|有)?\s*"
+    rf"(?P<count>{_QTY_TOKEN_RE})\s*(?P<inner>{_UNIT_QTY})",
+    re.IGNORECASE,
+)
+_STRONG_TOTAL_BEFORE_RE = re.compile(
+    r"(?:实付|合计|总计|一共|总价|整单|到手|需付|付款|小计|共\s*[¥￥]?\s*$)"
+)
+_AVERAGE_BEFORE_RE = re.compile(r"(?:折后)?均价\s*$")
+_AGGREGATE_CAPACITY_BEFORE_RE = re.compile(
+    r"(?:总容量|总净含量|总净重|总重量|总重|净含量|合计|总计|一共|总共|共约|约共|共)\s*[:：]?\s*$"
 )
 _HISTORY_RE = re.compile(
     r"(?:原价|日常价|活动前价?|划线价|吊牌价|市场价|参考价|专柜价|历史(?:低价|价格|价|最低价?)?|"
@@ -267,6 +283,9 @@ def _split_main_and_gift(text: Any) -> tuple[str, bool]:
             cut_positions.append(idx)
     for match in re.finditer("送", raw):
         idx = match.start()
+        # "送礼佳品/送礼推荐" is marketing copy, not a free-gift boundary.
+        if raw.startswith("送礼", idx):
+            continue
         protected = False
         for phrase in _LOGISTICS_TERMS:
             phrase_start = raw.rfind(phrase, max(0, idx - len(phrase) + 1), idx + 1)
@@ -349,6 +368,10 @@ class _PriceRoles:
     historical_amounts: set[int] = field(default_factory=set)
     purchase_quantities: list[tuple[int, str]] = field(default_factory=list)
     start_price_seen: bool = False
+    # Explicit order-level cash totals stated before rebate (strong markers only).
+    pre_cash_totals: set[int] = field(default_factory=set)
+    # Explicit package composition such as 买1件内含2瓶: (outer_unit, count, inner_unit).
+    package_sizes: list[tuple[str, int, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -433,6 +456,16 @@ def _extract_price_roles(text: str) -> _PriceRoles:
         qty = _parse_qty_token(m.group("q"))
         if qty:
             roles.purchase_quantities.append((qty, str(m.group("u") or "")))
+    for m in _PACKAGE_INFO_RE.finditer(body):
+        if _overlaps((m.start(), m.end()), masks):
+            continue
+        outer = str(m.group("outer") or "").strip()
+        inner = str(m.group("inner") or "").strip()
+        cnt = _parse_qty_token(m.group("count"))
+        if outer and inner and outer != inner and cnt and cnt > 1:
+            item = (outer, cnt, inner)
+            if item not in roles.package_sizes:
+                roles.package_sizes.append(item)
 
     for m in _MONEY_RE.finditer(body):
         if _overlaps((m.start(), m.end()), masks):
@@ -456,25 +489,36 @@ def _extract_price_roles(text: str) -> _PriceRoles:
         if "券" in after[:2] or "红包" in after[:2]:
             roles.coupon_amounts.add(c)
             continue
-        if _AFTER_RE.search(before[-12:]):
+        if _AFTER_RE.search(before[-14:]):
             roles.current_prices.add(c)
             roles.after_totals.add(c)
             roles.cash_totals.add(c)
             continue
+        if _AVERAGE_BEFORE_RE.search(before[-10:]):
+            roles.per_unit.append(("", c))
+            roles.current_prices.add(c)
+            continue
         per_unit_match = _PER_UNIT_PREFIX_RE.search(before[-10:])
-        is_per_unit = bool(per_unit_match)
-        if is_per_unit:
+        suffix_match = _PER_UNIT_SUFFIX_RE.match(after)
+        if per_unit_match or suffix_match:
             unit_label = ""
-            for key in ("u1", "u2"):
-                if per_unit_match and per_unit_match.groupdict().get(key):
-                    unit_label = str(per_unit_match.group(key) or "")
-                    break
+            if per_unit_match:
+                for key in ("u1", "u2"):
+                    if per_unit_match.groupdict().get(key):
+                        unit_label = str(per_unit_match.group(key) or "")
+                        break
+            elif suffix_match:
+                unit_label = str(suffix_match.group("u") or "")
             roles.per_unit.append((unit_label, c))
             roles.current_prices.add(c)
-            if roles.start_price_seen is False:
-                pass
             continue
+        is_start = bool(
+            re.match(r"^\s*起", after) or "起售" in before[-6:] or "低至" in before[-6:] or "起价" in before[-6:]
+        )
+        if is_start:
+            roles.start_price_seen = True
         has_marker = any(k in before for k in _MONEY_MARKERS_CURRENT)
+        has_strong_total = bool(_STRONG_TOTAL_BEFORE_RE.search(before[-14:]))
         # A bare amount next to a product/spec clause is the current price.
         if has_marker or not any(
             bad in before_short for bad in ("省", "减", "返", "送", "赠", "值", "免", "券", "折")
@@ -483,12 +527,12 @@ def _extract_price_roles(text: str) -> _PriceRoles:
             if any(k in before for k in _MONEY_MARKERS_AFTER):
                 roles.after_totals.add(c)
                 roles.cash_totals.add(c)
-            elif any(k in before for k in _MONEY_MARKERS_TOTAL) or not any(
+            elif any(k in before for k in _MONEY_MARKERS_TOTAL) or has_strong_total or not any(
                 k in before for k in ("每", "单价", "折合")
             ):
                 roles.cash_totals.add(c)
-        if re.match(r"^\s*起", after) or "起售" in before[-6:] or "低至" in before[-6:]:
-            roles.start_price_seen = True
+                if has_strong_total and not is_start:
+                    roles.pre_cash_totals.add(c)
     if re.search(r"(?:起售价?|起拍|低至|最低|起价)", body) and re.search(r"\d", body):
         if any(word in body for word in ("起售价", "低至", "最低", "起价")):
             roles.start_price_seen = True
@@ -522,17 +566,30 @@ def _extract_spec_tiers(text: str) -> list[_SpecTier]:
                 continue
             dim, base = canon
             cnt = _parse_qty_token(m.group("cnt"))
-            cunit = str(m.groupdict().get("cunit") or m.groupdict().get("cunit") or "").strip()
-            # cunit is optional; keep empty when not present
+            cunit = str(m.groupdict().get("cunit") or "").strip()
             tiers.append(_SpecTier(dim, base, cnt, cunit, span[0], span[1]))
             used_spans.append(span)
-    if not tiers:
-        for m in _SPEC_SINGLE_RE.finditer(body):
-            canon = _canonical_spec_value(m.group("val"), m.group("unit"))
-            if canon is None:
-                continue
-            dim, base = canon
-            tiers.append(_SpecTier(dim, base, None, "", m.start(), m.end()))
+    # Also detect standalone single-unit specs alongside composite tiers (e.g.
+    # "600ml×2瓶 或 800ml 单瓶"). Skip spans already consumed by composite
+    # patterns, gifts, duplicate descriptions, and aggregate-capacity summaries.
+    for m in _SPEC_SINGLE_RE.finditer(body):
+        span = (m.start(), m.end())
+        if _overlaps(span, used_spans):
+            continue
+        before = body[max(0, m.start() - 14): m.start()]
+        if _AGGREGATE_CAPACITY_BEFORE_RE.search(before):
+            continue
+        if re.search(r"[×xX✕✖*]\s*$", before):
+            continue
+        canon = _canonical_spec_value(m.group("val"), m.group("unit"))
+        if canon is None:
+            continue
+        dim, base = canon
+        # A single spec immediately after an explicit multiplier is part of that composite.
+        if re.match(r"^\s*[×xX✕✖*]\s*\d", body[m.end(): m.end() + 8]):
+            continue
+        tiers.append(_SpecTier(dim, base, None, "", span[0], span[1]))
+        used_spans.append(span)
     # De-duplicate identical spec tiers (same dimension/value/count).
     out: list[_SpecTier] = []
     seen: set[tuple[str, str, int | None]] = set()
@@ -543,7 +600,6 @@ def _extract_spec_tiers(text: str) -> list[_SpecTier]:
         seen.add(key)
         out.append(t)
     return out
-
 
 def _tier_price_map(text: str, tiers: list[_SpecTier]) -> tuple[dict[int, int], bool]:
     """Map tier index -> price cents when each tier has an explicit nearby price."""
@@ -727,6 +783,7 @@ def validate_price_fields(
     price_raw: Any = "",
     custom_categories: dict[str, Any] | None = None,
     strict_single_spec: bool = False,
+    check_explicit_cash: bool = True,
 ) -> str | None:
     """Return stable price conflict reason or None. Pure; never mutates inputs.
 
@@ -793,6 +850,91 @@ def validate_price_fields(
     if model is None:
         return None
 
+    # Independent explicit pre-rebate order-cash verification (same tier/stage).
+    # This does not depend on recognizing a per-unit price first: any explicit
+    # order-level cash total ("两瓶实付190元", "合计实付190元", ...) binds the
+    # model's restored pre-rebate order cash. After-rebate net is compared only
+    # with explicit after-rebate prices or, when absent, the declared rebate math.
+    pre_cash = set(roles.pre_cash_totals) if check_explicit_cash else set()
+    if pre_cash:
+        if model["already_after"]:
+            if roles.after_totals:
+                if not any(
+                    _close(model["order_effective"], Decimal(c) / _HUNDRED, model["multiplier"])
+                    for c in roles.after_totals
+                ):
+                    return PRICE_SCOPE_CONFLICT
+            elif roles.rebate_amounts:
+                rebate_total = sum(roles.rebate_amounts)
+                expected_net = sorted(
+                    c - rebate_total for c in pre_cash if c - rebate_total > 0
+                )
+                if expected_net and not any(
+                    _close(model["order_effective"], Decimal(c) / _HUNDRED, model["multiplier"])
+                    for c in expected_net
+                ):
+                    return PRICE_SCOPE_CONFLICT
+            else:
+                if not any(
+                    _close(model["order_effective"], Decimal(c) / _HUNDRED, model["multiplier"])
+                    for c in pre_cash
+                ):
+                    return PRICE_SCOPE_CONFLICT
+        else:
+            matches_pre = any(
+                _close(model["order_cash"], Decimal(c) / _HUNDRED, model["multiplier"])
+                for c in pre_cash
+            )
+            # Multiple explicit current totals (e.g. title and summary disagree) are
+            # ambiguous but not fabricated; accept a model matching any stated total.
+            matches_other_total = any(
+                _close(model["order_cash"], Decimal(c) / _HUNDRED, model["multiplier"])
+                for c in roles.cash_totals
+            )
+            if not (matches_pre or matches_other_total):
+                return PRICE_SCOPE_CONFLICT
+
+    # Explicit package composition (e.g. 每瓶95元, 买1件内含2瓶): restore the
+    # source order total from the package size rather than only the unit price.
+    if check_explicit_cash and roles.package_sizes and roles.per_unit:
+        for outer, count, inner in roles.package_sizes:
+            inner_vals = sorted({c for label, c in roles.per_unit if label in {inner, ""}})
+            outer_vals = sorted({c for label, c in roles.per_unit if label == outer})
+            if inner_vals:
+                outer_qty = 1
+                for pq, pu in roles.purchase_quantities:
+                    if pu == outer:
+                        outer_qty = pq
+                        break
+                expected_cash = inner_vals[0] * count * outer_qty
+                if not model["already_after"]:
+                    if not _close(
+                        model["order_cash"], Decimal(expected_cash) / _HUNDRED,
+                        model["multiplier"],
+                    ):
+                        return PRICE_SCOPE_CONFLICT
+            elif outer_vals:
+                # Price is stated per outer package; the model must still account
+                # for the declared number of inner units per package.
+                try:
+                    packs_i = int(model.get("packs") or 0)
+                except (TypeError, ValueError):
+                    packs_i = 0
+                if packs_i and packs_i != count:
+                    return PRICE_SPEC_CONFLICT
+                if model["scope"] == "per_pack":
+                    outer_qty = 1
+                    for pq, pu in roles.purchase_quantities:
+                        if pu == outer:
+                            outer_qty = pq
+                            break
+                    expected_cash = outer_vals[0] * outer_qty
+                    if not _close(
+                        model["order_cash"], Decimal(expected_cash) / _HUNDRED,
+                        model["multiplier"],
+                    ):
+                        return PRICE_SCOPE_CONFLICT
+
     # Source explicit after-rebate/after-coupon price is binding for model's
     # final effective outlay. (Only when the source explicitly declares it.)
     if roles.after_totals:
@@ -822,33 +964,21 @@ def validate_price_fields(
     # source per-unit amount for a whole-order total (or the reverse).
     if roles.per_unit:
         per_values = {c for _, c in roles.per_unit}
-        explicit_totals = set(roles.cash_totals)
+        pre_totals = set(roles.pre_cash_totals)
         model_cash_cents = _cents(model["order_cash"]) or 0
         model_price_cents = _cents(model["price"]) or 0
         if model["scope"] == "order_total":
-            if model_cash_cents in per_values and explicit_totals:
+            if pre_totals and model_cash_cents in per_values:
                 if not any(
                     _close(model["order_cash"], Decimal(c) / _HUNDRED, model["multiplier"])
-                    for c in explicit_totals
+                    for c in pre_totals
                 ):
                     return PRICE_SCOPE_CONFLICT
         elif model["scope"] in {"per_item", "per_pack"}:
             # Using an explicit whole-order total as a per-item/per-pack unit.
-            if model_price_cents in explicit_totals and model_price_cents not in per_values:
+            if pre_totals and model_price_cents in pre_totals and model_price_cents not in per_values:
                 return PRICE_SCOPE_CONFLICT
-            # Explicit arithmetic (unit price × purchase count) binds the restored
-            # order total when the model claims per-item/per-pack pricing.
-            if len(per_values) == 1 and roles.purchase_quantities:
-                unit_c = next(iter(per_values))
-                qty = roles.purchase_quantities[0][0]
-                arithmetic_total = unit_c * qty
-                if explicit_totals and arithmetic_total in explicit_totals:
-                    if not _close(
-                        model["order_effective"],
-                        Decimal(arithmetic_total) / _HUNDRED,
-                        model["multiplier"],
-                    ):
-                        return PRICE_SCOPE_CONFLICT
+
     # Rebate handling: explicit pre-rebate cash + rebate must not be silently
     # treated as already-after-rebate, and rebate amount must agree when given.
     if roles.rebate_amounts and roles.cash_totals:
@@ -890,7 +1020,6 @@ def validate_price_fields(
                 for c in expected_net
             ):
                 return PRICE_SCOPE_CONFLICT
-
     # Coupon / discount / threshold / historical original price must not be
     # reported as the current cash price when source separately states current.
     source_current = set(roles.after_totals) | set(roles.cash_totals)
@@ -950,6 +1079,177 @@ _NEW_CUSTOMER_SOURCE_RE = re.compile(r"(?:新客|新人|新用户|首单|首次�
 _MEMBER_SOURCE_RE = re.compile(r"(?:会员|88VIP|PLUS会员|plus会员|付费会员)")
 _REGION_SOURCE_RE = re.compile(r"(?:仅限|只限|限|不发|不发货|除外|不含)\s*(?:江浙沪|广东|全国|[\u4e00-\u9fff]{2,6}(?:省|市|地区)?)")
 _HISTORY_LABEL_RE = re.compile(r"(?:历史|原价|日常价|参考价|划线价|此前|上月|上次|之前)")
+
+# ---------------------------------------------------------------------------
+# Traffic-diversion / contact filtering (shared by cards, source steps, steal)
+# ---------------------------------------------------------------------------
+_TRAFFIC_CONTACT_RE = re.compile(
+    r"(?:微信|weixin|wechat|vx|v信|加群|进群|群聊|私聊|私信|扣扣|qq群|q群|"
+    r"加qq|qq号|qq[:：]|电报|telegram|t\.me|联系方式|联系电话|手机号码|手机号|"
+    r"电话\s*[:：]?\s*\d|公众号|二维码|扫码加)",
+    re.IGNORECASE,
+)
+_TRAFFIC_URL_RE = re.compile(
+    r"(?:https?://[^\s，。；;]+|www\.[^\s，。；;]+|t\.me/[A-Za-z0-9_]+|"
+    r"[a-z0-9-]+\.(?:com|cn|net|fun|top|org|cc|me|io|ly|xyz|vip|shop|link|info|biz|co)"
+    r"(?:/[^\s，。；;]*)?)",
+    re.IGNORECASE,
+)
+
+
+def _approved_text_url(url: str) -> bool:
+    token = str(url or "").strip().rstrip(".,;:!?)]}，。；;")
+    if not token:
+        return False
+    try:
+        from app.media_fetcher import validate_article_url, validate_buy_url  # lazy; avoids cycle
+        if validate_buy_url(token) is not None:
+            return True
+        if validate_article_url(token) is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_traffic_diversion_text(text: Any, approved_urls: Iterable[Any] | None = None) -> bool:
+    """True when a clause contains contact/private-chat or unapproved external link."""
+    raw = unicodedata.normalize("NFKC", str(text or ""))
+    if not raw.strip():
+        return False
+    if _TRAFFIC_CONTACT_RE.search(raw):
+        return True
+    approved = [
+        str(u or "").strip().rstrip("/")
+        for u in (approved_urls or ())
+        if str(u or "").strip()
+    ]
+    for match in _TRAFFIC_URL_RE.finditer(raw):
+        token = match.group(0).strip().rstrip(".,;:!?)]}，。；;")
+        token_norm = token.rstrip("/")
+        if approved and any(
+            token_norm == a or token_norm.startswith(a + "/") or a in token_norm
+            for a in approved
+        ):
+            continue
+        if _approved_text_url(token):
+            continue
+        return True
+    return False
+
+
+def _clauses_with_delims(raw: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    start = 0
+    for m in re.finditer(r"[。！？!?；;\n，,]", raw):
+        out.append((raw[start:m.start()], m.group(0)))
+        start = m.end()
+    if start < len(raw):
+        out.append((raw[start:], ""))
+    return out
+
+
+def filter_traffic_text(text: Any, approved_urls: Iterable[Any] | None = None) -> str:
+    """Drop every sentence/clause containing traffic diversion; keep independent clauses."""
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    kept: list[str] = []
+    for content, delim in _clauses_with_delims(raw):
+        if not content.strip():
+            continue
+        if is_traffic_diversion_text(content, approved_urls=approved_urls):
+            continue
+        kept.append(content + delim)
+    out = "".join(kept)
+    out = re.sub(r"[ \t]+", " ", out)
+    return out.strip().rstrip(" ，,；;。\n")
+
+
+def filter_traffic_clauses(text: Any, approved_urls: Iterable[Any] | None = None) -> list[str]:
+    filtered = filter_traffic_text(text, approved_urls=approved_urls)
+    return [
+        c.strip(" ，,；;。\n\t")
+        for c in re.split(r"[。！？!?；;\n，,]+", filtered)
+        if c.strip(" ，,；;。\n\t")
+    ]
+
+
+def _clause_is_required_condition(clause: str) -> bool:
+    c = _normalize_digits_for_match(clause)
+    if re.search(
+        r"(?:必须|务必|需要|需先|需|先)[^。；;\n]{0,14}"
+        r"(?:领券|领[^。；;\n]{0,6}券|拍|下单|购买|购|凑单|开通会员|加入会员|会员)",
+        c,
+    ):
+        return True
+    return bool(
+        re.search(r"(?:领券后|拍\s*\d|下单\s*\d|限会员|会员专享|满\s*\d+\s*减\s*\d+)", c)
+    )
+
+
+def _source_required_deleted_by_traffic(source_text: str) -> bool:
+    raw = str(source_text or "")
+    if not raw.strip():
+        return False
+    orig = _remove_gift_text(_norm_text(raw))
+    safe = _remove_gift_text(_norm_text(filter_traffic_text(raw)))
+    if orig == safe:
+        return False
+    for clause in re.split(r"[。！？!?；;\n，,]+", raw):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if is_traffic_diversion_text(clause) and _clause_is_required_condition(clause):
+            return True
+    return False
+
+
+def purchase_eligibility_conflict(source_text: Any, model_texts: Iterable[Any]) -> str | None:
+    """Return eligibility_conflict when a model field contradicts explicit source eligibility."""
+    source_clean = _remove_gift_text(
+        _norm_text(filter_traffic_text(str(source_text or "")))
+    )
+    restrictions = _source_restrictions(source_clean)
+    combined = " ".join(
+        _norm_text(filter_traffic_text(str(t or "")))
+        for t in model_texts
+        if str(t or "").strip()
+    )
+    if not combined:
+        return None
+    if restrictions:
+        for bad in (
+            "所有人", "人人", "全民", "所有用户", "全部用户", "新老客", "新老用户",
+            "老客也享", "老客同享", "老顾客也享", "仅限老用户", "只限老用户",
+            "老用户专享", "老用户可享", "不限新客", "无需会员", "不用会员",
+            "不需要会员", "无门槛", "全国可买", "不限地区", "任何地区",
+            "无地区限制", "谁都能买", "都能买",
+        ):
+            if bad in combined:
+                return "eligibility_conflict"
+        if "限新客" in restrictions and re.search(
+            r"(?:老客|老用户|老顾客)[^，。；;\n]{0,6}(?:也享|同享|可享|专享|也能|均可|可买)|"
+            r"(?:仅限|只限)老(?:客|用户|顾客)|老(?:客|用户|顾客)专享",
+            combined,
+        ):
+            return "eligibility_conflict"
+        if "限会员" in restrictions and re.search(
+            r"(?:无需|不用|不需要|不限|无)会员|非会员(?:也|可|同)", combined
+        ):
+            return "eligibility_conflict"
+        if any("仅限" in r or "不发货" in r or "除外" in r or "不发" in r for r in restrictions):
+            if re.search(r"全国可买|不限地区|任何地区|无地区限制", combined):
+                return "eligibility_conflict"
+    else:
+        for bad in ("所有人可买", "人人可买", "无门槛", "全国可买", "不限新客"):
+            if bad in combined:
+                return "eligibility_conflict"
+    return None
+
+
+def source_purchase_restrictions(source_text: Any) -> list[str]:
+    return _source_restrictions(str(source_text or ""))
 
 
 def _source_restrictions(source_text: str) -> list[str]:
@@ -1134,32 +1434,62 @@ def validate_steal_amount_claims(
 
 
 def _extract_source_steps(source_text: str, max_steps: int = 8) -> list[str]:
-    text = _remove_gift_text(_norm_text(source_text))
-    clauses = [c.strip(" ；;，,") for c in re.split(r"[。\n；;，,]", text) if c.strip()]
+    safe_text = filter_traffic_text(str(source_text or ""))
+    raw_clauses = [
+        c.strip() for c in re.split(r"[。！？!?；;\n，,]+", safe_text) if c.strip()
+    ]
+    clauses = [
+        _remove_gift_text(_norm_text(c)).strip(" ；;，,")
+        for c in raw_clauses
+    ]
+    clauses = [c for c in clauses if c]
     steps: list[str] = []
     seen: set[str] = set()
+    action_re = re.compile(
+        r"(?:先?领(?:取)?\s*(?:\d+(?:\.\d+)?\s*元)?\s*(?:优惠)?券|领券|"
+        r"(?:直接买|拍|买|下单|购买|购)\s*\d*\s*(?:件|瓶|盒|包|袋|支|罐|桶|箱)?|"
+        r"凑单|凑满|加购|预约|开通会员|加入会员|会员|返卡|返现|"
+        r"满\s*\d+(?:\.\d+)?\s*减\s*\d+(?:\.\d+)?|需\s*领券|需\s*拍)"
+    )
     for clause in clauses:
-        if len(clause) > 100:
-            clause = clause[:100].rstrip()
-        action = re.search(
-            r"(?:先?领(?:取)?\s*(?:\d+(?:\.\d+)?\s*元)?\s*(?:优惠)?券|领券|"
-            r"(?:拍|买|下单|购)\s*\d*\s*(?:件|瓶|盒|包|袋|支|罐|桶)?|"
-            r"凑单|凑满|加购|预约|开通会员|加入会员|会员|返卡|返现|"
-            r"满\s*\d+(?:\.\d+)?\s*减\s*\d+(?:\.\d+)?|需\s*领券|需\s*拍)",
-            clause,
-        )
+        if not clause or is_traffic_diversion_text(clause):
+            continue
+        action = action_re.search(clause)
         if not action:
             continue
-        if clause not in seen:
-            seen.add(clause)
-            steps.append(clause)
+        step = clause
+        has_condition = bool(
+            re.search(r"(?:必须|务必|需|先|仅限|限购|限会员|会员|领券|领[^，。；;\n]{0,6}券|"
+                      r"满\s*\d|凑单|返卡|返现|返利)", clause)
+        )
+        if len(clause) > 12:
+            matched = action.group(0).strip()
+            if has_condition:
+                marker = re.search(
+                    r"(?:必须|务必|需|先领|先拍|先买|先下单|领券|领[^，。；;\n]{0,6}券|"
+                    r"满\s*\d|拍\s*\d|下单\s*\d|买\s*\d|凑单|会员|返卡|返现|返利)",
+                    clause,
+                )
+                if marker and marker.start() > 0:
+                    step = clause[marker.start():].strip()
+                elif marker and marker.start() == 0:
+                    step = clause
+                elif len(matched) >= 2 and re.search(r"\d|券|件|瓶|盒|包|袋|支|罐|桶", matched):
+                    step = matched
+            else:
+                if len(matched) < 2 or not re.search(r"\d|券|件|瓶|盒|包|袋|支|罐|桶", matched):
+                    continue
+                step = matched
+        if step and step not in seen:
+            seen.add(step)
+            steps.append(step)
         if len(steps) >= max_steps:
             break
     return steps
 
 
 def _source_requires_step(source_text: str) -> bool:
-    t = _remove_gift_text(_norm_text(source_text))
+    t = _remove_gift_text(_norm_text(filter_traffic_text(str(source_text or ""))))
     return bool(
         re.search(
             r"(?:需|先|必须|要)\s*(?:领|拍|买|下单|凑单|开通会员|加入会员)|"
@@ -1175,62 +1505,270 @@ def _normalize_digits_for_match(text: str) -> str:
     def repl(m: re.Match[str]) -> str:
         n = _parse_qty_token(m.group(0))
         return str(n) if n else m.group(0)
-    t = re.sub(r"[零一二两三四五六七八九十](?=\s*(?:件|瓶|盒|包|袋|支|罐|桶|折|元|%)|元)", repl, t)
+    t = re.sub(r"[零一二两三四五六七八九十](?=\s*(?:件|瓶|盒|包|袋|支|罐|桶|折|元|%|％|元)|元)", repl, t)
     t = re.sub(r"(?<=\d)\s+(?=\d)", "", t)
     t = re.sub(r"\s+", "", t)
     return t
 
 
+def _split_step_subclauses(text: str) -> list[str]:
+    t = str(text or "")
+    # Split common chained conjunctions only when followed by another action.
+    parts = re.split(
+        r"(?:然后|并且|再(?=(?:领|拍|买|下|购|凑|加|预|开|返))|"
+        r"并(?=(?:领|拍|买|下|购|凑|加|预|开|返)))",
+        t,
+    )
+    return [p.strip() for p in parts if p.strip()]
+
+
+_COUPON_ACTION_RE = re.compile(
+    r"(?:领|领取|抢|用|使用)\s*取?[^，。；;\n]{0,8}?券|领券|需\s*领券"
+)
+_PURCHASE_ACTION_RE = re.compile(
+    r"(?:直接买|购买|下单|入手|拍|买|购|囤)\s*"
+    r"(?P<q>\d+(?:\.\d+)?)?\s*"
+    r"(?P<u>件|瓶|盒|包|袋|支|罐|桶|箱|套|组|个|只|份)?"
+)
+_THRESHOLD_FACT_RE = re.compile(r"满\s*(\d+(?:\.\d+)?)\s*减\s*(\d+(?:\.\d+)?)")
+
+
+def _has_coupon_action(text: str) -> bool:
+    return bool(_COUPON_ACTION_RE.search(text or ""))
+
+
+def _coupon_facts(text: str) -> set[int]:
+    t = _normalize_digits_for_match(text)
+    amounts: set[int] = set()
+    for rx in _COUPON_PATTERNS:
+        for m in rx.finditer(t):
+            c = _cents(_dec(m.group(1)) or Decimal(0))
+            if c:
+                amounts.add(c)
+    return amounts
+
+
+def _purchase_facts(text: str) -> list[tuple[str, str]]:
+    t = _normalize_digits_for_match(text)
+    out: list[tuple[str, str]] = []
+    for m in _PURCHASE_ACTION_RE.finditer(t):
+        q = m.group("q") or ""
+        u = m.group("u") or ""
+        if q:
+            try:
+                q = format(Decimal(q).normalize(), "f")
+            except Exception:
+                q = q
+        out.append((q, u))
+    return out
+
+
+def _source_clauses_norm(text: str) -> list[str]:
+    return [
+        _normalize_digits_for_match(c)
+        for c in re.split(r"[。！？!?；;\n，,]+", str(text or ""))
+        if c.strip()
+    ]
+
+
 def _clause_supported(clause: str, source_text: str) -> bool:
-    c_norm = _normalize_digits_for_match(clause)
-    s_norm = _normalize_digits_for_match(source_text)
+    raw_clause = str(clause or "").strip()
+    if not raw_clause:
+        return True
+    if is_traffic_diversion_text(raw_clause):
+        return False
+    subclauses = _split_step_subclauses(raw_clause)
+    if len(subclauses) > 1:
+        return all(_clause_supported(sub, source_text) for sub in subclauses)
+    c_norm = _normalize_digits_for_match(raw_clause)
+    if not c_norm:
+        return True
+    s_clauses = _source_clauses_norm(source_text)
+    if not s_clauses:
+        return False
     c_low = c_norm.casefold()
-    s_low = s_norm.casefold()
-    # Numeric tokens (with units/currency) must appear in matching context.
+    model_coupon_action = _has_coupon_action(c_low)
+    model_coupon_amounts = _coupon_facts(c_low)
+    model_purchases = _purchase_facts(c_low)
+    model_thresholds = {
+        (_num_norm(_dec(a) or Decimal(0)), _num_norm(_dec(b) or Decimal(0)))
+        for a, b in _THRESHOLD_FACT_RE.findall(c_low)
+    }
+    has_member = bool(re.search(r"(?:会员|88vip|plus)", c_low))
+    has_cart = "凑" in c_low
+    has_rebate = bool(re.search(r"(?:返卡|返现|返红包|返利)", c_low))
+    has_cart_action = bool(re.search(r"(?:加购|加入购物车|预约)", c_low))
+    has_discount = bool(re.search(r"\d+(?:\.\d+)?\s*折", c_low))
     num_tokens = re.findall(
-        r"\d+(?:\.\d+)?\s*(?:元|块钱|折|%|％|件|瓶|盒|包|袋|支|罐|桶|张|个|只|片|粒|克|g|kg|ml|毫升|升|l|斤)",
+        r"\d+(?:\.\d+)?(?:元|块钱|折|%|％|件|瓶|盒|包|袋|支|罐|桶|箱|套|组|个|只|张|片|粒|克|g|kg|ml|毫升|升|l|斤)",
         c_low,
     )
-    for token in num_tokens:
-        tok = token.replace(" ", "")
-        if tok not in s_low:
-            # For plain counts without unit, require same unit; for "2瓶" source
-            # may use "两瓶"; normalization above already converted Chinese to digits.
-            return False
-    # Zero-quantity action clauses (e.g. 先领券) require matching action in source.
-    has_coupon_action = bool(re.search(r"(?:领|领取|抢|用)\s*(?:券|优惠券|红包)", c_low)) or "领券" in c_low
-    if has_coupon_action:
-        if not re.search(r"(?:领|领取|抢|用).{0,8}(?:券|优惠券|红包)|领券", s_low):
-            return False
-    if "券" in c_low and not has_coupon_action:
-        if not re.search(r"券", s_low):
-            return False
-    has_member = bool(re.search(r"(?:会员|88vip|plus)", c_low))
-    if has_member:
-        if not re.search(r"(?:会员|88vip|plus)", s_low):
-            return False
-    has_cart = "凑" in c_low
-    if has_cart and "凑" not in s_low:
+    has_any_fact = bool(
+        model_coupon_action or model_coupon_amounts or model_purchases
+        or model_thresholds or has_member or has_cart or has_rebate
+        or has_cart_action or has_discount
+    )
+    if not has_any_fact:
         return False
-    has_rebate_card = bool(re.search(r"(?:返卡|返现|返红包|返利)", c_low))
-    if has_rebate_card and "返" not in s_low:
-        return False
-    has_purchase_action = bool(re.search(r"(?:拍|买|下单|购|加购|预约|领券|领券后)", c_low))
-    if has_purchase_action:
-        if not re.search(r"(?:拍|买|下单|购|加购|预约|领券|领券后|先领|需领|领.{0,8}券)", s_low):
-            return False
-        # Purchase-action with explicit count+unit must match source count+unit.
-        m = re.search(r"(?:拍|买|下单|购)\s*(\d+)\s*(件|瓶|盒|包|袋|支|罐|桶)?", c_low)
-        if m:
-            qty, unit = m.group(1), m.group(2) or ""
-            pattern = rf"(?:拍|买|下单|购)\s*{re.escape(qty)}\s*{re.escape(unit)}"
-            if not re.search(pattern, s_low):
-                return False
-    # If clause contains an action/amount not covered above, require key words in source.
-    if re.search(r"(?:先|再|然后|最后|记得|注意|需|要|仅|限)", c_low):
-        if re.search(r"(?:先|再|需|必须)", c_low):
-            pass
-    return True
+    for sc in s_clauses:
+        sc_low = sc.casefold()
+        if model_coupon_action or model_coupon_amounts:
+            src_amounts = _coupon_facts(sc_low)
+            if model_coupon_action and not _has_coupon_action(sc_low):
+                continue
+            if model_coupon_amounts:
+                if not src_amounts or not model_coupon_amounts.issubset(src_amounts):
+                    continue
+            elif not src_amounts and "券" not in sc_low:
+                continue
+        if model_purchases:
+            src_purchases = _purchase_facts(sc_low)
+            if not src_purchases:
+                continue
+            ok_purchase = True
+            for q, u in model_purchases:
+                if q:
+                    if not any(sq == q and (not u or su == u) for sq, su in src_purchases):
+                        ok_purchase = False
+                        break
+                elif u:
+                    if not any(su == u for sq, su in src_purchases):
+                        ok_purchase = False
+                        break
+            if not ok_purchase:
+                continue
+        if model_thresholds:
+            src_thresholds = {
+                (_num_norm(_dec(a) or Decimal(0)), _num_norm(_dec(b) or Decimal(0)))
+                for a, b in _THRESHOLD_FACT_RE.findall(sc_low)
+            }
+            if not model_thresholds.issubset(src_thresholds):
+                continue
+        if has_member and not re.search(r"(?:会员|88vip|plus)", sc_low):
+            continue
+        if has_cart and "凑" not in sc_low:
+            continue
+        if has_rebate and not re.search(r"(?:返卡|返现|返红包|返利)", sc_low):
+            continue
+        if has_cart_action and not re.search(r"(?:加购|加入购物车|预约)", sc_low):
+            continue
+        if any(tok.replace(" ", "") not in sc_low for tok in num_tokens):
+            continue
+        return True
+    return False
+
+
+def _step_truncation_critical(step: str) -> bool:
+    s = _normalize_digits_for_match(step)
+    return bool(
+        re.search(
+            r"(?:仅限|不含|需拍|需领|必须先?|务必|先领|领券|领[^，。；;\n]{0,8}券|"
+            r"限新客|限会员|限购|不发货|不发|除外|不包邮|满\s*\d+\s*减\s*\d+|"
+            r"拍\s*\d+|下单\s*\d+)",
+            s,
+        )
+    )
+
+
+def _select_steps_with_cap(steps: list[str], max_len: int) -> tuple[list[str], bool]:
+    """Keep complete steps within max_len; preserve critical conditions or reject."""
+    clean = [str(s).strip() for s in steps if str(s or "").strip()]
+    if not clean:
+        return [], False
+    joined = "；".join(clean)
+    if len(joined) <= max_len:
+        return clean, False
+    critical = [s for s in clean if _step_truncation_critical(s)]
+    optional = [s for s in clean if not _step_truncation_critical(s)]
+    critical_joined = "；".join(critical)
+    if critical_joined and len(critical_joined) > max_len:
+        return [], True
+    kept: list[str] = []
+    # Include critical steps first (in original order), then fill optional steps.
+    kept_ids = {id(s) for s in critical}
+    for s in clean:
+        if s in critical:
+            cand = "；".join([*kept, s])
+            if len(cand) <= max_len:
+                kept.append(s)
+    for s in clean:
+        if s in critical:
+            continue
+        cand = "；".join([*kept, s])
+        if len(cand) <= max_len:
+            kept.append(s)
+    if critical and any(s not in kept for s in critical):
+        return [], True
+    # Preserve original order among selected steps where possible (already mostly).
+    return kept, False
+
+
+def _clean_model_purchase_steps(
+    model_text: Any,
+    *,
+    source_text: str,
+    trusted_steps: list[str] | None = None,
+    max_len: int = 180,
+) -> tuple[list[str], bool]:
+    source_raw = str(source_text or "")
+    trusted_raw_text = "\n".join(str(s or "") for s in (trusted_steps or []))
+    if trusted_raw_text and _source_required_deleted_by_traffic(trusted_raw_text):
+        return [], True
+    # Clean trusted source steps: drop traffic clauses only; keep independent legal steps.
+    cleaned_trusted: list[str] = []
+    for raw_step in trusted_steps or []:
+        step = str(raw_step or "").strip()
+        if not step:
+            continue
+        safe = filter_traffic_text(step)
+        if not safe:
+            continue
+        for piece in filter_traffic_clauses(safe):
+            if piece and piece not in cleaned_trusted:
+                cleaned_trusted.append(piece)
+    if _source_required_deleted_by_traffic(source_raw):
+        return [], True
+    if cleaned_trusted:
+        kept, cap_rejected = _select_steps_with_cap(cleaned_trusted, max_len)
+        if cap_rejected:
+            return [], True
+        return kept, False
+
+    # Model path: drop traffic clauses before checking/selection.
+    filtered_model = filter_traffic_text(_norm_text(model_text))
+    clauses = [
+        c.strip(" ；;，,")
+        for c in re.split(r"[。！？!?；;，,]", filtered_model)
+        if c.strip(" ；;，,,")
+    ]
+    clauses = [c for c in clauses if not is_traffic_diversion_text(c)]
+    source_steps = _extract_source_steps(source_raw)
+
+    def _fallback() -> tuple[list[str], bool]:
+        if source_steps:
+            kept, cap_rejected = _select_steps_with_cap(source_steps, max_len)
+            if cap_rejected:
+                return [], True
+            return kept, False
+        if _source_required_deleted_by_traffic(source_raw) or _source_requires_step(source_raw):
+            return [], True
+        return [], False
+
+    if not clauses:
+        return _fallback()
+    if not all(_clause_supported(c, source_raw) for c in clauses):
+        return _fallback()
+    # Verified model clauses must not omit any verifiable source step/condition.
+    if source_steps:
+        model_joined = "；".join(clauses)
+        if not all(_clause_supported(s, model_joined) for s in source_steps):
+            return _fallback()
+    kept, cap_rejected = _select_steps_with_cap(clauses, max_len)
+    if cap_rejected:
+        return [], True
+    if not kept and (_source_requires_step(source_raw) or _source_required_deleted_by_traffic(source_raw)):
+        return [], True
+    return kept, False
 
 
 def _clean_model_purchase_text(
@@ -1240,69 +1778,10 @@ def _clean_model_purchase_text(
     trusted_steps: list[str] | None = None,
     max_len: int = 180,
 ) -> tuple[str, bool]:
-    """Return (safe_how_to_buy, rejected_required_step).
-
-    If trusted original steps exist they are preferred; optional model steps are
-    kept only when every clause is grounded in source text. Unsafe optional steps
-    are cleared entirely.
-    """
-    trusted = [str(s).strip() for s in (trusted_steps or []) if str(s or "").strip()]
-    if trusted:
-        joined = "；".join(trusted)
-        if len(joined) > max_len:
-            # Keep as many complete trusted steps as fit without cutting clauses.
-            kept: list[str] = []
-            for step in trusted:
-                cand = "；".join([*kept, step])
-                if len(cand) > max_len:
-                    break
-                kept.append(step)
-            joined = "；".join(kept)
-        return joined, False
-    raw = _norm_text(model_text)
-    if not raw:
-        source_steps = _extract_source_steps(source_text)
-        if source_steps:
-            joined = "；".join(source_steps)
-            if len(joined) > max_len:
-                joined = "；".join(source_steps[:1])
-            return joined, False
-        return "", False
-    clauses = [c.strip(" ；;，,") for c in re.split(r"[。\n；;，,]", raw) if c.strip()]
-    if not clauses:
-        return "", False
-    if all(_clause_supported(c, source_text) for c in clauses):
-        joined = "；".join(clauses)
-        if len(joined) <= max_len:
-            return joined, False
-        # Fit complete clauses without cutting restrictions/actions.
-        kept: list[str] = []
-        for c in clauses:
-            cand = "；".join([*kept, c])
-            if len(cand) > max_len:
-                break
-            kept.append(c)
-        return "；".join(kept), False
-    # Legacy canonical generic step used by older parser fixtures/prompts:
-    # accept only the plain "领券下单N件/下单N件" phrase when the source has a
-    # purchase action but no explicit restriction or specific step requirement.
-    compact_model = re.sub(r"\s+", "", raw)
-    if (
-        re.fullmatch(r"(?:领券下单|下单)\d+件", compact_model)
-        and not _source_restrictions(source_text)
-        and re.search(r"(?:拍|买|下单|购)", source_text)
-    ):
-        return compact_model, False
-    # Some optional step cannot be proven. Prefer verified source steps.
-    source_steps = _extract_source_steps(source_text)
-    if source_steps:
-        joined = "；".join(source_steps)
-        if len(joined) > max_len:
-            joined = "；".join(source_steps[:1])
-        return joined, False
-    if _source_requires_step(source_text):
-        return "", True
-    return "", False
+    steps, rejected = _clean_model_purchase_steps(
+        model_text, source_text=source_text, trusted_steps=trusted_steps, max_len=max_len
+    )
+    return "；".join(steps), rejected
 
 
 def sanitize_purchase_fields(
@@ -1312,13 +1791,56 @@ def sanitize_purchase_fields(
     trusted_steps: list[str] | None = None,
 ) -> tuple[str, list[str], bool]:
     source_text = "\n".join(str(x or "") for x in source_texts if str(x or "").strip())
-    trusted = [str(s).strip() for s in (trusted_steps or []) if str(s or "").strip()]
-    how, rejected = _clean_model_purchase_text(
-        model_how_to_buy, source_text=source_text, trusted_steps=trusted or None, max_len=180
+    model_t = str(model_how_to_buy or "").strip()
+    trusted_t = [str(s).strip() for s in (trusted_steps or []) if str(s or "").strip()]
+    conflict = purchase_eligibility_conflict(source_text, [model_t, *trusted_t])
+    if conflict:
+        return "", [], True
+    steps, rejected = _clean_model_purchase_steps(
+        model_how_to_buy, source_text=source_text, trusted_steps=trusted_t or None, max_len=180
     )
-    steps = list(trusted) if trusted else ([how] if how else [])
-    # Clean any taokouling-like codes are handled by caller from source only.
+    if rejected:
+        return "", [], True
+    how = "；".join(steps)
+    if len(how) > 180:
+        # _select_steps_with_cap already enforces <=180; defensive fallback.
+        return "", [], True
     return how, steps, rejected
+
+
+def _purchase_claim_ungrounded(text: str, source_text: str) -> bool:
+    """Check purchase/coupon action clauses in non-step fields (亮点/推荐理由)."""
+    raw = filter_traffic_text(str(text or ""))
+    if not raw:
+        return False
+    for clause in re.split(r"[。！？!?；;\n，,]+", raw):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if not re.search(
+            r"(?:先?领(?:取)?[^，。；;\n]{0,8}?券|领券|拍\s*\d|下单|拍下|"
+            r"加购|加入购物车|凑单|预约|开通会员|加入会员|直接买)",
+            clause,
+        ):
+            continue
+        if not _clause_supported(clause, source_text):
+            return True
+    return False
+
+
+def validate_purchase_claims(
+    source_text: Any, model_texts: Iterable[Any]
+) -> str | None:
+    """Shared ordinary-card/steal eligibility + non-dropdown purchase action check."""
+    texts = [str(t or "") for t in model_texts if str(t or "").strip()]
+    conflict = purchase_eligibility_conflict(source_text, texts)
+    if conflict:
+        return conflict
+    safe_source = filter_traffic_text(str(source_text or ""))
+    for text in texts:
+        if _purchase_claim_ungrounded(text, safe_source):
+            return "purchase_step_missing"
+    return None
 
 
 def validate_steal_text_grounding(
@@ -1329,20 +1851,20 @@ def validate_steal_text_grounding(
     amount_err = validate_steal_amount_claims(cleaned, source_text)
     if amount_err:
         return None, amount_err
+    # Steal keeps its existing strict safety rejection for model contact/URL diversion.
+    for _k in ("price_highlight", "why_worth", "how_to_buy"):
+        if is_traffic_diversion_text(cleaned.get(_k)):
+            return None, "model_contact_forbidden"
+    source_safe = filter_traffic_text(str(source_text or ""))
     all_text = " ".join(str(cleaned.get(k) or "") for k in ("price_highlight", "why_worth", "how_to_buy"))
-    source_clean = _remove_gift_text(_norm_text(source_text))
-    restrictions = _source_restrictions(source_text)
-    if restrictions:
-        # Contradictory universal/old-customer claims reject the candidate.
-        for bad in ("所有人", "人人", "全民", "所有用户", "全部用户", "新老客", "新老用户",
-                    "老客也享", "老客同享", "不限新客", "无需会员", "不用会员", "无门槛",
-                    "全国可买", "不限地区", "任何地区", "谁都能买", "都能买"):
-            if bad in all_text:
-                return None, "eligibility_conflict"
-    else:
-        for bad in ("所有人可买", "人人可买", "无门槛", "全国可买", "不限新客"):
-            if bad in all_text:
-                return None, "eligibility_conflict"
+    restrictions = _source_restrictions(source_safe)
+    conflict = purchase_eligibility_conflict(source_safe, [all_text])
+    if conflict:
+        return None, conflict
+    # Non-step fields must not smuggle ungrounded purchase/coupon action claims.
+    for _k in ("price_highlight", "why_worth"):
+        if _purchase_claim_ungrounded(str(cleaned.get(_k) or ""), source_safe):
+            return None, "purchase_step_missing"
     # Required textual restriction if source had it.
     why = str(cleaned.get("why_worth") or "")
     missing_restrictions = [r for r in restrictions if r not in why and r not in cleaned.get("price_highlight", "")]
@@ -1353,28 +1875,19 @@ def validate_steal_text_grounding(
         if len(why) > 180:
             why = why[:179].rstrip() + "…"
             if any(r not in why for r in restrictions):
-                # Reserve space for restriction prefix.
                 budget = max(0, 180 - len(prefix) - 1)
                 rest = str(cleaned.get("why_worth") or "")
                 why = f"{prefix}；{rest[:budget].rstrip()}" if budget > 0 else prefix[:180]
         cleaned["why_worth"] = why
     # Purchase steps: prefer verified source steps; clear unprovable optional steps.
     how, rejected = _clean_model_purchase_text(
-        cleaned.get("how_to_buy"), source_text=source_text, trusted_steps=None, max_len=180
+        cleaned.get("how_to_buy"), source_text=source_safe, trusted_steps=None, max_len=180
     )
     if rejected:
         return None, "purchase_step_missing"
     cleaned["how_to_buy"] = how
-    # If source explicitly requires an action but how_to_buy empty and no bills? If
-    # source steps exist we populated them; otherwise reject only when required.
-    if not how and _source_requires_step(source_text):
+    if not how and _source_requires_step(source_safe):
         return None, "purchase_step_missing"
-    # If source requires a coupon/member condition, make sure it remains visible.
-    # For coupon condition with no explicit no-benefit? verified source steps already
-    # include it; otherwise add short prefix to why if room.
-    source_steps = _extract_source_steps(source_text)
-    if source_steps and not how:
-        cleaned["how_to_buy"] = "；".join(source_steps)[:180]
     return cleaned, "ok"
 
 
@@ -1400,16 +1913,25 @@ def _active_global_config(rules: Any) -> dict[str, Any] | None:
     return cfg
 
 
+def _split_title_segments(title: Any) -> list[str]:
+    raw = _norm_text(title)
+    if not raw:
+        return []
+    # Mixed/main product bundles separated by plus/comma-like list markers:
+    # check each main product independently (classic exception never spans items).
+    parts = re.split(r"\s*[+＆&]\s*|[、；;，,]\s*", raw)
+    out: list[str] = []
+    for part in parts:
+        main, known = _split_main_and_gift(part)
+        if known and main and main.strip():
+            out.append(main.strip())
+    return out
+
+
 def _main_segments(title: Any, summary: Any = "", content: Any = "") -> list[str]:
     segments: list[str] = []
-    raw_title = _norm_text(title)
-    if raw_title:
-        main, known = _split_main_and_gift(raw_title)
-        if known and main:
-            segments.append(main)
-        elif not known and raw_title:
-            # Ambiguous/gift-only title: do not treat gift-only words as main.
-            pass
+    for part in _split_title_segments(title):
+        segments.append(part)
     for extra in (summary, content):
         raw_extra = _norm_text(extra)
         if not raw_extra:
@@ -1420,12 +1942,13 @@ def _main_segments(title: Any, summary: Any = "", content: Any = "") -> list[str
                 continue
             if re.match(r"^(?:广告|推广|推荐位|赞助|对比|比较|相比|PK|VS\b)", clause, re.IGNORECASE):
                 continue
-            main, known = _split_main_and_gift(clause)
-            if known and main:
-                # Drop pure comparison clauses when they mention a term.
-                if re.search(r"(?:对比|比较|相比|\bPK\b|\bVS\b)", main, re.IGNORECASE):
-                    continue
-                segments.append(main)
+            for piece in re.split(r"\s*[+＆&]\s*", clause):
+                main, known = _split_main_and_gift(piece)
+                if known and main:
+                    # Drop pure comparison clauses when they mention a term.
+                    if re.search(r"(?:对比|比较|相比|\bPK\b|\bVS\b)", main, re.IGNORECASE):
+                        continue
+                    segments.append(main)
     return segments
 
 
@@ -1435,9 +1958,24 @@ def _frozen_raw_pork_hit(segments: list[str]) -> bool:
         return False
     # Remove ingredient list fragments: ingredients mentioning pork don't count.
     text = re.sub(r"(?:配料表?|成分表?|原料表?)[:：]?[^。；;]*", " ", text)
+    # Usage suggestions ("适合包饺子", "做肉饼用", "可做丸子") are not product names.
+    text = re.sub(
+        r"(?:适合|可用于?|用来?|用作?|拿来|可以?做|可做|能做|做|包|烹[饪调]?|食用)?\s*"
+        r"(?:包饺子|包馄饨|包包子|做饺子|做馄饨|做肉饼|做肉丸|做丸子|做馅|做汤|煮汤|炖汤|烧烤|煎炸|油炸|煎|炸|炒|炖|食用|吃)"
+        r"(?:用)?",
+        " ",
+        text,
+    )
     if re.search(r"(?:水饺|饺子|馄饨|云吞|包子|馒头|花卷|面包|香肠|火腿肠?|培根|腊肉|腊肠|午餐肉|肉丸|丸子|肉饼|肉串|熟食|卤味|酱肉|调理|拼接|合成|重组|预制菜|半成品|罐头|肉松|肉干|猪肉脯|红烧肉|扣肉|酥肉|烤肠|贡丸|鱼丸)", text):
         return False
-    if not re.search(r"(?:冷冻|速冻|冰冻|冻品|冻(?:猪|肉|五|排|里|梅|品))", text):
+    # Frozen cue must be positive (not 非冷冻/不冷冻/未冷冻/无冷冻).
+    freeze_prefixes = ["非", "不", "未", "无", "没有", "并非", "不是", "勿", "别"]
+    has_freeze = False
+    for m in re.finditer(r"(?:冷冻|速冻|冰冻|冻品|冻(?:猪|肉|五|排|里|梅|品))", text):
+        if not _is_negated(text, m.start(), freeze_prefixes):
+            has_freeze = True
+            break
+    if not has_freeze:
         return False
     pork = re.search(
         r"(?:猪(?:肉|五花肉?|里脊|排骨|排|蹄|肘|颈肉|腿肉|前腿肉|后腿肉|梅花肉|腩|肋排|龙骨|扇骨|脊骨|大骨|筒骨|肉馅|肉末|绞肉|肉片|肉丝|肉块|肉丁|脚|手)|"
@@ -1447,6 +1985,7 @@ def _frozen_raw_pork_hit(segments: list[str]) -> bool:
     if not pork:
         return False
     return True
+
 
 
 def _global_config_series(rules: Any, cfg: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str], list[str]]:
@@ -1505,13 +2044,19 @@ def _classic_exception_ok(title: Any, rules: Any, series: dict[str, Any]) -> boo
     allowed = allowed_map.get(category)
     if not isinstance(allowed, (list, tuple)) or not any(isinstance(x, str) and x.strip() for x in allowed):
         return False
-    # Only original main title can prove classic evidence (never gift/summary/model).
+    # Only the specific main-title item can prove classic frozen evidence.
     raw_title = _norm_text(title)
     main_raw, known = _split_main_and_gift(raw_title)
     if not known or not main_raw.strip():
         return False
     main_text = main_raw.strip()
     main_norm = unicodedata.normalize("NFKC", main_text).casefold()
+    # Must have explicit frozen/ice-cream evidence on this very item; baked/finished
+    # products using the flavour name are not eligible for this narrow exception.
+    if re.search(r"(?:饼干|蛋糕|面包|曲奇|月饼|威化|蛋卷|糖果|饮料|奶茶)", main_norm):
+        return False
+    if not re.search(r"(?:冰淇淋|冰激凌|雪糕|冰棍|冰糕|甜筒|脆筒|冷冻|速冻|冻品)", main_norm):
+        return False
     prefixes = _normalize_prefixes(getattr(rules, "negation_prefixes", None))
     # Required title must be positive in main title.
     if not _token_matches(main_text, required, prefixes):
@@ -1551,27 +2096,44 @@ def match_global_product_exclusion(
     cfg = _active_global_config(rules)
     if not cfg:
         return None
-    segments = _main_segments(title, summary, content)
-    if not segments:
+    title_segments = _split_title_segments(title)
+    extra_segments: list[str] = []
+    for extra in (summary, content):
+        raw_extra = _norm_text(extra)
+        if not raw_extra:
+            continue
+        for clause in re.split(r"[,，。；;\n]", raw_extra):
+            clause = clause.strip()
+            if not clause:
+                continue
+            if re.match(r"^(?:广告|推广|推荐位|赞助|对比|比较|相比|PK|VS\b)", clause, re.IGNORECASE):
+                continue
+            for piece in re.split(r"\s*[+＆&]\s*", clause):
+                main, known = _split_main_and_gift(piece)
+                if known and main:
+                    if re.search(r"(?:对比|比较|相比|\bPK\b|\bVS\b)", main, re.IGNORECASE):
+                        continue
+                    extra_segments.append(main)
+    if not title_segments and not extra_segments:
         return None
-    joined = " ".join(segments)
+    segments = [(seg, True) for seg in title_segments] + [(seg, False) for seg in extra_segments]
     prefixes = _normalize_prefixes(getattr(rules, "negation_prefixes", None))
     terms = cfg.get("terms") or []
-    other_hit = None
-    for term in terms:
-        if isinstance(term, str) and term.strip() and _token_matches(joined, term.strip(), prefixes):
-            other_hit = term.strip()
-            break
-    if other_hit:
-        return other_hit
-    if bool(cfg.get("frozen_raw_pork")) and _frozen_raw_pork_hit(segments):
-        return "frozen_raw_pork"
+    for seg, _is_title in segments:
+        for term in terms:
+            if isinstance(term, str) and term.strip() and _token_matches(seg, term.strip(), prefixes):
+                return term.strip()
+    if bool(cfg.get("frozen_raw_pork")):
+        for seg, _is_title in segments:
+            if _frozen_raw_pork_hit([seg]):
+                return "frozen_raw_pork"
     series, series_tokens, _parent_aliases = _global_config_series(rules, cfg)
     if series and series_tokens:
-        if any(_token_matches(joined, token, prefixes) for token in series_tokens):
-            if _classic_exception_ok(title, rules, series):
-                return None
-            return "series_only"
+        for seg, is_title in segments:
+            if any(_token_matches(seg, token, prefixes) for token in series_tokens):
+                if is_title and _classic_exception_ok(seg, rules, series):
+                    continue
+                return "series_only"
     return None
 
 

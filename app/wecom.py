@@ -1147,9 +1147,15 @@ def _desc_line5(snapshot: Any) -> str | None:
     how = "；".join(steps) if steps else _wecom_plain(
         _snapshot_get(snapshot, "how_to_buy") or ""
     )
-    if not how:
+    restrictions = _wecom_plain(_snapshot_get(snapshot, "purchase_restrictions") or "")
+    parts: list[str] = []
+    if restrictions:
+        parts.append("参与条件：" + restrictions)
+    if how:
+        parts.append(_WECOM_BUY_PREFIX + how)
+    if not parts:
         return None
-    return _WECOM_BUY_PREFIX + how
+    return "；".join(parts)
 
 
 def _describe_product(

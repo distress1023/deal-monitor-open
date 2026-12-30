@@ -181,6 +181,7 @@ def build_price_memory_observation(
         summary=str(getattr(deal, "summary", "") or ""),
         price_raw=str(getattr(deal, "price_raw", "") or ""),
         custom_categories=custom_categories,
+        check_explicit_cash=bool(rules is not None),
     ) in PRICE_CONFLICT_REASONS:
         return None
     if not _has_gate_evidence(analysis, category):
