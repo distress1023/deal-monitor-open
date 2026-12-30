@@ -1438,6 +1438,7 @@ def build_wecom_product_notification(
     source_article_id: str | None = None,
     benchmark: Any = None,
     poster_enabled: bool = False,
+    image_access: str | None = None,
 ) -> dict[str, Any] | None:
     """Build the queue payload for a product WeCom child task (None when skipped)."""
     if not bool(getattr(settings, "wecom_configured", False)):
@@ -1447,6 +1448,17 @@ def build_wecom_product_notification(
     normalized_kind = _normalize_product_kind(snapshot, kind)
     if normalized_kind not in WECOM_PRODUCT_KINDS:
         return None
+    access = str(image_access or "").strip().lower() if image_access is not None else None
+    if access == "blocked":
+        # Suspicious/ambiguous source: public textcard only. Never expose a picurl,
+        # poster spec or staging/upload path even when poster mode is off.
+        trusted_product_image = None
+        final_product_image = None
+        verified_product_image = None
+        allow_trusted_direct_fallback = False
+    allowed_photo = bool(getattr(settings, "enable_photo_cards", False))
+    if access == "blocked":
+        allowed_photo = False
     card = render_wecom_product_card(
         snapshot,
         kind=normalized_kind,
@@ -1455,7 +1467,7 @@ def build_wecom_product_notification(
         final_product_image=final_product_image,
         verified_product_image=verified_product_image,
         allow_trusted_direct_fallback=allow_trusted_direct_fallback,
-        photo_enabled=bool(getattr(settings, "enable_photo_cards", False)),
+        photo_enabled=allowed_photo,
     )
     if card is None:
         return None
@@ -1468,10 +1480,11 @@ def build_wecom_product_notification(
     poster_spec = None
     if (
         poster_enabled
+        and access not in {"direct", "blocked"}
         and final_product_image is not None
         and card.get("msgtype") == "news"
         and not _is_below_lower_bound(snapshot)
-        and bool(getattr(settings, "enable_photo_cards", False))
+        and allowed_photo
     ):
         try:
             poster_spec = build_wecom_poster_spec(snapshot, normalized_kind, benchmark)
@@ -2159,29 +2172,29 @@ class WeComClient:
             ) as resp:
                 if resp.status_code != 200:
                     return False
-                declared = resp.headers.get("content-length")
-                if declared and declared.strip().isdigit():
-                    if int(declared.strip()) > WECOM_COVER_VERIFY_MAX_BYTES:
-                        return False
                 ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
                 if ctype not in _WECOM_IMAGE_TYPES:
                     return False
-                chunks: list[bytes] = []
-                total = 0
+                # Streaming prefix probe: inspect at most 64 KiB and stop as soon
+                # as the file magic identifies the image.  A large Content-Length
+                # or a single oversized chunk is not by itself a rejection.
+                prefix = bytearray()
+                detected: str | None = None
                 async for chunk in resp.aiter_bytes():
                     if not chunk:
                         continue
-                    total += len(chunk)
-                    if total > WECOM_COVER_VERIFY_MAX_BYTES:
-                        return False
                     if float(deadline) - float(clock()) <= 0:
                         return False
-                    chunks.append(chunk)
-                content = b"".join(chunks)
-                if not content:
-                    return False
-                detected = _detect_image_type(content)
-                if detected not in _WECOM_IMAGE_TYPES or detected != ctype:
+                    remaining_cap = WECOM_COVER_VERIFY_MAX_BYTES - len(prefix)
+                    if remaining_cap <= 0:
+                        break
+                    prefix.extend(chunk[:remaining_cap])
+                    detected = _detect_image_type(bytes(prefix))
+                    if detected is not None:
+                        break
+                    if len(prefix) >= WECOM_COVER_VERIFY_MAX_BYTES:
+                        break
+                if detected is None or detected not in _WECOM_IMAGE_TYPES or detected != ctype:
                     return False
                 return True
         except asyncio.CancelledError:
@@ -2366,12 +2379,43 @@ class WeComClient:
             "retry", f"wecom_code:{code}", code=code, unknown_code=code
         )
 
+    async def _authorize_recipients(
+        self,
+        resolver: Callable[[list[str]], Any] | None,
+        active_so_far: list[str],
+    ) -> tuple[list[str], str | None]:
+        """Re-evaluate dynamic authorization; the result can only shrink."""
+        if resolver is None:
+            return list(active_so_far), None
+        try:
+            value = resolver(list(active_so_far))
+            if isinstance(value, Awaitable):
+                value = await value
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return [], "wecom_state_invalid"
+        reason: Any = None
+        candidates: Any = value
+        if isinstance(value, dict):
+            reason = value.get("reason")
+            candidates = value.get("recipients")
+        if reason:
+            return [], str(reason)
+        if candidates is None:
+            return [], "wecom_recipients_removed"
+        shrunk = _canonical_recipients(candidates, active_so_far)
+        if not shrunk:
+            return [], "wecom_recipients_removed"
+        return shrunk, None
+
     async def send_card(
         self,
         meta_raw: Any,
         *,
         recipients: Iterable[str] | None = None,
         pre_post_check: Callable[[], Any] | None = None,
+        recipient_resolver: Callable[[list[str]], Any] | None = None,
     ) -> dict[str, Any]:
         """Validate + send one public WeCom card; returns fixed structured outcome."""
         meta = validate_wecom_meta(meta_raw)
@@ -2389,6 +2433,9 @@ class WeComClient:
         changed = await self._call_pre_post(pre_post_check)
         if changed:
             return _result("cancelled", changed)
+        active, auth_reason = await self._authorize_recipients(recipient_resolver, active)
+        if auth_reason:
+            return _result("cancelled", auth_reason)
         payload = self._build_message_payload(meta, active)
         data, post_err = await self._post_message(token, payload)
         if post_err is not None:
@@ -2404,7 +2451,12 @@ class WeComClient:
         changed = await self._call_pre_post(pre_post_check)
         if changed:
             return _result("cancelled", changed)
-        # Re-send the exact same payload content once with the new token.
+        active, auth_reason = await self._authorize_recipients(recipient_resolver, active)
+        if auth_reason:
+            return _result("cancelled", auth_reason)
+        # Re-send the exact same public content once with the new token and the
+        # latest authorized recipient subset.
+        payload = self._build_message_payload(meta, active)
         data2, post_err2 = await self._post_message(token2, payload)
         if post_err2 is not None:
             return _result("permanent", "wecom_token_retry_exhausted")

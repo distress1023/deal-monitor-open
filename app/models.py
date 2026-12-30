@@ -43,6 +43,8 @@ class RawDeal(BaseModel):
     date: str = ""
     time: str = ""
     images: list[str] = Field(default_factory=list)
+    # Internal raw-candidate provenance; never serialized into public cards.
+    image_provenance: dict[str, Any] = Field(default_factory=dict, exclude=True, repr=False)
     raw_payload: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
 

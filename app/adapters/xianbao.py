@@ -226,15 +226,51 @@ def resolve_source(data: Mapping[str, Any], url: str = "") -> str:
     return SOURCE_UNKNOWN
 
 
-def _extract_image_urls(data: Mapping[str, Any]) -> list[str]:
-    """Bounded tolerant parse: filter tutorial/invalid, then priority-order up to 8.
+_SENSITIVE_IMAGE_TOKEN_RE = re.compile(
+    r"(?:^|[/_.\-])(?:order|orders|screenshot|screenshots|screen[_-]?shot|"
+    r"invoice|receipt|qrcode|qr[_-]?code|qr|private|payment|dingdan|erweima|ewm)"
+    r"(?:[/_.\-]|$)",
+    re.IGNORECASE,
+)
 
-    Scans at most 64 raw URL candidates, limits nesting depth/nodes and input
-    length; preserves existing aliases/object/list parsing, stable dedupe and
-    no-network entry semantics.
+
+def _image_url_has_sensitive_hint(url: str) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return True
+    probe = f"{parts.path}?{parts.query}".lower()
+    return bool(_SENSITIVE_IMAGE_TOKEN_RE.search(probe))
+
+
+def resolve_image_access(provenance: Any, url: Any) -> str | None:
+    """Resolve per-URL WeCom access from raw-candidate provenance.
+
+    Return values: ``upload`` (direct + permanent poster eligible), ``direct``
+    (legacy direct news only), ``blocked``, or ``None`` when the URL is not part
+    of a non-empty webhook provenance map.
     """
+    if not isinstance(provenance, dict) or not provenance:
+        return "upload"
+    if not isinstance(url, str) or not url:
+        return "blocked"
+    policies = provenance.get("policies") or {}
+    if isinstance(policies, dict) and url in policies:
+        value = str(policies.get(url) or "blocked")
+        return value if value in {"upload", "direct", "blocked"} else "blocked"
+    if bool(provenance.get("suspicious")):
+        return "blocked"
+    return None
+
+
+def _extract_image_urls_with_evidence(
+    data: Mapping[str, Any],
+) -> tuple[list[str], dict[str, Any]]:
+    """Bounded tolerant image extraction with raw per-candidate provenance."""
     from app.media_fetcher import (
-        is_guangdiu_tutorial_image,
+        _guangdiu_dimension_scan,
+        _is_official_preferred_image_host,
+        looks_like_thumbnail,
         order_webhook_image_urls,
         validate_webhook_image_url,
     )
@@ -246,42 +282,65 @@ def _extract_image_urls(data: Mapping[str, Any]) -> list[str]:
     raw_candidates: list[str] = []
     scanned_urls = 0
     nodes = 0
+    truncated = False
 
     def _visit(value: Any, depth: int) -> None:
-        nonlocal nodes, scanned_urls
-        if depth > max_depth or len(raw_candidates) >= max_raw_candidates:
+        nonlocal nodes, scanned_urls, truncated
+        if depth > max_depth:
+            if value not in (None, "", [], (), {}):
+                truncated = True
+            return
+        if len(raw_candidates) >= max_raw_candidates:
+            if value not in (None, "", [], (), {}):
+                truncated = True
             return
         nodes += 1
         if nodes > max_nodes:
+            if value not in (None, "", [], (), {}):
+                truncated = True
             return
         if isinstance(value, str):
             if scanned_urls >= max_raw_candidates:
+                truncated = True
                 return
             text = value.strip()
             if not text:
                 return
             scanned_urls += 1
             if len(text) > max_text_len:
+                truncated = True
                 return
             raw_candidates.append(text)
             return
         if isinstance(value, Mapping):
             for key in ("url", "src", "image", "link"):
-                if key in value and len(raw_candidates) < max_raw_candidates:
+                if key in value:
+                    if len(raw_candidates) >= max_raw_candidates:
+                        if value.get(key) not in (None, "", [], (), {}):
+                            truncated = True
+                        break
                     _visit(value.get(key), depth + 1)
             return
         if isinstance(value, (list, tuple)):
             for item in value:
                 if len(raw_candidates) >= max_raw_candidates:
-                    break
+                    if item not in (None, "", [], (), {}):
+                        truncated = True
+                    continue
                 _visit(item, depth + 1)
 
     for key in _KEY_ALIASES["images"]:
-        if key in data and len(raw_candidates) < max_raw_candidates:
-            _visit(data.get(key), 0)
+        if key not in data:
+            continue
+        if len(raw_candidates) >= max_raw_candidates:
+            if data.get(key) not in (None, "", [], (), {}):
+                truncated = True
+            break
+        _visit(data.get(key), 0)
 
-    valid: list[str] = []
+    distinct_valid: list[str] = []
     seen: set[str] = set()
+    invalid_count = 0
     for raw in raw_candidates:
         text = raw
         try:
@@ -295,15 +354,116 @@ def _extract_image_urls(data: Mapping[str, Any]) -> list[str]:
         if text.startswith("//"):
             text = "https:" + text
         if not validate_webhook_image_url(text, check_dns=False):
-            continue
-        if is_guangdiu_tutorial_image(text):
+            invalid_count += 1
             continue
         if text in seen:
             continue
         seen.add(text)
-        valid.append(text)
+        distinct_valid.append(text)
+
+    tutorial_count = 0
+    conflict_count = 0
+    sensitive_count = 0
+    ambiguous_count = 0
+    distinct_n = len(distinct_valid)
+    classifications: dict[str, str] = {}
+    tutorial_urls: set[str] = set()
+    for url in distinct_valid:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = (parts.hostname or "").rstrip(".").lower()
+        except ValueError:
+            host = ""
+        sensitive = _image_url_has_sensitive_hint(url)
+        if host == "l.guangdiu.com":
+            host_ok, pairs, ambiguous = _guangdiu_dimension_scan(url)
+            is_tutorial = host_ok and (500, 1500) in pairs
+            conflict = host_ok and (len(pairs) > 1 or ambiguous)
+            standard_square = (
+                host_ok and not ambiguous and pairs == {(800, 800)}
+            )
+            if is_tutorial:
+                tutorial_count += 1
+                tutorial_urls.add(url)
+                classifications[url] = "tutorial"
+                continue
+            if conflict:
+                conflict_count += 1
+                classifications[url] = "conflict"
+                continue
+            if sensitive:
+                sensitive_count += 1
+                classifications[url] = "sensitive"
+                continue
+            if standard_square:
+                classifications[url] = "guangdiu_standard"
+                continue
+            # Plain Guangdiu URL: only a single distinct non-tutorial candidate
+            # can keep legacy direct-link eligibility; multi-image role unknown.
+            if distinct_n > 1:
+                ambiguous_count += 1
+                classifications[url] = "guangdiu_plain_ambiguous"
+            else:
+                classifications[url] = "guangdiu_plain_single"
+            continue
+        if _is_official_preferred_image_host(host) or host in {
+            "img01.sogoucdn.com", "img02.sogoucdn.com",
+            "img03.sogoucdn.com", "img04.sogoucdn.com",
+        }:
+            if sensitive:
+                sensitive_count += 1
+                classifications[url] = "sensitive"
+            elif looks_like_thumbnail(url):
+                classifications[url] = "official_thumbnail"
+            else:
+                classifications[url] = "official"
+            continue
+        # Generic public Webhook images are TG-only; they are never trusted as a
+        # WeCom direct/upload source and count as ambiguous role for the post.
+        if sensitive:
+            sensitive_count += 1
+        ambiguous_count += 1
+        classifications[url] = "generic"
+
+    suspicious = bool(
+        truncated or conflict_count or sensitive_count or ambiguous_count
+    )
+    policies: dict[str, str] = {}
+    for url in distinct_valid:
+        kind = classifications.get(url, "generic")
+        if suspicious:
+            policies[url] = "blocked"
+        elif kind in {"guangdiu_standard", "official"}:
+            policies[url] = "upload"
+        elif kind in {"guangdiu_plain_single", "official_thumbnail"}:
+            policies[url] = "direct"
+        else:
+            policies[url] = "blocked"
+
+    valid = [url for url in distinct_valid if url not in tutorial_urls]
     ordered = order_webhook_image_urls(valid)
-    return ordered[:8]
+    images = ordered[:8]
+    evidence = {
+        "version": 1,
+        "raw_candidates": len(raw_candidates),
+        "invalid_count": invalid_count,
+        "distinct_count": distinct_n,
+        "tutorial_count": tutorial_count,
+        "conflict_count": conflict_count,
+        "sensitive_count": sensitive_count,
+        "ambiguous_count": ambiguous_count,
+        "truncated": bool(truncated),
+        "suspicious": suspicious,
+        "policies": policies,
+        "selected": list(images),
+    }
+    return images, evidence
+
+
+def _extract_image_urls(data: Mapping[str, Any]) -> list[str]:
+    """Bounded tolerant parse: filter tutorial/invalid, then priority-order up to 8."""
+    images, _evidence = _extract_image_urls_with_evidence(data)
+    return images
 
 
 def parse_xianbao_payload(payload: Mapping[str, Any] | Any, raw_text: str = "") -> RawDeal:
@@ -328,7 +488,7 @@ def parse_xianbao_payload(payload: Mapping[str, Any] | Any, raw_text: str = "") 
     url = _first_url_field(data, _KEY_ALIASES["url"])
     date = _first_text(data, _KEY_ALIASES["date"])
     time_text = _first_text(data, _KEY_ALIASES["time"])
-    images = _extract_image_urls(data)
+    images, image_provenance = _extract_image_urls_with_evidence(data)
 
     if not content and markdown:
         content = markdown
@@ -367,6 +527,7 @@ def parse_xianbao_payload(payload: Mapping[str, Any] | Any, raw_text: str = "") 
         date=date,
         time=time_text,
         images=images,
+        image_provenance=image_provenance,
         raw_payload=raw_text,
         extra=extra,
     )

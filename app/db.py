@@ -3201,15 +3201,20 @@ def _wecom_cover_quota_keys(
 
 
 def _cover_quota_count(raw: Any) -> int:
+    """Parse an existing quota cell; any non-integer/negative/NULL value is corrupt."""
     if raw is None or isinstance(raw, bool):
-        return 0
-    try:
-        value = float(raw)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    if not math.isfinite(value) or value <= 0:
-        return 0
-    return int(round(value))
+        raise ValueError("invalid quota value")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0 or not raw.is_integer():
+            raise ValueError("invalid quota value")
+        value = int(raw)
+    else:
+        raise ValueError("invalid quota type")
+    if value < 0:
+        raise ValueError("invalid quota value")
+    return int(value)
 
 
 def reserve_wecom_cover_quota(
@@ -3259,9 +3264,20 @@ def reserve_wecom_cover_quota(
             "SELECT dedup_key, last_unit_price FROM alert_dedup WHERE dedup_key IN (?, ?)",
             (day_key, month_key),
         ).fetchall()
-        counts = {str(r["dedup_key"]): _cover_quota_count(r["last_unit_price"]) for r in rows}
-        day_used = counts.get(day_key, 0)
-        month_used = counts.get(month_key, 0)
+        present = {str(r["dedup_key"]): r["last_unit_price"] for r in rows}
+        try:
+            day_used = _cover_quota_count(present[day_key]) if day_key in present else 0
+            month_used = _cover_quota_count(present[month_key]) if month_key in present else 0
+        except (TypeError, ValueError):
+            _rollback_quietly(conn)
+            return {
+                "reserved": False,
+                "reason": "quota_uncertain",
+                "daily_used": None,
+                "monthly_used": None,
+                "day": day,
+                "month": month,
+            }
         if day_used >= int(daily_cap):
             _rollback_quietly(conn)
             return {
@@ -3343,10 +3359,21 @@ def get_wecom_cover_quota_usage(
             "SELECT dedup_key, last_unit_price FROM alert_dedup WHERE dedup_key IN (?, ?)",
             (day_key, month_key),
         ).fetchall()
-        counts = {str(r["dedup_key"]): _cover_quota_count(r["last_unit_price"]) for r in rows}
+        present = {str(r["dedup_key"]): r["last_unit_price"] for r in rows}
+        try:
+            daily_used = _cover_quota_count(present[day_key]) if day_key in present else 0
+            monthly_used = _cover_quota_count(present[month_key]) if month_key in present else 0
+        except (TypeError, ValueError):
+            return {
+                "daily_used": None,
+                "monthly_used": None,
+                "day": day,
+                "month": month,
+                "quota_known": False,
+            }
         return {
-            "daily_used": counts.get(day_key, 0),
-            "monthly_used": counts.get(month_key, 0),
+            "daily_used": daily_used,
+            "monthly_used": monthly_used,
             "day": day,
             "month": month,
             "quota_known": True,

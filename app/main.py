@@ -31,7 +31,7 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from app import __version__
-from app.adapters.xianbao import parse_xianbao_payload
+from app.adapters.xianbao import parse_xianbao_payload, resolve_image_access
 from app.benchmark import XianbaoPriceClient, beijing_day
 from app.calculator import CALC_VERSION, CONTROLLED_CATEGORIES, SPEC_WARNING_REASONS
 from app.categories import (
@@ -99,7 +99,6 @@ from app.cards import CardDeliveryService, build_reply_markup, render_card_plain
 from app.media_fetcher import (
     CardMedia,
     MediaFetcher,
-    is_guangdiu_standard_square_image,
     validate_article_url,
 )
 from app.models import RawDeal, WebhookResponse
@@ -1757,9 +1756,23 @@ async def _process_pending_event(
                             if candidate is not None:
                                 trusted_product_image = candidate
                                 trusted_image_source = "smzdm"
+                    wecom_image_access: str | None = None
+                    if trusted_product_image is not None:
+                        if trusted_image_source == "webhook":
+                            wecom_image_access = resolve_image_access(
+                                getattr(deal, "image_provenance", {}) or {},
+                                getattr(trusted_product_image, "url", None),
+                            )
+                            if wecom_image_access not in {"upload", "direct"}:
+                                wecom_image_access = "blocked"
+                        elif trusted_image_source == "smzdm":
+                            wecom_image_access = "upload"
+                        else:
+                            wecom_image_access = "blocked"
                     final_product_image = None
                     if (
                         trusted_product_image is not None
+                        and wecom_image_access != "blocked"
                         and runtime.enable_photo_cards
                         and not runtime.dry_run
                         and not blb_flag
@@ -1783,31 +1796,9 @@ async def _process_pending_event(
                     poster_enabled = (
                         str(getattr(event_rules_snapshot, "wecom_cover_mode", "off") or "off")
                         == "poster_v2"
+                        and wecom_image_access == "upload"
                         and final_product_image is not None
                     )
-                    if (
-                        poster_enabled
-                        and trusted_image_source == "webhook"
-                        and final_product_image is not None
-                    ):
-                        final_url = str(getattr(final_product_image, "url", "") or "")
-                        try:
-                            final_host = (urllib.parse.urlsplit(final_url).hostname or "").lower()
-                        except ValueError:
-                            final_host = ""
-                        raw_deal_images = [
-                            str(x) for x in (getattr(deal, "images", None) or [])
-                            if str(x or "").strip()
-                        ]
-                        if (
-                            final_host == "l.guangdiu.com"
-                            and len(raw_deal_images) > 1
-                            and not is_guangdiu_standard_square_image(final_url)
-                        ):
-                            # Multi-image Guangdiu upload requires an unambiguous
-                            # 800x800 candidate; otherwise keep the legacy direct
-                            # link (news without poster spec) and never upload it.
-                            poster_enabled = False
                     wecom_notification = build_wecom_product_notification(
                         card_snapshot,
                         runtime,
@@ -1818,6 +1809,7 @@ async def _process_pending_event(
                         source_article_id=source_article_id,
                         benchmark=getattr(outcome, "benchmark", None),
                         poster_enabled=poster_enabled,
+                        image_access=wecom_image_access,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -2165,7 +2157,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.17 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.18 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2492,7 +2484,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.17: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.18: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
@@ -2767,9 +2759,21 @@ def create_app(
                     ),
                     now=now,
                 )
-                cover_daily_used = int(cover_usage.get("daily_used"))
-                cover_monthly_used = int(cover_usage.get("monthly_used"))
-                cover_quota_known = True
+                if cover_usage.get("quota_known") is True:
+                    du = cover_usage.get("daily_used")
+                    mu = cover_usage.get("monthly_used")
+                    if (
+                        isinstance(du, int) and not isinstance(du, bool)
+                        and isinstance(mu, int) and not isinstance(mu, bool)
+                        and du >= 0 and mu >= 0
+                    ):
+                        cover_daily_used = du
+                        cover_monthly_used = mu
+                        cover_quota_known = True
+                else:
+                    cover_daily_used = None
+                    cover_monthly_used = None
+                    cover_quota_known = False
             except Exception:
                 cover_daily_used = None
                 cover_monthly_used = None

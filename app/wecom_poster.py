@@ -33,6 +33,9 @@ except Exception:  # pragma: no cover - exercised only when dependency is absent
     ImageOps = None  # type: ignore[assignment]
 
 POSTER_TEMPLATE_VERSION = "v2"
+# Internal cache-key revision: changes rendering semantics without changing the
+# public template name (`v2`) or queue format.
+POSTER_RENDER_REVISION = "v2-render-20261230-r1"
 POSTER_WIDTH = 1068
 POSTER_HEIGHT = 455
 POSTER_LEFT_BOX = (44, 32, 396, 396)
@@ -226,32 +229,48 @@ def _unit_suffix(snapshot: Any) -> str:
     if label.startswith("元/"):
         label = label[2:]
     label = label.lstrip("/")
-    return _plain_snapshot_text(label, limit=32)
+    cleaned = _plain_snapshot_text(label, limit=32)
+    return cleaned if _clean_unit_suffix(cleaned) else ""
+
+
+def _clean_unit_suffix(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    suffix = raw.strip()
+    if suffix.startswith("元/"):
+        suffix = suffix[2:]
+    suffix = suffix.lstrip("/")
+    suffix = _plain_snapshot_text(suffix, limit=10_000)
+    if not suffix:
+        return ""
+    # A bare currency amount is only meaningful with a trustworthy unit.  Require
+    # at least one letter/CJK unit token after sanitisation (e.g. 斤/kg/抽/ml),
+    # and reject a bare currency word left after stripping "元/".
+    if suffix == "元" or not any(ch.isalpha() for ch in suffix):
+        return ""
+    return suffix
 
 
 def _read_unit_price_text(snapshot: Any) -> tuple[str, str]:
-    """Return (status, formatted unit text) with strict positive numeric checks."""
+    """Return (status, formatted unit text) with strict numeric and unit checks."""
     raw = _get(snapshot, "effective_unit_price")
-    suffix = _get(snapshot, "standard_unit_label")
-    if not isinstance(suffix, str):
-        suffix = ""
+    suffix_raw = _get(snapshot, "standard_unit_label")
     if raw is None:
         raw = _get(snapshot, "partial_unit_price")
         alt_suffix = _get(snapshot, "partial_unit_suffix")
-        if isinstance(alt_suffix, str) and alt_suffix:
-            suffix = alt_suffix
+        if isinstance(alt_suffix, str) and alt_suffix.strip():
+            suffix_raw = alt_suffix
     if raw is None:
         return "absent", ""
     price = _read_positive_number(raw)
     if price is None:
         return "invalid", ""
-    suffix = suffix.strip()
-    if suffix.startswith("元/"):
-        suffix = suffix[2:]
-    suffix = suffix.lstrip("/")
-    suffix = _plain_snapshot_text(suffix, limit=10_000)
-    text = f"¥{price:.2f}"
-    return "valid", (f"{text}/{suffix}" if suffix else text)
+    suffix = _clean_unit_suffix(suffix_raw)
+    if not suffix:
+        # Never render a lone "¥3.49" when the unit is missing/untrusted.  A
+        # reliable total elsewhere in the snapshot is kept by the builder.
+        return "absent", ""
+    return "valid", f"¥{price:.2f}/{suffix}"
 
 
 def _unit_price_text(snapshot: Any) -> str:
@@ -316,7 +335,7 @@ def _reference_line(
         if median is None:
             median = _get(benchmark, "local_avg_unit", None)
         median_f = _read_positive_number(median)
-        if local_days is not None and local_days >= 3 and median_f is not None:
+        if suffix and local_days is not None and local_days >= 3 and median_f is not None:
             return f"近90天均价 {_format_unit_price_with_suffix(median_f, suffix)}"
 
     cohort_days_raw = _get(snapshot, "cohort_days")
@@ -327,14 +346,14 @@ def _reference_line(
         cohort_median_raw = _get(benchmark, "cohort_median_unit")
     cohort_days = _finite_positive(cohort_days_raw)
     cohort_median = _read_positive_number(cohort_median_raw)
-    if cohort_days is not None and cohort_days >= 3 and cohort_median is not None:
+    if suffix and cohort_days is not None and cohort_days >= 3 and cohort_median is not None:
         return f"同类近90天均价 {_format_unit_price_with_suffix(cohort_median, suffix)}"
 
     cold_raw = _get(snapshot, "cold_baseline_unit")
     if cold_raw is None and benchmark is not None:
         cold_raw = _get(benchmark, "cold_baseline_unit")
     cold = _read_positive_number(cold_raw)
-    if cold is not None:
+    if suffix and cold is not None:
         return f"冷启动参考 {_format_unit_price_with_suffix(cold, suffix)}"
 
     points = _plain_snapshot_text(_get(snapshot, "rebate_points_text") or "", limit=48)
@@ -508,6 +527,27 @@ def build_wecom_poster_spec(
     except Exception:
         logger.debug("海报规格构建失败（已降级原图）", exc_info=True)
         return None
+
+
+_BARE_CURRENCY_RE = re.compile(r"^[¥￥]\s*\d+(?:\.\d+)?$")
+_CURRENCY_WITH_UNIT_RE = re.compile(r"^[¥￥]\s*\d+(?:\.\d+)?\s*[/／]\s*(.*)$")
+
+
+def _price_big_display_safe(value: Any) -> bool:
+    """Reject ambiguous bare currency amounts that lost their semantic unit."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    if _BARE_CURRENCY_RE.fullmatch(text):
+        return False
+    match = _CURRENCY_WITH_UNIT_RE.fullmatch(text)
+    if match:
+        unit = match.group(1).strip()
+        if not unit or not any(ch.isalpha() for ch in unit):
+            return False
+    return True
 
 
 def validate_wecom_poster_spec(raw: Any) -> dict[str, str] | None:
@@ -769,9 +809,22 @@ def sanitize_poster_text(value: Any) -> str:
         "▶": "-",
         "•": "·",
         "｜": "|",
+        "＋": "+",
+        "～": "~",
+        "−": "-",
+        "﹣": "-",
+        "－": "-",
+        "＜": "<",
+        "＞": ">",
+        "≦": "≤",
+        "≧": "≥",
     }
+    # Meaning-bearing arithmetic/range symbols must survive sanitisation and be
+    # idempotent across repeated builder/renderer cleaning passes.
+    _ALLOWED_SYMBOLS = frozenset("¥￥×<>+~≤≥=-")
     out: list[str] = []
-    for ch in text:
+    chars = list(text)
+    for idx, ch in enumerate(chars):
         if ch in replacements:
             out.append(replacements[ch])
             continue
@@ -783,12 +836,22 @@ def sanitize_poster_text(value: Any) -> str:
             if code < 32 or code == 127:
                 continue
             cat = unicodedata.category(part)
-            if part in "¥￥×<>" or cat[0] in {"L", "N", "P"}:
+            if part in _ALLOWED_SYMBOLS or cat[0] in {"L", "N", "P"}:
                 out.append(part)
             elif cat == "Zs":
                 out.append(" ")
             else:
-                # Drop emoji / unsupported symbols / format chars.
+                # Drop emoji / unsupported symbols / format chars.  Never let a
+                # dropped symbol fuse neighbouring digits into a new number.
+                prev_char = out[-1] if out else ""
+                nxt_char = next(
+                    (c for c in chars[idx + 1:] if not c.isspace()), ""
+                )
+                if (
+                    prev_char.isdigit() and nxt_char.isdigit()
+                    and out and out[-1] != " "
+                ):
+                    out.append(" ")
                 continue
     sanitized = re.sub(r"\s+", " ", "".join(out)).strip()
     return sanitized
@@ -903,6 +966,9 @@ def render_wecom_poster(
         clean_spec = validate_wecom_poster_spec(prepared)
         if clean_spec is None:
             return None
+    if not _price_big_display_safe(clean_spec.get("price_big")):
+        # Legacy specs that lost their unit/currency meaning are not re-rendered.
+        return None
     source = decode_poster_source(image_bytes)
     if source is None:
         return None
@@ -1385,6 +1451,7 @@ def poster_cache_key(
         "image_sha256": hashlib.sha256(raw).hexdigest(),
         "spec": {key: clean_spec[key] for key in POSTER_SPEC_KEYS},
         "template": str(template),
+        "render_revision": POSTER_RENDER_REVISION,
         "canvas": [int(width), int(height)],
         "encoding": list(encoding),
     }
@@ -1405,8 +1472,10 @@ class WeComCoverRuntime:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.clock = clock
-        self.pending_store = store or PendingCoverBytesStore(clock=clock)
-        self.cache = cache or WeComCoverUrlCache()
+        self.pending_store = (
+            store if store is not None else PendingCoverBytesStore(clock=clock)
+        )
+        self.cache = cache if cache is not None else WeComCoverUrlCache()
         self._lock = threading.Lock()
         self._breaker_until = 0.0
         self._failures = 0

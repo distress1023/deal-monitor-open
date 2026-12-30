@@ -1364,6 +1364,19 @@ class MediaFetcher:
             except Exception:
                 image = None
             if image is not None:
+                # URL dimension hints are not proof of actual pixels: a Guangdiu
+                # "square" URL may return an unusable tall image.  Treat that as
+                # a failed candidate and continue within the same budget/limit.
+                try:
+                    host = (urlsplit(str(image.url or url)).hostname or "").rstrip(".").lower()
+                except ValueError:
+                    host = ""
+                if (
+                    host == GUANGDIU_IMAGE_HOST
+                    and int(getattr(image, "height", 0) or 0)
+                    > int(getattr(image, "width", 0) or 0) * 2
+                ):
+                    continue
                 return image
         return None
 
