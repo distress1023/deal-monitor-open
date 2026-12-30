@@ -2580,8 +2580,22 @@ def mark_wecom_notification_sent(
                     int(notification_id), int(expected_version), int(expected_claimed_at),
                 ),
             )
+            rowcount = int(cur.rowcount or 0)
+            if not rowcount:
+                state = conn.execute(
+                    "SELECT status, COALESCE(version, 1) AS version "
+                    "FROM notify_queue WHERE id = ?",
+                    (int(notification_id),),
+                ).fetchone()
+                if (
+                    state is not None
+                    and str(state["status"] or "") == "sent"
+                    and int(state["version"] or 1) == int(expected_version)
+                ):
+                    conn.execute("COMMIT")
+                    return True
             conn.execute("COMMIT")
-            return bool(cur.rowcount)
+            return bool(rowcount)
         except Exception:
             _rollback_quietly(conn)
             raise
@@ -2818,12 +2832,12 @@ def mark_notification_sent(
             if row is None:
                 conn.execute("COMMIT")
                 return False
-            if row["status"] == "sent":
-                conn.execute("COMMIT")
-                return True
             if expected_version is not None and int(row["version"] or 1) != int(expected_version):
                 conn.execute("COMMIT")
                 return False
+            if row["status"] == "sent":
+                conn.execute("COMMIT")
+                return True
             if expected_claimed_at is not None and row["claimed_at"] != expected_claimed_at:
                 conn.execute("COMMIT")
                 return False
@@ -2886,7 +2900,7 @@ def mark_notification_retry(
             sql += " AND COALESCE(version, 1) = ?"
             params.append(int(expected_version))
         if expected_claimed_at is not None:
-            sql += " AND claimed_at = ?"
+            sql += " AND status = 'sending' AND claimed_at = ?"
             params.append(int(expected_claimed_at))
         cur = conn.execute(sql, params)
         return bool(cur.rowcount)
@@ -2895,6 +2909,8 @@ def mark_notification_retry(
 def mark_notification_failed(
     db_path: str | Path, notification_id: int, status: str, reason: str = "",
     *, timeout: float = 5.0,
+    expected_version: int | None = None,
+    expected_claimed_at: int | None = None,
 ) -> bool:
     """Terminal state for permanent/migrated/cancelled notifications; preserves reason."""
     if status not in {"failed_permanent", "migrated", "cancelled"}:
@@ -2902,14 +2918,19 @@ def mark_notification_failed(
     with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
-                """
-                UPDATE notify_queue
-                SET status = ?, claimed_at = NULL, next_retry_at = NULL, last_error = ?
-                WHERE id = ? AND status IN ('pending', 'sending')
-                """,
-                (status, str(reason or "")[:1000], int(notification_id)),
+            sql = (
+                "UPDATE notify_queue "
+                "SET status = ?, claimed_at = NULL, next_retry_at = NULL, last_error = ? "
+                "WHERE id = ? AND status IN ('pending', 'sending')"
             )
+            params: list[Any] = [status, str(reason or "")[:1000], int(notification_id)]
+            if expected_claimed_at is not None:
+                sql += " AND status = 'sending' AND claimed_at = ?"
+                params.append(int(expected_claimed_at))
+            if expected_version is not None:
+                sql += " AND COALESCE(version, 1) = ?"
+                params.append(int(expected_version))
+            cur = conn.execute(sql, params)
             if cur.rowcount:
                 conn.execute("DELETE FROM alert_pending WHERE queue_id = ?", (int(notification_id),))
             conn.execute("COMMIT")
@@ -2922,26 +2943,35 @@ def mark_notification_failed(
 def mark_notification_expired(
     db_path: str | Path, notification_id: int, reason: str | None = None,
     *, timeout: float = 5.0,
-) -> None:
+    expected_version: int | None = None,
+    expected_claimed_at: int | None = None,
+) -> bool:
     with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             if reason is None:
-                conn.execute(
-                    "UPDATE notify_queue SET status = 'expired', claimed_at = NULL WHERE id = ? AND status IN ('pending', 'sending')",
-                    (int(notification_id),),
+                sql = (
+                    "UPDATE notify_queue SET status = 'expired', claimed_at = NULL "
+                    "WHERE id = ? AND status IN ('pending', 'sending')"
                 )
+                params: list[Any] = [int(notification_id)]
             else:
-                conn.execute(
-                    """
-                    UPDATE notify_queue
-                    SET status = 'expired', claimed_at = NULL, next_retry_at = NULL, last_error = ?
-                    WHERE id = ? AND status IN ('pending', 'sending')
-                    """,
-                    (str(reason)[:1000], int(notification_id)),
+                sql = (
+                    "UPDATE notify_queue "
+                    "SET status = 'expired', claimed_at = NULL, next_retry_at = NULL, last_error = ? "
+                    "WHERE id = ? AND status IN ('pending', 'sending')"
                 )
+                params = [str(reason)[:1000], int(notification_id)]
+            if expected_claimed_at is not None:
+                sql += " AND status = 'sending' AND claimed_at = ?"
+                params.append(int(expected_claimed_at))
+            if expected_version is not None:
+                sql += " AND COALESCE(version, 1) = ?"
+                params.append(int(expected_version))
+            cur = conn.execute(sql, params)
             conn.execute("DELETE FROM alert_pending WHERE queue_id = ?", (int(notification_id),))
             conn.execute("COMMIT")
+            return bool(cur.rowcount)
         except Exception:
             _rollback_quietly(conn)
             raise

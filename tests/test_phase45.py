@@ -1509,7 +1509,7 @@ class IntegrationTests(unittest.TestCase):
             # returning valid; hand off verified through direct helper for dropped_non_target.
             # Healthz exposes sanitized radar/BLB/gate status.
             hz = client.get("/healthz").json()
-            self.assertEqual(hz["version"], "1.1.19")
+            self.assertEqual(hz["version"], "1.1.20")
             self.assertIn("radar", hz)
             self.assertTrue(hz["require_spec_unit_in_gate"])
             self.assertEqual(hz["below_lower_bound"],

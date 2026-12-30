@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -21,6 +22,7 @@ from app.benchmark import beijing_day_bounds
 from app.calculator import CONTROLLED_CATEGORIES, PROCESSED_MEAT_RISK_FLAG, normalize_unit_for_category
 from app.config import CARD_LAYOUT_COMPACT, CARD_LAYOUT_MINIMAL, _normalize_card_layout
 from app.db import (
+    connect,
     get_card_snapshot,
     get_media_cache,
     get_purchase_history_for_match,
@@ -1107,6 +1109,61 @@ def _failure_result(info: dict[str, Any]) -> DeliveryResult:
     )
 
 
+_CARD_SECONDARY_WRITE_TIMEOUT = 0.25
+
+
+def _short_update_card_snapshot(
+    db_path: str,
+    card_id: str,
+    *,
+    chat_id: int,
+    message_id: Any,
+    is_photo: int,
+    media_role: str,
+    updated_at: int,
+    timeout: float = _CARD_SECONDARY_WRITE_TIMEOUT,
+) -> bool:
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        cur = conn.execute(
+            "UPDATE card_snapshots SET chat_id = ?, message_id = ?, is_photo = ?, "
+            "media_role = ?, how_open = 1, updated_at = ? WHERE card_id = ?",
+            (
+                int(chat_id), message_id, int(is_photo), str(media_role),
+                int(updated_at), str(card_id),
+            ),
+        )
+        return bool(cur.rowcount)
+
+
+def _short_save_media_cache(
+    db_path: str,
+    *,
+    source: str,
+    post_id: str,
+    media_role: str,
+    source_url: str | None,
+    telegram_file_id: str,
+    now: int | None = None,
+    timeout: float = _CARD_SECONDARY_WRITE_TIMEOUT,
+) -> None:
+    timestamp = int(time.time() if now is None else now)
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        conn.execute(
+            """
+            INSERT INTO media_cache (source, post_id, media_role, source_url, telegram_file_id, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source, post_id, media_role) DO UPDATE SET
+                source_url = excluded.source_url,
+                telegram_file_id = excluded.telegram_file_id,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(source), str(post_id), str(media_role), source_url,
+                str(telegram_file_id), timestamp,
+            ),
+        )
+
+
 class CardDeliveryService:
     """Delivers a queued notification as native photo card or compact text card."""
 
@@ -1184,17 +1241,43 @@ class CardDeliveryService:
             return DeliveryResult(True, "ok", message_id=self._last_message_id())
         return DeliveryResult(False, "transient", description="sender_failed")
 
-    async def _send_text_card(self, snapshot: dict[str, Any], chat_id: int) -> DeliveryResult:
+    async def _best_effort_secondary(self, op: str, fn: Any, *args: Any, **kwargs: Any) -> None:
+        """Best-effort post-acceptance state write; never changes the send result."""
+        try:
+            await asyncio.to_thread(fn, *args, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "卡片附属写入未完成（操作=%s，类型=%s；已保留发送成功结果）",
+                op, type(exc).__name__,
+            )
+
+    @staticmethod
+    def _notify_primary_accepted(on_accepted: Any) -> None:
+        if on_accepted is None:
+            return
+        try:
+            on_accepted()
+        except Exception as exc:
+            logger.warning("卡片受理保护登记异常（类型=%s）", type(exc).__name__)
+
+    async def _send_text_card(
+        self, snapshot: dict[str, Any], chat_id: int, *, on_accepted: Any = None
+    ) -> DeliveryResult:
         caption_html = render_card_caption(snapshot, how_open=True, layout=self.layout)
         plain = _html_to_plain(caption_html, limit=0)
         role = "price" if _valid_url(snapshot.get("detail_image_url")) else "product"
         markup = build_reply_markup(snapshot, how_open=True, media_role=role, layout=self.layout, is_photo=False)
         result = await self._send_text_raw(plain, chat_id=chat_id, reply_markup=markup, parse_mode=None)
         if result.ok:
-            await asyncio.to_thread(
-                update_card_snapshot,
-                self.db_path, snapshot["card_id"], chat_id=int(chat_id), message_id=result.message_id,
-                is_photo=0, media_role=role, how_open=1, updated_at=int(time.time()),
+            self._notify_primary_accepted(on_accepted)
+            await self._best_effort_secondary(
+                "card_snapshot_text",
+                _short_update_card_snapshot,
+                self.db_path, snapshot["card_id"], chat_id=int(chat_id),
+                message_id=result.message_id, is_photo=0, media_role=role,
+                updated_at=int(time.time()),
             )
         return result
 
@@ -1317,7 +1400,9 @@ class CardDeliveryService:
                 return failure
         return await self._send_broadcast_text(item, chat_id)
 
-    async def deliver(self, item: dict[str, Any]) -> DeliveryResult:
+    async def deliver(
+        self, item: dict[str, Any], *, on_accepted: Any = None
+    ) -> DeliveryResult:
         """Return DeliveryResult (truthy iff delivered) with Telegram error semantics preserved."""
         if is_broadcast_queue_item(item):
             return await self._deliver_broadcast(item)
@@ -1400,21 +1485,29 @@ class CardDeliveryService:
                 if info["ok"]:
                     message_id = info.get("message_id")
                     new_file_id = info.get("file_id")
+                    self._notify_primary_accepted(on_accepted)
                     if new_file_id and source and post_id:
-                        await asyncio.to_thread(
-                            save_media_cache,
+                        await self._best_effort_secondary(
+                            "media_cache",
+                            _short_save_media_cache,
                             self.db_path, source=source, post_id=post_id, media_role=role,
                             source_url=image_url, telegram_file_id=str(new_file_id),
                             now=int(time.time()),
                         )
-                    await asyncio.to_thread(
-                        update_card_snapshot,
-                        self.db_path, snapshot["card_id"], chat_id=chat_id, message_id=message_id,
-                        is_photo=1, media_role=role, how_open=1, updated_at=int(time.time()),
+                    await self._best_effort_secondary(
+                        "card_snapshot_photo",
+                        _short_update_card_snapshot,
+                        self.db_path, snapshot["card_id"], chat_id=chat_id,
+                        message_id=message_id, is_photo=1, media_role=role,
+                        updated_at=int(time.time()),
+                    )
+                    result_file_id = (
+                        str(new_file_id) if new_file_id
+                        else (str(file_id) if file_id else None)
                     )
                     return DeliveryResult(
                         True, "ok", message_id=message_id,
-                        file_id=str(new_file_id) if new_file_id else None,
+                        file_id=result_file_id,
                     )
                 failure = _failure_result(info)
                 if failure.status == "permanent" and _is_media_format_error(
@@ -1424,7 +1517,7 @@ class CardDeliveryService:
                     break
                 # Ambiguous/5xx/429/permanent errors: let dispatcher decide retry/terminal.
                 return failure
-        return await self._send_text_card(snapshot, chat_id)
+        return await self._send_text_card(snapshot, chat_id, on_accepted=on_accepted)
 
     @staticmethod
     def _parse_markup(raw: Any) -> dict[str, Any] | None:

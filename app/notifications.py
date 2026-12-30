@@ -804,6 +804,8 @@ class NotificationDispatcher:
         self._pending_confirm_tasks: dict[tuple[str, int], asyncio.Task[Any]] = {}
         self._deferred_claims: dict[tuple[str, int], dict[str, Any]] = {}
         self._deferred_claim_tasks: dict[tuple[str, int], asyncio.Task[Any]] = {}
+        self._pending_outcome_writes: dict[tuple[str, int], dict[str, Any]] = {}
+        self._pending_outcome_tasks: dict[tuple[str, int], asyncio.Task[Any]] = {}
         self._unconfirmed_ids: set[int] = set()
         self._wall_override: ContextVar[Any] = ContextVar(
             f"dm_wall_{id(self)}", default=None
@@ -1583,7 +1585,8 @@ class NotificationDispatcher:
                 "confirmed": int(st.get("confirmed", 0)),
                 "recovered": int(st.get("recovered", 0)),
                 "pending_confirm": len(self._pending_confirmations),
-                "pending_deferred": len(self._deferred_claims),
+                "pending_deferred": len(self._deferred_claims) + len(self._pending_outcome_writes),
+                "pending_outcome": len(self._pending_outcome_writes),
                 "stalled_confirm": len(self._unconfirmed_ids),
                 "non_lock_errors": int(st.get("non_lock_errors", 0)),
                 "operations": {
@@ -1632,6 +1635,7 @@ class NotificationDispatcher:
         **kwargs: Any,
     ) -> Any:
         started = time.monotonic()
+        last_wait_mark = started
         limit = started + float(budget)
         if deadline is not None:
             limit = min(limit, float(deadline))
@@ -1658,14 +1662,16 @@ class NotificationDispatcher:
                 if not is_sqlite_lock_error(exc):
                     self._stat("non_lock_errors", op)
                     raise
+                now = time.monotonic()
                 self._stat("lock_busy", op)
-                self._stat("wait_ms", op, wait_ms=(time.monotonic() - started) * 1000.0)
-                if attempts >= max_attempts or time.monotonic() >= limit:
+                self._stat("wait_ms", op, wait_ms=max(0.0, (now - last_wait_mark) * 1000.0))
+                last_wait_mark = now
+                if attempts >= max_attempts or now >= limit:
                     self._stat("deferred", op)
-                    self._warn_lock(op, attempts, time.monotonic() - started, deferred=True)
+                    self._warn_lock(op, attempts, now - started, deferred=True)
                     raise SQLiteLockDeferred(op)
                 self._stat("lock_retries", op)
-                remaining = limit - time.monotonic()
+                remaining = limit - now
                 if remaining <= 0:
                     continue
                 sleep_for = min(
@@ -1725,6 +1731,8 @@ class NotificationDispatcher:
             ids.add(int(qid))
         for _channel, qid in self._deferred_claims:
             ids.add(int(qid))
+        for _channel, qid in self._pending_outcome_writes:
+            ids.add(int(qid))
         ids.update(int(qid) for qid in self._unconfirmed_ids)
         return ids
 
@@ -1747,21 +1755,72 @@ class NotificationDispatcher:
         except SQLiteLockDeferred:
             return None
 
-    def _fetch_row_state_sync(self, item_id: int) -> dict[str, Any] | None:
+    def _fetch_row_state_sync(
+        self, item_id: int, timeout: float = 0.25
+    ) -> dict[str, Any] | None:
+        with closing(connect(self.db_path, timeout=float(timeout))) as conn:
+            row = conn.execute(
+                "SELECT status, COALESCE(version, 1) AS version, claimed_at, "
+                "retry_count, next_retry_at FROM notify_queue WHERE id = ?",
+                (int(item_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def _state_is_confirmed(self, rec: dict[str, Any], state: Any) -> bool:
+        if not isinstance(state, dict):
+            return False
         try:
-            with closing(connect(self.db_path, timeout=0.25)) as conn:
-                row = conn.execute(
-                    "SELECT status, COALESCE(version, 1) AS version, claimed_at "
-                    "FROM notify_queue WHERE id = ?",
-                    (int(item_id),),
-                ).fetchone()
-            return dict(row) if row is not None else None
-        except Exception as exc:
-            if is_sqlite_lock_error(exc):
-                raise
-            return None
+            return (
+                str(state.get("status") or "") == "sent"
+                and int(state.get("version") or 1) == int(rec.get("expected_version") or 1)
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _state_matches_claim(self, rec: dict[str, Any], state: Any) -> bool:
+        if not isinstance(state, dict):
+            return False
+        try:
+            return (
+                str(state.get("status") or "") == "sending"
+                and int(state.get("version") or 1) == int(rec.get("expected_version") or 1)
+                and int(state.get("claimed_at") or 0) == int(rec.get("expected_claimed_at") or 0)
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _state_matches_target(
+        self,
+        state: Any,
+        expected_version: int,
+        target_status: str | None,
+        target_retry_count: int | None = None,
+        target_next_retry_at: int | None = None,
+    ) -> bool:
+        if not isinstance(state, dict) or not target_status:
+            return False
+        try:
+            if str(state.get("status") or "") != str(target_status):
+                return False
+            if int(state.get("version") or 1) != int(expected_version):
+                return False
+            if state.get("claimed_at") not in (None, 0, "0"):
+                return False
+            if str(target_status) == "pending":
+                if int(state.get("retry_count") or 0) != int(target_retry_count):
+                    return False
+                if state.get("next_retry_at") is None:
+                    return False
+                if int(state.get("next_retry_at")) != int(target_next_retry_at):
+                    return False
+            return True
+        except (TypeError, ValueError):
+            return False
 
     def _apply_confirmed_side_effects(self, rec: dict[str, Any]) -> None:
+        if rec.get("side_effects_applied"):
+            return
+        rec["side_effects_applied"] = True
         if self.heartbeat is None:
             return
         item = rec.get("item") or {}
@@ -1780,6 +1839,54 @@ class NotificationDispatcher:
         except Exception:
             logger.debug("更新最近商品送达时间失败", exc_info=True)
 
+    def _begin_confirmation(
+        self,
+        channel: str,
+        item: dict[str, Any],
+        *,
+        current: int,
+        note: str | None = None,
+        expected_version: int | None = None,
+        expected_claimed_at: int | None = None,
+    ) -> asyncio.Task[Any] | None:
+        key = (str(channel), int(item["id"]))
+        rec = self._pending_confirmations.get(key)
+        if rec is None:
+            version = (
+                int(expected_version)
+                if expected_version is not None
+                else (_safe_int(item.get("version")) or 1)
+            )
+            claimed = (
+                int(expected_claimed_at)
+                if expected_claimed_at is not None
+                else (_safe_int(item.get("claimed_at")) or 0)
+            )
+            rec = {
+                "channel": str(channel),
+                "item": dict(item),
+                "current": int(current),
+                "note": note,
+                "expected_version": version,
+                "expected_claimed_at": claimed,
+                "attempts": 0,
+                "started": time.monotonic(),
+            }
+            self._pending_confirmations[key] = rec
+            self._stat("pending_confirm", f"{channel}_register", delta=1)
+        elif note is not None and rec.get("note") is None:
+            rec["note"] = note
+        task = self._pending_confirm_tasks.get(key)
+        if task is not None and not task.done():
+            return task
+        if self._closing:
+            return None
+        task = asyncio.create_task(
+            self._confirm_pending_loop(key), name=f"sqlite-confirm-{key[0]}-{key[1]}"
+        )
+        self._pending_confirm_tasks[key] = task
+        return task
+
     def _register_pending_confirmation(
         self,
         channel: str,
@@ -1790,38 +1897,17 @@ class NotificationDispatcher:
         expected_version: int | None = None,
         expected_claimed_at: int | None = None,
     ) -> None:
-        key = (str(channel), int(item["id"]))
-        existing = self._pending_confirmations.get(key)
-        if existing is not None:
-            return
-        rec = {
-            "channel": str(channel),
-            "item": dict(item),
-            "current": int(current),
-            "note": note,
-            "expected_version": expected_version,
-            "expected_claimed_at": expected_claimed_at,
-            "attempts": 0,
-            "started": time.monotonic(),
-        }
-        self._pending_confirmations[key] = rec
-        self._stat("pending_confirm", f"{channel}_register", delta=1)
-        self._ensure_confirm_task(key)
-
-    def _ensure_confirm_task(self, key: tuple[str, int]) -> None:
-        if self._closing:
-            return
-        task = self._pending_confirm_tasks.get(key)
-        if task is not None and not task.done():
-            return
-        task = asyncio.create_task(
-            self._confirm_pending_loop(key), name=f"sqlite-confirm-{key[0]}-{key[1]}"
+        self._begin_confirmation(
+            channel, item, current=current, note=note,
+            expected_version=expected_version,
+            expected_claimed_at=expected_claimed_at,
         )
-        self._pending_confirm_tasks[key] = task
 
     async def _confirm_once_sync_callable(self, rec: dict[str, Any]) -> bool:
         key_id = int((rec.get("item") or {})["id"])
         channel = str(rec.get("channel") or "")
+        version = int(rec.get("expected_version") or 1)
+        claimed = int(rec.get("expected_claimed_at") or 0)
         if channel == "tg":
             item = rec["item"]
             return bool(
@@ -1830,8 +1916,8 @@ class NotificationDispatcher:
                     self.db_path,
                     key_id,
                     int(rec.get("current") or 0),
-                    expected_version=_safe_int(item.get("version")),
-                    expected_claimed_at=_safe_int(item.get("claimed_at")),
+                    expected_version=version,
+                    expected_claimed_at=claimed,
                     sent_unit_price=item.get("unit_price"),
                     timeout=_SQLITE_SHORT_TIMEOUT,
                 )
@@ -1842,19 +1928,34 @@ class NotificationDispatcher:
                 self.db_path,
                 key_id,
                 int(rec.get("current") or 0),
-                expected_version=int(rec.get("expected_version") or 1),
-                expected_claimed_at=int(rec.get("expected_claimed_at") or 0),
+                expected_version=version,
+                expected_claimed_at=claimed,
                 note=rec.get("note"),
                 timeout=_SQLITE_SHORT_TIMEOUT,
             )
         )
 
-    async def _confirm_pending_loop(self, key: tuple[str, int]) -> None:
+    def _finish_confirmation_success(
+        self, key: tuple[str, int], rec: dict[str, Any], op: str, *, reason: str
+    ) -> None:
+        self._pending_confirmations.pop(key, None)
+        self._stat("confirmed", op)
+        self._apply_confirmed_side_effects(rec)
+        logger.info(
+            "SQLite 受理确认完成（队列 #%s，延迟尝试 %d 次，方式=%s）",
+            key[1], int(rec.get("attempts") or 0), reason,
+        )
+
+    async def _confirm_pending_loop(self, key: tuple[str, int]) -> bool:
         delay = 0.10
-        op = f"{key[0]}_ack_pending"
+        op = f"{key[0]}_ack"
+        had_busy = False
+        last_mark = time.monotonic()
         try:
-            while not self._closing and key in self._pending_confirmations:
-                rec = self._pending_confirmations[key]
+            while not self._closing:
+                rec = self._pending_confirmations.get(key)
+                if rec is None:
+                    return False
                 if int(rec.get("attempts") or 0) >= 900:
                     self._pending_confirmations.pop(key, None)
                     self._unconfirmed_ids.add(int(key[1]))
@@ -1862,60 +1963,83 @@ class NotificationDispatcher:
                         "SQLite 受理确认长时间未恢复（队列 #%s，重试已达上限）；保留保护不重发，等待重启核对",
                         key[1],
                     )
-                    return
+                    return False
                 rec["attempts"] = int(rec.get("attempts") or 0) + 1
                 try:
                     ok = await self._confirm_once_sync_callable(rec)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    now = time.monotonic()
                     if is_sqlite_lock_error(exc):
+                        had_busy = True
                         self._stat("lock_busy", op)
-                        self._stat("wait_ms", op, wait_ms=(time.monotonic() - float(rec.get("started") or time.monotonic())) * 1000.0)
+                        self._stat("lock_retries", op)
+                        self._stat("wait_ms", op, wait_ms=max(0.0, (now - last_mark) * 1000.0))
+                        last_mark = now
                         if rec["attempts"] == 1 or rec["attempts"] % 5 == 0:
-                            self._warn_lock(op, rec["attempts"], time.monotonic() - float(rec.get("started") or time.monotonic()), deferred=True)
-                        await asyncio.sleep(delay)
-                        delay = min(delay * 1.4, 0.50)
-                        continue
-                    self._stat("non_lock_errors", op)
-                    logger.error(
-                        "SQLite 受理确认异常（队列 #%s，类型=%s；保留原领取状态不重发）",
-                        key[1], type(exc).__name__, exc_info=True,
-                    )
-                    return
+                            self._warn_lock(
+                                op, rec["attempts"], now - float(rec.get("started") or now),
+                                deferred=True,
+                            )
+                    else:
+                        self._stat("non_lock_errors", op)
+                        logger.error(
+                            "SQLite 受理确认异常（队列 #%s，类型=%s；保留隔离不重发）",
+                            key[1], type(exc).__name__, exc_info=True,
+                        )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 1.4, 0.50)
+                    continue
                 if ok:
-                    self._pending_confirmations.pop(key, None)
-                    self._stat("confirmed", op)
-                    self._apply_confirmed_side_effects(rec)
-                    logger.info(
-                        "SQLite 受理确认完成（队列 #%s，延迟尝试 %d 次）",
-                        key[1], rec["attempts"],
-                    )
-                    return
+                    if had_busy:
+                        self._stat("recovered", op)
+                    self._finish_confirmation_success(key, rec, op, reason="write")
+                    return True
                 state = None
                 try:
                     state = await self._sqlite_call(
-                        self._fetch_row_state_sync, key[1], timeout=0.08
+                        self._fetch_row_state_sync, key[1], timeout=_SQLITE_SHORT_TIMEOUT
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    now = time.monotonic()
                     if is_sqlite_lock_error(exc):
-                        await asyncio.sleep(delay)
-                        delay = min(delay * 1.4, 0.50)
-                        continue
-                    state = None
-                if state is not None and str(state.get("status") or "") == "sent":
-                    self._pending_confirmations.pop(key, None)
-                    self._stat("confirmed", op)
-                    self._apply_confirmed_side_effects(rec)
-                    return
-                # Claim/version changed or row cancelled: never resend, stop confirm.
+                        had_busy = True
+                        self._stat("lock_busy", op)
+                        self._stat("lock_retries", op)
+                        self._stat("wait_ms", op, wait_ms=max(0.0, (now - last_mark) * 1000.0))
+                        last_mark = now
+                        if rec["attempts"] == 1 or rec["attempts"] % 5 == 0:
+                            self._warn_lock(
+                                op, rec["attempts"], now - float(rec.get("started") or now),
+                                deferred=True,
+                            )
+                    else:
+                        self._stat("non_lock_errors", op)
+                        logger.error(
+                            "SQLite 受理确认重读异常（队列 #%s，类型=%s；保留隔离不重发）",
+                            key[1], type(exc).__name__, exc_info=True,
+                        )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 1.4, 0.50)
+                    continue
+                if self._state_is_confirmed(rec, state):
+                    if had_busy:
+                        self._stat("recovered", op)
+                    self._finish_confirmation_success(key, rec, op, reason="reread_sent")
+                    return True
+                if self._state_matches_claim(rec, state):
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 1.4, 0.50)
+                    continue
                 self._pending_confirmations.pop(key, None)
                 logger.warning(
                     "SQLite 受理确认条件已变更（队列 #%s，未重发消息）", key[1]
                 )
-                return
+                return False
+            return False
         except asyncio.CancelledError:
             raise
         finally:
@@ -1923,25 +2047,31 @@ class NotificationDispatcher:
             if self._pending_confirm_tasks.get(key) is cur:
                 self._pending_confirm_tasks.pop(key, None)
 
-    async def _confirm_tg_ack(self, item: dict[str, Any], current: int) -> Any:
-        item_id = int(item["id"])
-        try:
-            ok = await self._sqlite_retry(
-                "tg_ack",
-                mark_notification_sent,
-                self.db_path,
-                item_id,
-                int(current),
-                expected_version=_safe_int(item.get("version")),
-                expected_claimed_at=_safe_int(item.get("claimed_at")),
-                sent_unit_price=item.get("unit_price"),
-                timeout=_SQLITE_SHORT_TIMEOUT,
-                budget=_SQLITE_CONFIRM_BUDGET,
-            )
-            return bool(ok)
-        except SQLiteLockDeferred:
-            self._register_pending_confirmation("tg", item, current=current)
+    async def _await_confirmation(
+        self, task: asyncio.Task[Any] | None, *, budget: float = _SQLITE_CONFIRM_BUDGET
+    ) -> Any:
+        if task is None:
             return "deferred"
+        try:
+            result = await asyncio.wait_for(asyncio.shield(task), timeout=float(budget))
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            return "deferred"
+        except Exception as exc:
+            logger.warning("SQLite 受理确认任务异常（类型=%s）", type(exc).__name__)
+            return False
+        return True if result is True else False
+
+    async def _confirm_tg_ack(
+        self, item: dict[str, Any], current: int, *, existing_task: Any = None
+    ) -> Any:
+        task = (
+            existing_task
+            if existing_task is not None
+            else self._begin_confirmation("tg", item, current=current)
+        )
+        return await self._await_confirmation(task)
 
     async def _confirm_wecom_ack(
         self,
@@ -1951,29 +2081,308 @@ class NotificationDispatcher:
         expected_version: int,
         expected_claimed_at: int,
         note: str | None = None,
+        existing_task: Any = None,
     ) -> Any:
-        item_id = int(item["id"])
-        try:
-            ok = await self._sqlite_retry(
-                "wecom_ack",
-                mark_wecom_notification_sent,
-                self.db_path,
-                item_id,
-                int(current),
-                expected_version=int(expected_version),
-                expected_claimed_at=int(expected_claimed_at),
-                note=note,
-                timeout=_SQLITE_SHORT_TIMEOUT,
-                budget=_SQLITE_CONFIRM_BUDGET,
-            )
-            return bool(ok)
-        except SQLiteLockDeferred:
-            self._register_pending_confirmation(
+        task = (
+            existing_task
+            if existing_task is not None
+            else self._begin_confirmation(
                 "wecom", item, current=current, note=note,
-                expected_version=int(expected_version),
-                expected_claimed_at=int(expected_claimed_at),
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+            )
+        )
+        return await self._await_confirmation(task)
+
+    def _ensure_pending_outcome_task(self, key: tuple[str, int]) -> None:
+        if self._closing:
+            return
+        task = self._pending_outcome_tasks.get(key)
+        if task is not None and not task.done():
+            return
+        task = asyncio.create_task(
+            self._pending_outcome_loop(key), name=f"sqlite-outcome-{key[0]}-{key[1]}"
+        )
+        self._pending_outcome_tasks[key] = task
+
+    def _register_pending_outcome(
+        self,
+        channel: str,
+        item: dict[str, Any],
+        *,
+        op: str,
+        fn: Any,
+        call_args: tuple[Any, ...],
+        call_kwargs: dict[str, Any],
+        expected_version: int,
+        expected_claimed_at: int,
+        target_status: str | None,
+        target_retry_count: int | None = None,
+        target_next_retry_at: int | None = None,
+    ) -> None:
+        key = (str(channel), int(item["id"]))
+        if key not in self._pending_outcome_writes:
+            self._pending_outcome_writes[key] = {
+                "channel": str(channel),
+                "item": dict(item),
+                "op": str(op),
+                "fn": fn,
+                "call_args": tuple(call_args),
+                "call_kwargs": dict(call_kwargs),
+                "expected_version": int(expected_version),
+                "expected_claimed_at": int(expected_claimed_at),
+                "target_status": target_status,
+                "target_retry_count": target_retry_count,
+                "target_next_retry_at": target_next_retry_at,
+                "attempts": 0,
+                "started": time.monotonic(),
+            }
+        self._ensure_pending_outcome_task(key)
+
+    def _finish_outcome_success(
+        self, key: tuple[str, int], rec: dict[str, Any], op: str, had_busy: bool
+    ) -> None:
+        self._pending_outcome_writes.pop(key, None)
+        if had_busy:
+            self._stat("recovered", op)
+        logger.info(
+            "SQLite 锁忙后已补写结果（操作=%s，队列 #%s，尝试 %d 次）",
+            op, key[1], int(rec.get("attempts") or 0),
+        )
+
+    async def _pending_outcome_loop(self, key: tuple[str, int]) -> bool:
+        delay = 0.10
+        had_busy = False
+        last_mark = time.monotonic()
+        try:
+            while not self._closing:
+                rec = self._pending_outcome_writes.get(key)
+                if rec is None:
+                    return False
+                op = str(rec.get("op") or f"{key[0]}_outcome")
+                if int(rec.get("attempts") or 0) >= 900:
+                    self._pending_outcome_writes.pop(key, None)
+                    self._unconfirmed_ids.add(int(key[1]))
+                    logger.error(
+                        "SQLite 结果补写长时间未恢复（操作=%s，队列 #%s）；保留保护等待重启核对",
+                        op, key[1],
+                    )
+                    return False
+                rec["attempts"] = int(rec.get("attempts") or 0) + 1
+                try:
+                    ok = await self._sqlite_call(
+                        rec["fn"], *rec["call_args"],
+                        timeout=_SQLITE_SHORT_TIMEOUT, **rec["call_kwargs"],
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    now = time.monotonic()
+                    if is_sqlite_lock_error(exc):
+                        had_busy = True
+                        self._stat("lock_busy", op)
+                        self._stat("lock_retries", op)
+                        self._stat("wait_ms", op, wait_ms=max(0.0, (now - last_mark) * 1000.0))
+                        last_mark = now
+                        if rec["attempts"] == 1 or rec["attempts"] % 5 == 0:
+                            self._warn_lock(
+                                op, rec["attempts"], now - float(rec.get("started") or now),
+                                deferred=True,
+                            )
+                    else:
+                        self._stat("non_lock_errors", op)
+                        logger.error(
+                            "SQLite 结果补写异常（操作=%s，队列 #%s，类型=%s）；保留隔离，先重读再补写",
+                            op, key[1], type(exc).__name__, exc_info=True,
+                        )
+                        state = None
+                        try:
+                            state = await self._sqlite_call(
+                                self._fetch_row_state_sync, key[1],
+                                timeout=_SQLITE_SHORT_TIMEOUT,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            state = None
+                        if self._state_matches_target(
+                            state, int(rec.get("expected_version") or 1),
+                            rec.get("target_status"), rec.get("target_retry_count"),
+                            rec.get("target_next_retry_at"),
+                        ):
+                            self._finish_outcome_success(key, rec, op, had_busy)
+                            return True
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 1.4, 0.50)
+                    continue
+                if ok:
+                    self._finish_outcome_success(key, rec, op, had_busy)
+                    return True
+                state = None
+                try:
+                    state = await self._sqlite_call(
+                        self._fetch_row_state_sync, key[1], timeout=_SQLITE_SHORT_TIMEOUT
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    now = time.monotonic()
+                    if is_sqlite_lock_error(exc):
+                        had_busy = True
+                        self._stat("lock_busy", op)
+                        self._stat("lock_retries", op)
+                        self._stat("wait_ms", op, wait_ms=max(0.0, (now - last_mark) * 1000.0))
+                        last_mark = now
+                        if rec["attempts"] == 1 or rec["attempts"] % 5 == 0:
+                            self._warn_lock(
+                                op, rec["attempts"], now - float(rec.get("started") or now),
+                                deferred=True,
+                            )
+                    else:
+                        self._stat("non_lock_errors", op)
+                        logger.error(
+                            "SQLite 结果补写重读异常（操作=%s，队列 #%s，类型=%s）；保留隔离",
+                            op, key[1], type(exc).__name__, exc_info=True,
+                        )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 1.4, 0.50)
+                    continue
+                if self._state_matches_target(
+                    state, int(rec.get("expected_version") or 1),
+                    rec.get("target_status"), rec.get("target_retry_count"),
+                    rec.get("target_next_retry_at"),
+                ):
+                    self._finish_outcome_success(key, rec, op, had_busy)
+                    return True
+                self._pending_outcome_writes.pop(key, None)
+                logger.warning(
+                    "SQLite 结果写回条件已变更（操作=%s，队列 #%s），未覆盖新状态",
+                    op, key[1],
+                )
+                return False
+            return False
+        except asyncio.CancelledError:
+            raise
+        finally:
+            cur = asyncio.current_task()
+            if self._pending_outcome_tasks.get(key) is cur:
+                self._pending_outcome_tasks.pop(key, None)
+
+    async def _commit_outcome(
+        self,
+        channel: str,
+        item: dict[str, Any],
+        *,
+        op: str,
+        fn: Any,
+        call_args: tuple[Any, ...] = (),
+        call_kwargs: dict[str, Any] | None = None,
+        expected_version: int,
+        expected_claimed_at: int,
+        target_status: str | None,
+        target_retry_count: int | None = None,
+        target_next_retry_at: int | None = None,
+    ) -> Any:
+        kwargs = dict(call_kwargs or {})
+        try:
+            res = await self._sqlite_retry(
+                op, fn, *call_args,
+                timeout=_SQLITE_SHORT_TIMEOUT,
+                budget=_SQLITE_MAINTENANCE_BUDGET,
+                **kwargs,
+            )
+        except asyncio.CancelledError:
+            raise
+        except SQLiteLockDeferred:
+            self._register_pending_outcome(
+                channel, item, op=op, fn=fn, call_args=call_args,
+                call_kwargs=kwargs, expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                target_status=target_status,
+                target_retry_count=target_retry_count,
+                target_next_retry_at=target_next_retry_at,
             )
             return "deferred"
+        except Exception as exc:
+            if not is_sqlite_lock_error(exc):
+                logger.error(
+                    "SQLite 结果写回异常（操作=%s，队列 #%s，类型=%s）；保留隔离并仅后台补写数据库",
+                    op, int(item["id"]), type(exc).__name__, exc_info=True,
+                )
+                state = None
+                try:
+                    state = await self._sqlite_call(
+                        self._fetch_row_state_sync, int(item["id"]),
+                        timeout=_SQLITE_SHORT_TIMEOUT,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    state = None
+                if self._state_matches_target(
+                    state, expected_version, target_status,
+                    target_retry_count, target_next_retry_at,
+                ):
+                    return True
+                self._register_pending_outcome(
+                    channel, item, op=op, fn=fn, call_args=call_args,
+                    call_kwargs=kwargs, expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    target_status=target_status,
+                    target_retry_count=target_retry_count,
+                    target_next_retry_at=target_next_retry_at,
+                )
+                return "deferred"
+            self._register_pending_outcome(
+                channel, item, op=op, fn=fn, call_args=call_args,
+                call_kwargs=kwargs, expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                target_status=target_status,
+                target_retry_count=target_retry_count,
+                target_next_retry_at=target_next_retry_at,
+            )
+            return "deferred"
+        if res:
+            return True
+        state = None
+        try:
+            state = await self._sqlite_call(
+                self._fetch_row_state_sync, int(item["id"]),
+                timeout=_SQLITE_SHORT_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if is_sqlite_lock_error(exc):
+                self._register_pending_outcome(
+                    channel, item, op=op, fn=fn, call_args=call_args,
+                    call_kwargs=kwargs, expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    target_status=target_status,
+                    target_retry_count=target_retry_count,
+                    target_next_retry_at=target_next_retry_at,
+                )
+                return "deferred"
+            self._stat("non_lock_errors", op)
+            logger.error(
+                "SQLite 结果写回重读异常（操作=%s，队列 #%s，类型=%s）；保留隔离并仅后台补写数据库",
+                op, int(item["id"]), type(exc).__name__, exc_info=True,
+            )
+            self._register_pending_outcome(
+                channel, item, op=op, fn=fn, call_args=call_args,
+                call_kwargs=kwargs, expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                target_status=target_status,
+                target_retry_count=target_retry_count,
+                target_next_retry_at=target_next_retry_at,
+            )
+            return "deferred"
+        if self._state_matches_target(
+            state, expected_version, target_status,
+            target_retry_count, target_next_retry_at,
+        ):
+            return True
+        return False
 
     def _ensure_deferred_claim_task(self, key: tuple[str, int]) -> None:
         if self._closing:
@@ -2129,8 +2538,19 @@ class NotificationDispatcher:
             return "deferred"
 
     async def aclose(self) -> None:
-        """Best-effort flush of pending accepted confirmations and deferred releases."""
+        """Bounded shutdown: cancel background retries, then best-effort flush memory results."""
         self._closing = True
+        tasks = (
+            list(self._pending_confirm_tasks.values())
+            + list(self._deferred_claim_tasks.values())
+            + list(self._pending_outcome_tasks.values())
+        )
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         for key, rec in list(self._pending_confirmations.items()):
             try:
                 ok = await asyncio.wait_for(
@@ -2138,29 +2558,88 @@ class NotificationDispatcher:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                if not is_sqlite_lock_error(exc):
+                    self._stat("non_lock_errors", "shutdown_ack")
+                    logger.error(
+                        "关闭时受理确认异常（队列 #%s，类型=%s）；保留隔离不重发",
+                        key[1], type(exc).__name__,
+                    )
                 ok = False
             if ok:
                 self._pending_confirmations.pop(key, None)
                 self._stat("confirmed", "shutdown_ack")
                 self._apply_confirmed_side_effects(rec)
-            else:
+                continue
+            state = None
+            try:
+                state = await self._sqlite_call(
+                    self._fetch_row_state_sync, key[1], timeout=_SQLITE_SHORT_TIMEOUT
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not is_sqlite_lock_error(exc):
+                    self._stat("non_lock_errors", "shutdown_ack")
+                    logger.error(
+                        "关闭时受理确认重读异常（队列 #%s，类型=%s）；保留隔离不重发",
+                        key[1], type(exc).__name__,
+                    )
                 state = None
-                try:
-                    state = await self._sqlite_call(
-                        self._fetch_row_state_sync, key[1], timeout=0.08
+            if self._state_is_confirmed(rec, state):
+                self._pending_confirmations.pop(key, None)
+                self._stat("confirmed", "shutdown_ack")
+                self._apply_confirmed_side_effects(rec)
+            else:
+                logger.warning(
+                    "关闭时仍有未确认受理行（队列 #%s）；保留 sending 状态避免本进程重发",
+                    key[1],
+                )
+
+        for key, rec in list(self._pending_outcome_writes.items()):
+            op = str(rec.get("op") or "outcome")
+            try:
+                ok = await asyncio.wait_for(
+                    self._sqlite_call(
+                        rec["fn"], *rec["call_args"],
+                        timeout=_SQLITE_SHORT_TIMEOUT, **rec["call_kwargs"],
+                    ),
+                    timeout=0.5,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not is_sqlite_lock_error(exc):
+                    self._stat("non_lock_errors", op)
+                    logger.error(
+                        "关闭时结果补写异常（操作=%s，队列 #%s，类型=%s）；保留隔离",
+                        op, key[1], type(exc).__name__,
                     )
-                except Exception:
-                    state = None
-                if state is not None and str(state.get("status") or "") == "sent":
-                    self._pending_confirmations.pop(key, None)
-                    self._stat("confirmed", "shutdown_ack")
-                    self._apply_confirmed_side_effects(rec)
-                else:
-                    logger.warning(
-                        "关闭时仍有未确认受理行（队列 #%s）；保留 sending 状态避免本进程重发",
-                        key[1],
-                    )
+                ok = False
+            if ok:
+                self._pending_outcome_writes.pop(key, None)
+                self._stat("recovered", op)
+                continue
+            state = None
+            try:
+                state = await self._sqlite_call(
+                    self._fetch_row_state_sync, key[1], timeout=_SQLITE_SHORT_TIMEOUT
+                )
+            except Exception:
+                state = None
+            if self._state_matches_target(
+                state, int(rec.get("expected_version") or 1),
+                rec.get("target_status"), rec.get("target_retry_count"),
+                rec.get("target_next_retry_at"),
+            ):
+                self._pending_outcome_writes.pop(key, None)
+                self._stat("recovered", op)
+            else:
+                logger.warning(
+                    "关闭时仍有未落库结果（操作=%s，队列 #%s）；保留原行等待恢复",
+                    op, key[1],
+                )
+
         for key, rec in list(self._deferred_claims.items()):
             item = rec["item"]
             next_retry = int(self._cover_wall_now()) + 1
@@ -2175,7 +2654,7 @@ class NotificationDispatcher:
                         last_error=str(rec.get("reason") or "sqlite_busy"),
                         expected_version=int(rec.get("expected_version") or 1),
                         expected_claimed_at=int(rec.get("expected_claimed_at") or 0),
-                        timeout=0.08,
+                        timeout=_SQLITE_SHORT_TIMEOUT,
                     )
                 else:
                     ok = await self._sqlite_call(
@@ -2187,25 +2666,19 @@ class NotificationDispatcher:
                         expected_version=int(rec.get("expected_version") or 1),
                         expected_claimed_at=int(rec.get("expected_claimed_at") or 0),
                         last_error=str(rec.get("reason") or "wecom_state_busy"),
-                        timeout=0.08,
+                        timeout=_SQLITE_SHORT_TIMEOUT,
                     )
                 if ok:
                     self._deferred_claims.pop(key, None)
             except Exception:
                 pass
-        tasks = list(self._pending_confirm_tasks.values()) + list(self._deferred_claim_tasks.values())
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
         try:
             await asyncio.wait_for(self._sqlite_call(lambda: None), timeout=0.5)
         except Exception:
             pass
-        pending_tasks = self._pending_confirm_tasks
-        pending_tasks.clear()
+        self._pending_confirm_tasks.clear()
         self._deferred_claim_tasks.clear()
+        self._pending_outcome_tasks.clear()
 
     async def _process_tg_due(self, current: int) -> list[str]:
         actions: list[str] = []
@@ -2378,9 +2851,31 @@ class NotificationDispatcher:
                         markup = parsed
                 except (TypeError, ValueError):
                     markup = None
+            accepted_card_task = None
             try:
                 if self.card_delivery is not None and item.get("card_id"):
-                    raw_delivery = await self.card_delivery.deliver(item)
+                    deliver_fn = self.card_delivery.deliver
+                    supports_hook = False
+                    try:
+                        sig = inspect.signature(deliver_fn)
+                        supports_hook = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "on_accepted"
+                            for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        supports_hook = False
+                    accept_task_holder: dict[str, Any] = {}
+
+                    def _accept_hook() -> None:
+                        accept_task_holder["task"] = self._begin_confirmation(
+                            "tg", item, current=current
+                        )
+
+                    if supports_hook:
+                        raw_delivery = await deliver_fn(item, on_accepted=_accept_hook)
+                    else:
+                        raw_delivery = await deliver_fn(item)
+                    accepted_card_task = accept_task_holder.get("task")
                     delivery = _delivery_dict(raw_delivery)
                 elif callable(getattr(self.sender, "send_message_result", None)):
                     raw_delivery = await self.sender.send_message_result(
@@ -2406,22 +2901,14 @@ class NotificationDispatcher:
                 logger.warning("通知发送异常（队列 #%s）：%s", item_id, type(exc).__name__)
                 delivery = {"ok": False, "status": "transient", "description": type(exc).__name__}
             if delivery["ok"]:
-                confirmed = await self._confirm_tg_ack(item, current)
+                confirmed = await self._confirm_tg_ack(
+                    item, current, existing_task=accepted_card_task
+                )
                 if confirmed is True:
-                    if self.heartbeat is not None and not is_broadcast_queue_item(item):
-                        try:
-                            if kind == "steal_alert":
-                                # Radar alert success only notes notify success, never
-                                # advances last_product_delivered_ts.
-                                self.heartbeat.note_notify_success(current)
-                            else:
-                                self.heartbeat.note_product_delivered(current)
-                        except Exception:  # pragma: no cover - defensive
-                            logger.debug("更新最近商品送达时间失败", exc_info=True)
                     actions.append(f"sent:{item_id}")
                 elif confirmed == "deferred":
                     logger.warning(
-                        "通知已受理但 sent 确认遇 SQLite 锁忙（队列 #%s），仅保留后台确认不重发",
+                        "通知已受理但 sent 确认仍待数据库补写（队列 #%s），仅后台确认不重发",
                         item_id,
                     )
                     actions.append(f"ack_pending:{item_id}")
@@ -2439,47 +2926,136 @@ class NotificationDispatcher:
                 if delivery.get("status_code"):
                     reason += f"http_{delivery.get('status_code')};"
                 reason += desc or status
-                await self._maintenance_db("tg_mark_failed", mark_notification_failed, self.db_path, item_id, final_status, reason[:1000])
-                if status == "migrated" and is_broadcast_queue_item(item):
-                    await self._notify_owner_migration(item, delivery)
-                actions.append(f"{final_status}:{item_id}")
-                logger.warning("通知发送永久失败（队列 #%s，%s）：%s", item_id, final_status, desc[:120])
+                res = await self._commit_outcome(
+                    "tg", item,
+                    op="tg_terminal",
+                    fn=mark_notification_failed,
+                    call_args=(self.db_path, item_id, final_status, reason[:1000]),
+                    call_kwargs={
+                        "expected_version": expected_version,
+                        "expected_claimed_at": expected_claimed_at,
+                    },
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    target_status=final_status,
+                )
+                if res is True:
+                    if status == "migrated" and is_broadcast_queue_item(item):
+                        await self._notify_owner_migration(item, delivery)
+                    actions.append(f"{final_status}:{item_id}")
+                    logger.warning("通知发送永久失败（队列 #%s，%s）：%s", item_id, final_status, desc[:120])
+                else:
+                    actions.append(f"unconfirmed:{item_id}")
+                    logger.warning(
+                        "通知永久结果待后台补写或领取条件已变更（队列 #%s，状态=%s，结果=%s）",
+                        item_id, final_status, res,
+                    )
                 continue
             if status == "rate_limited":
                 retry_after = max(1, int(_safe_int(delivery.get("retry_after")) or 60))
                 next_retry = current + retry_after
                 reason = f"rate_limited:{retry_after}s;{desc}"[:1000]
                 if next_retry >= int(item["expires_at"]):
-                    await self._maintenance_db("tg_mark_expired", mark_notification_expired, self.db_path, item_id, reason)
-                    actions.append(f"expired:{item_id}")
+                    res = await self._commit_outcome(
+                        "tg", item,
+                        op="tg_terminal",
+                        fn=mark_notification_expired,
+                        call_args=(self.db_path, item_id, reason),
+                        call_kwargs={
+                            "expected_version": expected_version,
+                            "expected_claimed_at": expected_claimed_at,
+                        },
+                        expected_version=expected_version,
+                        expected_claimed_at=expected_claimed_at,
+                        target_status="expired",
+                    )
+                    actions.append(f"expired:{item_id}" if res is True else f"unconfirmed:{item_id}")
                     logger.warning(
-                        "Telegram 限流等待（%ds）超过队列 #%s 有效期，已终止", retry_after, item_id
+                        "Telegram 限流等待（%ds）超过队列 #%s 有效期，%s",
+                        retry_after, item_id, "已终止" if res is True else "终止结果待补写/已失权",
                     )
                     continue
-                await self._maintenance_db("tg_mark_retry", mark_notification_retry, 
-                    self.db_path, item_id, int(item["retry_count"] or 0) + 1, next_retry,
-                    last_error=reason,
+                new_retry_count = int(item["retry_count"] or 0) + 1
+                res = await self._commit_outcome(
+                    "tg", item,
+                    op="tg_retry",
+                    fn=mark_notification_retry,
+                    call_args=(self.db_path, item_id, new_retry_count, next_retry),
+                    call_kwargs={
+                        "last_error": reason,
+                        "expected_version": expected_version,
+                        "expected_claimed_at": expected_claimed_at,
+                    },
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    target_status="pending",
+                    target_retry_count=new_retry_count,
+                    target_next_retry_at=next_retry,
                 )
-                actions.append(f"retry:{item_id}:{retry_after}")
-                logger.warning(
-                    "Telegram 限流（队列 #%s），严格遵守 Retry-After=%ds，最早 %d 后重试",
-                    item_id, retry_after, next_retry,
-                )
+                if res is True:
+                    actions.append(f"retry:{item_id}:{retry_after}")
+                    logger.warning(
+                        "Telegram 限流（队列 #%s），严格遵守 Retry-After=%ds，最早 %d 后重试",
+                        item_id, retry_after, next_retry,
+                    )
+                else:
+                    actions.append(f"unconfirmed:{item_id}")
+                    logger.warning(
+                        "Telegram 限流结果待后台补写或领取条件已变更（队列 #%s，等待 %ds，结果=%s）",
+                        item_id, retry_after, res,
+                    )
                 continue
             retry_count = int(item["retry_count"] or 0) + 1
             delay = self._delay_for(retry_count)
             reason = f"{status}:{desc}"[:1000]
             if current + delay >= int(item["expires_at"]):
-                await self._maintenance_db("tg_mark_expired", mark_notification_expired, self.db_path, item_id, reason)
-                actions.append(f"expired:{item_id}")
-                logger.warning("通知发送失败且重试将过期（队列 #%s），已标记过期丢弃", item_id)
+                res = await self._commit_outcome(
+                    "tg", item,
+                    op="tg_terminal",
+                    fn=mark_notification_expired,
+                    call_args=(self.db_path, item_id, reason),
+                    call_kwargs={
+                        "expected_version": expected_version,
+                        "expected_claimed_at": expected_claimed_at,
+                    },
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    target_status="expired",
+                )
+                actions.append(f"expired:{item_id}" if res is True else f"unconfirmed:{item_id}")
+                logger.warning(
+                    "通知发送失败且重试将过期（队列 #%s），%s",
+                    item_id, "已标记过期丢弃" if res is True else "过期结果待补写/已失权",
+                )
                 continue
-            await self._maintenance_db("tg_mark_retry", mark_notification_retry, self.db_path, item_id, retry_count, current + delay, last_error=reason)
-            actions.append(f"retry:{item_id}:{delay}")
-            logger.warning(
-                "通知发送失败（队列 #%s，第 %d 次），%d 秒后重试（过期即丢弃）",
-                item_id, retry_count, delay,
+            res = await self._commit_outcome(
+                "tg", item,
+                op="tg_retry",
+                fn=mark_notification_retry,
+                call_args=(self.db_path, item_id, retry_count, current + delay),
+                call_kwargs={
+                    "last_error": reason,
+                    "expected_version": expected_version,
+                    "expected_claimed_at": expected_claimed_at,
+                },
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                target_status="pending",
+                target_retry_count=retry_count,
+                target_next_retry_at=current + delay,
             )
+            if res is True:
+                actions.append(f"retry:{item_id}:{delay}")
+                logger.warning(
+                    "通知发送失败（队列 #%s，第 %d 次），%d 秒后重试（过期即丢弃）",
+                    item_id, retry_count, delay,
+                )
+            else:
+                actions.append(f"unconfirmed:{item_id}")
+                logger.warning(
+                    "通知失败重试结果待后台补写或领取条件已变更（队列 #%s，第 %d 次，结果=%s）",
+                    item_id, retry_count, res,
+                )
         return actions
 
     # ------------------------------------------------------------------
@@ -3710,14 +4286,20 @@ class NotificationDispatcher:
             kind = str(item.get("kind") or "").strip().lower()
 
             async def _strict_terminal(status: str, reason: str) -> bool:
-                return bool(await self._maintenance_db(
-                    "wecom_terminal",
-                    mark_wecom_notification_terminal,
-                    self.db_path, item_id, status, reason,
+                res = await self._commit_outcome(
+                    "wecom", item,
+                    op="wecom_terminal",
+                    fn=mark_wecom_notification_terminal,
+                    call_args=(self.db_path, item_id, status, reason),
+                    call_kwargs={
+                        "expected_version": expected_version,
+                        "expected_claimed_at": expected_claimed_at,
+                    },
                     expected_version=expected_version,
                     expected_claimed_at=expected_claimed_at,
-                    default=False,
-                ))
+                    target_status=status,
+                )
+                return res is True
 
             if not is_wecom_queue_item(item):
                 await _strict_terminal("cancelled", "wecom_unknown_kind")
@@ -4003,16 +4585,22 @@ class NotificationDispatcher:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                await _strict_terminal("failed_permanent", "wecom_transport_failed")
-                actions.append(f"wecom_failed:{item_id}")
-                logger.warning("WeCom 发送异常（队列 #%s，原因=wecom_transport_failed）", item_id)
+                confirmed = await _strict_terminal("failed_permanent", "wecom_transport_failed")
+                actions.append(f"wecom_failed:{item_id}" if confirmed else f"wecom_unconfirmed:{item_id}")
+                logger.warning(
+                    "WeCom 发送异常（队列 #%s，原因=wecom_transport_failed，落库=%s）",
+                    item_id, confirmed,
+                )
                 continue
             if not isinstance(result, dict) or result.get("category") not in {
                 "ok", "permanent", "retry", "rate_limit", "ambiguous", "cancelled"
             }:
-                await _strict_terminal("failed_permanent", "wecom_invalid_response")
-                actions.append(f"wecom_failed:{item_id}")
-                logger.warning("WeCom 返回格式异常（队列 #%s，原因=wecom_invalid_response）", item_id)
+                confirmed = await _strict_terminal("failed_permanent", "wecom_invalid_response")
+                actions.append(f"wecom_failed:{item_id}" if confirmed else f"wecom_unconfirmed:{item_id}")
+                logger.warning(
+                    "WeCom 返回格式异常（队列 #%s，原因=wecom_invalid_response，落库=%s）",
+                    item_id, confirmed,
+                )
                 continue
             category = str(result.get("category") or "")
             reason = self._safe_wecom_reason(result.get("reason"), "wecom_unknown")
@@ -4027,11 +4615,6 @@ class NotificationDispatcher:
                     note=note,
                 )
                 if confirmed is True:
-                    if kind == WECOM_STEAL_KIND and self.heartbeat is not None:
-                        try:
-                            self.heartbeat.note_notify_success(current)
-                        except Exception:
-                            pass
                     actions.append(f"wecom_sent:{item_id}")
                     logger.info(
                         "WeCom 队列 #%s 已被接口受理（accepted=%d total=%d）",
@@ -4039,7 +4622,7 @@ class NotificationDispatcher:
                     )
                 elif confirmed == "deferred":
                     logger.warning(
-                        "WeCom 已受理但 sent 确认遇 SQLite 锁忙（队列 #%s），仅后台确认不重发",
+                        "WeCom 已受理但 sent 确认仍待数据库补写（队列 #%s），仅后台确认不重发",
                         item_id,
                     )
                     actions.append(f"wecom_ack_pending:{item_id}")
@@ -4066,18 +4649,24 @@ class NotificationDispatcher:
                 continue
             if category == "permanent":
                 final_reason = reason if reason != "wecom_unknown" else "wecom_permanent"
-                await _strict_terminal("failed_permanent", final_reason)
-                actions.append(f"wecom_failed:{item_id}")
-                logger.warning("WeCom 永久失败（队列 #%s，原因=%s）", item_id, final_reason)
+                confirmed = await _strict_terminal("failed_permanent", final_reason)
+                actions.append(f"wecom_failed:{item_id}" if confirmed else f"wecom_unconfirmed:{item_id}")
+                logger.warning(
+                    "WeCom 永久失败（队列 #%s，原因=%s，落库=%s）",
+                    item_id, final_reason, confirmed,
+                )
                 continue
             # retry / rate_limit / ambiguous (never immediately resend; same payload/type).
             retry_count_before = int(item.get("retry_count") or 0)
             unknown_code = _safe_int(result.get("unknown_code"))
             if unknown_code is not None and retry_count_before >= WECOM_MAX_UNKNOWN_RETRIES:
                 final_reason = f"wecom_code:{unknown_code}"
-                await _strict_terminal("failed_permanent", final_reason)
-                actions.append(f"wecom_failed:{item_id}")
-                logger.warning("WeCom 未知码重试耗尽（队列 #%s，原因=%s）", item_id, final_reason)
+                confirmed = await _strict_terminal("failed_permanent", final_reason)
+                actions.append(f"wecom_failed:{item_id}" if confirmed else f"wecom_unconfirmed:{item_id}")
+                logger.warning(
+                    "WeCom 未知码重试耗尽（队列 #%s，原因=%s，落库=%s）",
+                    item_id, final_reason, confirmed,
+                )
                 continue
             new_retry = retry_count_before + 1
             delay = self._wecom_delay_for(new_retry)
@@ -4087,20 +4676,30 @@ class NotificationDispatcher:
                     delay = max(delay, int(retry_after))
             next_retry = current + delay
             if next_retry >= int(item["expires_at"]):
-                await _strict_terminal("expired", reason)
-                actions.append(f"wecom_expired:{item_id}")
-                logger.warning("WeCom 重试超过有效期（队列 #%s，原因=%s），已终止", item_id, reason)
+                confirmed = await _strict_terminal("expired", reason)
+                actions.append(f"wecom_expired:{item_id}" if confirmed else f"wecom_unconfirmed:{item_id}")
+                logger.warning(
+                    "WeCom 重试超过有效期（队列 #%s，原因=%s），落库=%s",
+                    item_id, reason, confirmed,
+                )
                 continue
-            updated = await self._maintenance_db(
-                "wecom_retry",
-                mark_wecom_notification_retry,
-                self.db_path, item_id, new_retry, next_retry,
+            updated = await self._commit_outcome(
+                "wecom", item,
+                op="wecom_retry",
+                fn=mark_wecom_notification_retry,
+                call_args=(self.db_path, item_id, new_retry, next_retry),
+                call_kwargs={
+                    "expected_version": expected_version,
+                    "expected_claimed_at": expected_claimed_at,
+                    "last_error": reason,
+                },
                 expected_version=expected_version,
                 expected_claimed_at=expected_claimed_at,
-                last_error=reason,
-                default=False,
+                target_status="pending",
+                target_retry_count=new_retry,
+                target_next_retry_at=next_retry,
             )
-            if updated:
+            if updated is True:
                 actions.append(f"wecom_retry:{item_id}:{delay}")
                 logger.warning(
                     "WeCom 发送未成功（队列 #%s，第 %d 次，原因=%s），%d 秒后按原卡片重试",
@@ -4108,6 +4707,10 @@ class NotificationDispatcher:
                 )
             else:
                 actions.append(f"wecom_unconfirmed:{item_id}")
+                logger.warning(
+                    "WeCom 重试结果待后台补写或领取条件已变更（队列 #%s，第 %d 次，原因=%s，结果=%s）",
+                    item_id, new_retry, reason, updated,
+                )
         return actions
 
     async def process_due(self, now: int | None = None) -> list[str]:

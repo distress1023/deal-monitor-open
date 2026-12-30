@@ -13,7 +13,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.19}
+    image: ${DEAL_MONITOR_IMAGE:-deal-monitor:1.1.20}
     container_name: ${DEAL_MONITOR_CONTAINER_NAME:-deal-monitor}
     restart: unless-stopped
     init: true

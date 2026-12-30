@@ -1,8 +1,15 @@
-# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.19）
+# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.20）
 
 用一个 Telegram 私聊机器人，查看快消日用品好价、记录个人实付、回看家庭月度花费。适合个人在 **Linux / VPS / NAS** 上用 **Docker Compose V2** 自托管，也支持先在空目录完成本机自检，再逐项接入 Telegram、DeepSeek 与线报酷。
 
 本仓库为脱敏后的通用版本，不包含任何个人地区偏好、真实订单截图、实盘统计或私有部署路径。模板默认采用保守配置：干跑（`DRY_RUN=true`）、关闭商品图片、关闭自动月报、关闭关注群广播（`WATCH_BROADCAST_ENABLED=false`，关注提醒默认仅私聊）、纯牛奶/酸奶进口门禁默认关闭（`dairy_import_only: false`，可用 `DAIRY_IMPORT_ONLY` 显式覆盖）、企业微信自建应用默认关闭（五项 `WECOM_*` 全部留空）、每日模型调用上限 10 次、地区留空，方便先跑通再按需开启。
+
+**v1.1.20 定向热修复：卡片附属写入容错、限流/永久失败结果补写、已受理确认防重发与重读计时（零 Schema 变更，开源示例默认继续安全关闭）：** 仍 20 张业务表、`notify_queue` 23 列、`alert_dedup` 3 列、23 个 `idx_*`；`WECOM_FORMAT_VERSION="1"`、`CALC_VERSION="p2.1-calc-5"`、`PROMPT_VERSION="p2.1-llm-20261230-5"`、Pillow 13.0.0/二进制安装、文泉驿字体与安全默认均不变；不新增依赖、配置键或数据库迁移，不改模型、计价、匹配、去重、冷却、分级、静音、雷达、海报/图片资格与 TG 交互；仅做 v1.1.20 指定的 ①②③⑦，④旧领取者全链路、⑤企微动态名单、⑥发前过期/取消窗口按范围暂缓；版本统一 `1.1.20`，同步 12 处版本断言。
+- **① 卡片附属写入容错**：`CardDeliveryService._send_text_card`/`deliver` 仅在 TG 明确成功后先调用同步受理回调（在附属写入前登记保护），再用短超时（连接 0.25s）独立更新卡片快照与媒体缓存并分别 best-effort 捕获非取消除外，失败仅脱敏告警，不改变成功结果、`message_id`/`file_id`，不重发图片或退回文字；正常快照、按钮与缓存写回保持；广播路径不变。
+- **② 限流/永久失败结果不吞写回**：TG 与企微的限流、永久拒绝、过期/取消等 API 结果写回改用显式提交路径（维护预算 1.25s、短超时），一次计算终态或绝对 `next_retry_at`、重试次数与原因；锁超预算或非锁 I/O 失败时把待写结果登记到保护集合，由单一后台任务按原 `id + sending + version + claimed_at` 条件仅补写数据库，不重算等待、不重发；补写成功/目标状态已达才报告相应动作，条件失权则退出且不覆盖新状态；持续失败达到上限转入 `_unconfirmed_ids` 并告警。`app/db.py` 相应写回增加可选版本/领取条件与幂等识别（不新增表/列/索引）。
+- **③ 已受理防重发**：TG/企微明确受理后在任何可取消数据库等待前同步登记确认记录、保护 ID 与唯一后台任务；前台以 shield 等待确认预算 2.0s，取消前台任务时传播 `CancelledError` 而后台继续确认；锁解除后写 `sent`（TG 保留本次已发单价冷却，企微不写 TG 冷却），前后台副作用至多一次；非锁 I/O 错误计数告警并保持隔离重试，不冒充锁忙、不直接重发；`aclose` 先取消后台任务再有界补写，保留未确认状态。
+- **⑦ 重读与计时**：`_fetch_row_state_sync` 接受并实际使用调用方 `timeout`，补充读取 `retry_count`/`next_retry_at`，不再吞非锁异常；后台确认/补写及 `_sqlite_retry` 以单调时钟按增量累计 `wait_ms`，相同版本已 `sent` 识别为确认成功且副作用至多一次。
+- **测试与验证**：新增 `tests/test_phase51.py` 5 项回归（TG/企微限流精确到点重试且不提前重发、卡片快照写入失败保持成功与冷却、照片缓存写入失败保留 `message_id`/`file_id` 且快照仍更新、正常卡片保存更新快照/缓存/按钮）；公开库全量 **540 项**通过（135.556s）、clean-env 540 项（134.736s）、专项 v1120 15/15、原 22/22、23/23、6/6、锁探针 30ms 观测 0.047s 无锁异常，外部 release 8/8、v112 25/25、v116 50/50；候选镜像离线只读全量 540 项（95.505s）及 v1120 15、22/23/6 专项、探针 0.032s 通过；selfcheck 与独立默认值自检 `1.1.20` 通过（保持 `DRY_RUN=true`、`deepseek-flash`、每日模型上限 10、图片/月报/关注群播关闭、企微五项留空、封面模式 `off`、日 200/月 2600、38 内置全开/零自定义）；隐私扫描 `hits=[]`、`ok=true`。
 
 **v1.1.19 SQLite 锁竞争与投递一致性、图片资格/收件人收敛、封面与额度复核、海报单位与控制符、无状态 HTTPS 核验（零 Schema 变更，开源示例默认继续安全关闭）：** 仍 20 张业务表、`notify_queue` 23 列、`alert_dedup` 3 列、23 个 `idx_*`；`WECOM_FORMAT_VERSION="1"`、`CALC_VERSION="p2.1-calc-5"`、`PROMPT_VERSION="p2.1-llm-20261230-5"`、Pillow 13.0.0/二进制安装、文泉驿字体与安全默认均不变；不新增依赖、配置键或数据库迁移，不改模型、计价、匹配、去重、冷却、分级、静音、雷达与 TG 交互；版本统一 `1.1.19`，同步更新 12 处版本断言。
 - **SQLite 锁竞争与恢复**：`NotificationDispatcher` 将清理、领取、到期查询、投递前状态读取、写回、重试、取消等 SQLite 事务移入有界工作线程（全局至多 2 个工作线程、每调度器串行锁、单次短等待约 0.08 秒、异步退避、维护预算约 1.25 秒、受理确认预算约 2.0 秒），仅在事务内开连接/提交/回滚/关闭；锁定分类仅按 SQLite BUSY/LOCKED 主/扩展错误码与名称/标准锁文案，磁盘/SQL/损坏等非锁错误保留真实处理；清理/过期/取消先做轻量只读预检、必要时分批。已受理后的 `sent` 写回遇锁只做数据库确认并保留领取凭证与保护集合，不再次调用发送接口；确认/延后任务有上限与告警，`aclose` 在关闭时安全收尾且不悬挂任务；`process_due(now=...)` 合成时钟语义保留，异步等待后按同一时钟重读，TG/企微发前做状态/有效期复核。诊断汇总仅含操作名、锁忙次数、等待耗时、重试、延后、待确认与恢复计数，不含用户、SQL 参数、原文或图链。
@@ -401,7 +408,7 @@ docker compose up -d --no-deps deal-monitor
 python -m unittest discover -s tests
 ```
 
-- 当前版本 `1.1.19`；`/healthz` 返回 `status/version/db/telegram/wecom/llm/webhook_token_configured/rules_warning/rules_info`（含 `brand_deal_cooldown_minutes`、`wecom_cover_mode` 等）与顶层 `wecom_cover`（v1.1.17 起）/`require_spec_unit_in_gate`/`below_lower_bound`/`radar` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播与企业微信子任务复用 `notify_queue`（v1.1.9/v1.1.10/v1.1.11/v1.1.12 不新增/不修改任何表列或索引，仅复用渠道子任务）。当前全量测试 535 项（含 v1.1.17 新增 `tests/test_phase48.py` 39 项企微海报封面/多图选图/缓存配额/上传协议/配置预算回归；v1.1.16 新增 `tests/test_phase47.py` 14 项；v1.1.15 更新 `tests/test_phase42.py` 并新增 2 项 WebP/京东阿里直链图床主流程集成回归，`tests/test_phase46.py` 共 23 项；v1.1.14 新增 `tests/test_phase46.py` 原始 21 项、v1.1.13 新增 `tests/test_phase45.py` 17 项、v1.1.12 新增 `tests/test_phase44.py` 26 项、v1.1.11 新增 `tests/test_phase43.py` 19 项、v1.1.10 新增 5 项多行企微卡片回归、v1.1.9 `tests/test_phase42.py` 26 项、v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
+- 当前版本 `1.1.20`；`/healthz` 返回 `status/version/db/telegram/wecom/llm/webhook_token_configured/rules_warning/rules_info`（含 `brand_deal_cooldown_minutes`、`wecom_cover_mode` 等）与顶层 `wecom_cover`（v1.1.17 起）/`require_spec_unit_in_gate`/`below_lower_bound`/`radar` 等字段，可用于核对部署状态。零依赖以外的外部服务需要自行申请并遵守其条款。升级已有数据库时只需正常启动，核心会自动无损创建 `product_price_memory` / `price_memory_observations` / `custom_watches` / `watch_seen` 表并追加所需列（如 `risk_flags_json`、`comparison_source`、`cold_baseline_unit`、`cohort_days`、`cohort_median_unit`、`size_missing_warning`、`memory_compare_json`、关注 `watch_id/watch_version/source/source_article_id` 与 `watch_seen.last_seen_at/last_price_cents/notified_at`、通知版本/父任务/错误原因列等），并为 `price_history(event_id)` 建部分唯一索引、为 `price_memory_observations(event_id)` 建防重索引，不清空既有账本/行情/实买记录；群广播与企业微信子任务复用 `notify_queue`（v1.1.9/v1.1.10/v1.1.11/v1.1.12 不新增/不修改任何表列或索引，仅复用渠道子任务）。当前全量测试 540 项（含 v1.1.17 新增 `tests/test_phase48.py` 39 项企微海报封面/多图选图/缓存配额/上传协议/配置预算回归；v1.1.16 新增 `tests/test_phase47.py` 14 项；v1.1.15 更新 `tests/test_phase42.py` 并新增 2 项 WebP/京东阿里直链图床主流程集成回归，`tests/test_phase46.py` 共 23 项；v1.1.14 新增 `tests/test_phase46.py` 原始 21 项、v1.1.13 新增 `tests/test_phase45.py` 17 项、v1.1.12 新增 `tests/test_phase44.py` 26 项、v1.1.11 新增 `tests/test_phase43.py` 19 项、v1.1.10 新增 5 项多行企微卡片回归、v1.1.9 `tests/test_phase42.py` 26 项、v1.1.8 新增 `tests/test_phase41.py` 17 项、v1.1.7 `tests/test_phase40.py` 18 项与 `test_phase38.py` 1 项、v1.1.6 `tests/test_phase39.py` 10 项、v1.1.5 `tests/test_phase38.py` 12 项与 v1.1.4 `tests/test_phase37.py` 15 项），可在源码根目录运行 `python -m unittest discover -s tests` 复核。
 
 
 ### 企业微信自建应用通知（v1.1.9/v1.1.10，可选，默认关闭）
@@ -422,15 +429,15 @@ python -m unittest discover -s tests
     ```
     链接 `https://www.smzdm.com/p/900000001/`；按钮 `查看详情`。
   - `news`（可信公开商品主图）：标题/摘要/链接同上；封面图 `https://img.example.com/mock-main.jpg`（`image/jpeg`，仅一篇 `articles`）。
-- **回退与停发**：先停止新版本核心并等待在途工作结束；在停写状态下用新版本停发工具只取消/隔离未完成的 `wecom:%` 任务并确认 `pending + sending = 0` 后再启动上一版（当前为 v1.1.18；不得直接切旧镜像造成跨渠道投递，也不得用旧库覆盖上线后新增实买）：
+- **回退与停发**：先停止新版本核心并等待在途工作结束；在停写状态下用新版本停发工具只取消/隔离未完成的 `wecom:%` 任务并确认 `pending + sending = 0` 后再启动上一版（当前为 v1.1.19；不得直接切旧镜像造成跨渠道投递，也不得用旧库覆盖上线后新增实买）：
   ```sh
   docker compose stop deal-monitor
-  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.19 \
+  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.20 \
     -m app.wecom --db /app/data/deal_monitor.db --cancel-pending
   # 另可按需只取消未发雷达任务 / BLB 公开任务（Python 一行命令，不删已写历史）：
-  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.19 -c \
+  docker compose run --rm --no-deps --entrypoint python3 deal-monitor:1.1.20 -c \
     "from app.db import cancel_steal_tasks, cancel_below_lower_bound_public_tasks; print('radar', cancel_steal_tasks('/app/data/deal_monitor.db', reason='operator_stop', channel='all'), 'blb', cancel_below_lower_bound_public_tasks('/app/data/deal_monitor.db', reason='operator_stop'))"
-  # 确认输出 remaining_pending_sending 为 0 后，再切回上一版镜像（v1.1.18）启动核心
+  # 确认输出 remaining_pending_sending 为 0 后，再切回上一版镜像（v1.1.19）启动核心
   ```
   已经提交给企业微信的外部请求无法撤回；回退只保证本机不再继续重试或投递。
 
