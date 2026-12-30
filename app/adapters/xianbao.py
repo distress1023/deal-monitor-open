@@ -227,36 +227,83 @@ def resolve_source(data: Mapping[str, Any], url: str = "") -> str:
 
 
 def _extract_image_urls(data: Mapping[str, Any]) -> list[str]:
-    """Tolerantly parse images/image/imgs/pic/图片 into up to 8 stripped URLs."""
-    out: list[str] = []
-    seen: set[str] = set()
+    """Bounded tolerant parse: filter tutorial/invalid, then priority-order up to 8.
 
-    def _add(value: Any) -> None:
-        if len(out) >= 8:
+    Scans at most 64 raw URL candidates, limits nesting depth/nodes and input
+    length; preserves existing aliases/object/list parsing, stable dedupe and
+    no-network entry semantics.
+    """
+    from app.media_fetcher import (
+        is_guangdiu_tutorial_image,
+        order_webhook_image_urls,
+        validate_webhook_image_url,
+    )
+
+    max_raw_candidates = 64
+    max_depth = 6
+    max_nodes = 512
+    max_text_len = 2048
+    raw_candidates: list[str] = []
+    scanned_urls = 0
+    nodes = 0
+
+    def _visit(value: Any, depth: int) -> None:
+        nonlocal nodes, scanned_urls
+        if depth > max_depth or len(raw_candidates) >= max_raw_candidates:
+            return
+        nodes += 1
+        if nodes > max_nodes:
             return
         if isinstance(value, str):
+            if scanned_urls >= max_raw_candidates:
+                return
             text = value.strip()
-            if text and text not in seen:
-                seen.add(text)
-                out.append(text)
+            if not text:
+                return
+            scanned_urls += 1
+            if len(text) > max_text_len:
+                return
+            raw_candidates.append(text)
             return
         if isinstance(value, Mapping):
             for key in ("url", "src", "image", "link"):
-                if key in value:
-                    _add(value.get(key))
+                if key in value and len(raw_candidates) < max_raw_candidates:
+                    _visit(value.get(key), depth + 1)
             return
         if isinstance(value, (list, tuple)):
             for item in value:
-                if len(out) >= 8:
+                if len(raw_candidates) >= max_raw_candidates:
                     break
-                _add(item)
+                _visit(item, depth + 1)
 
     for key in _KEY_ALIASES["images"]:
-        if key in data:
-            _add(data.get(key))
-            if len(out) >= 8:
-                break
-    return out[:8]
+        if key in data and len(raw_candidates) < max_raw_candidates:
+            _visit(data.get(key), 0)
+
+    valid: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        text = raw
+        try:
+            import html as _html
+
+            text = _html.unescape(text).strip()
+        except Exception:
+            text = raw.strip()
+        if not text:
+            continue
+        if text.startswith("//"):
+            text = "https:" + text
+        if not validate_webhook_image_url(text, check_dns=False):
+            continue
+        if is_guangdiu_tutorial_image(text):
+            continue
+        if text in seen:
+            continue
+        seen.add(text)
+        valid.append(text)
+    ordered = order_webhook_image_urls(valid)
+    return ordered[:8]
 
 
 def parse_xianbao_payload(payload: Mapping[str, Any] | Any, raw_text: str = "") -> RawDeal:

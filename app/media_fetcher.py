@@ -437,7 +437,7 @@ def validate_webhook_image_url(
         return False
     if parts.scheme.lower() != "https":
         return False
-    if parts.username or parts.password:
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         return False
     try:
         port = parts.port
@@ -447,6 +447,8 @@ def validate_webhook_image_url(
         return False
     host = (parts.hostname or "").rstrip(".").lower()
     if not host or "." not in host:
+        return False
+    if not _IMAGE_HOST_LABEL_RE.fullmatch(host):
         return False
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa")):
         return False
@@ -481,6 +483,201 @@ def normalize_image_url(url: Any, *, base: str = "https://www.smzdm.com/") -> st
 def looks_like_thumbnail(url: Any) -> bool:
     text = str(url or "")
     return bool(_THUMBNAIL_RE.search(text))
+
+
+# ---------------------------------------------------------------------------
+# v1.1.17: Webhook multi-image pure ordering + Guangdiu tutorial detection
+# ---------------------------------------------------------------------------
+GUANGDIU_IMAGE_HOST = "l.guangdiu.com"
+_GUANGDIU_TOKEN_SPLIT_RE = re.compile(r"[/?&=,;|]+")
+_GUANGDIU_DIGITS_RE = re.compile(r"^\d{1,6}$")
+
+
+def _guangdiu_decoded_variants(text: str, max_rounds: int = 3) -> list[str]:
+    variants = [text]
+    current = text
+    for _ in range(max_rounds):
+        if "%" not in current:
+            break
+        nxt = unquote(current)
+        if nxt == current:
+            break
+        variants.append(nxt)
+        current = nxt
+    return variants
+
+
+def _guangdiu_dimension_scan(url: Any) -> tuple[bool, set[tuple[int, int]], bool]:
+    """Return (exact_host, {(w,h)...}, ambiguous) for pure l.guangdiu.com URLs."""
+    if not isinstance(url, str) or not url.strip():
+        return False, set(), False
+    text = html_lib.unescape(url.strip())
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return False, set(), False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if host != GUANGDIU_IMAGE_HOST:
+        return False, set(), False
+    raw_segments = [parts.path or "", parts.query or "", parts.fragment or ""]
+    pairs: set[tuple[int, int]] = set()
+    ambiguous = False
+    seen_tokens: set[str] = set()
+    for segment in raw_segments:
+        if not segment:
+            continue
+        for variant in _guangdiu_decoded_variants(segment):
+            if variant in seen_tokens:
+                continue
+            seen_tokens.add(variant)
+            tokens = [
+                tok.strip().lower()
+                for tok in _GUANGDIU_TOKEN_SPLIT_RE.split(variant)
+                if tok and tok.strip()
+            ]
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in {"w", "h"}:
+                    if (
+                        i + 3 < len(tokens)
+                        and tokens[i + 1].isdigit()
+                        and tokens[i + 2] in {"w", "h"}
+                        and tokens[i + 2] != tok
+                        and tokens[i + 3].isdigit()
+                    ):
+                        first_key = tok
+                        first_val = int(tokens[i + 1])
+                        second_val = int(tokens[i + 3])
+                        width, height = (
+                            (first_val, second_val)
+                            if first_key == "w"
+                            else (second_val, first_val)
+                        )
+                        pairs.add((width, height))
+                        i += 4
+                        continue
+                    ambiguous = True
+                    i += 1
+                    continue
+                i += 1
+    return True, pairs, ambiguous
+
+
+def is_guangdiu_tutorial_image(url: Any) -> bool:
+    """Pure detector for Guangdiu tutorial/long-cover dimension directives (500x1500)."""
+    host_ok, pairs, _ambiguous = _guangdiu_dimension_scan(url)
+    if not host_ok:
+        return False
+    return (500, 1500) in pairs
+
+
+def _is_guangdiu_standard_square(url: Any) -> bool:
+    host_ok, pairs, ambiguous = _guangdiu_dimension_scan(url)
+    if not host_ok or ambiguous:
+        return False
+    return pairs == {(800, 800)}
+
+
+def is_guangdiu_standard_square_image(url: Any) -> bool:
+    """True only for an unambiguous Guangdiu 800x800 transform URL."""
+    return _is_guangdiu_standard_square(url)
+
+
+def _is_guangdiu_unsuitable_for_main(url: Any) -> bool:
+    if is_guangdiu_tutorial_image(url):
+        return True
+    host_ok, pairs, _ambiguous = _guangdiu_dimension_scan(url)
+    if not host_ok:
+        return False
+    for width, height in pairs:
+        if width > 0 and height > width * 2:
+            return True
+    return False
+
+
+def _is_official_preferred_image_host(host: str) -> bool:
+    return bool(
+        host == "zdmimg.com"
+        or host.endswith(".zdmimg.com")
+        or host == "360buyimg.com"
+        or host.endswith(".360buyimg.com")
+        or host == "alicdn.com"
+        or host.endswith(".alicdn.com")
+    )
+
+
+def _clean_webhook_image_candidate(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = html_lib.unescape(raw).strip()
+    if not text:
+        return None
+    if text.startswith("//"):
+        text = "https:" + text
+    if not validate_webhook_image_url(text, check_dns=False):
+        return None
+    return text
+
+
+def order_webhook_image_urls(image_urls: Any) -> list[str]:
+    """Pure, network-free syntax filter/dedupe/ordering for Webhook images.
+
+    Priority (stable within equal priority):
+      0. non-thumbnail official hosts (zdmimg/360buyimg/alicdn) or Guangdiu 800x800
+      1. other syntactic-valid non-thumbnail URLs
+      2. thumbnails
+    Known Guangdiu tutorial images (w/500/h/1500) are excluded.
+    """
+    if isinstance(image_urls, str):
+        raw_items: list[Any] = [image_urls]
+    elif image_urls is None or isinstance(image_urls, (bytes, bytearray)):
+        raw_items = []
+    else:
+        try:
+            raw_items = list(image_urls)
+        except TypeError:
+            raw_items = []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    capped = 0
+    stack: list[Any] = list(reversed(raw_items))
+    while stack and capped < 512:
+        item = stack.pop()
+        capped += 1
+        if isinstance(item, (list, tuple)):
+            for sub in reversed(item):
+                stack.append(sub)
+            continue
+        if isinstance(item, str) and item.startswith("//"):
+            normalized = _clean_webhook_image_candidate(item)
+        else:
+            normalized = _clean_webhook_image_candidate(item)
+        if not normalized:
+            continue
+        if is_guangdiu_tutorial_image(normalized):
+            continue
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        cleaned.append(normalized)
+    indexed: list[tuple[tuple[int, int], str]] = []
+    for idx, url in enumerate(cleaned):
+        try:
+            host = (urlsplit(url).hostname or "").rstrip(".").lower()
+        except ValueError:
+            continue
+        thumb = looks_like_thumbnail(url)
+        preferred = _is_official_preferred_image_host(host) or _is_guangdiu_standard_square(url)
+        if thumb:
+            group = 2
+        elif preferred:
+            group = 0
+        else:
+            group = 1
+        indexed.append(((group, idx), url))
+    indexed.sort(key=lambda pair: pair[0])
+    return [url for _key, url in indexed]
 
 
 def _image_stem(url: str) -> str:
@@ -1138,35 +1335,26 @@ class MediaFetcher:
     async def fetch_webhook_image(
         self, image_urls: Any, *, budget: float | None = None
     ) -> DownloadedImage | None:
-        """Compliant fallback image from webhook-provided images (non-thumb first, max 2 tries)."""
-        urls: list[str] = []
-        seen: set[str] = set()
-        if isinstance(image_urls, str):
-            raw_list: list[Any] = [image_urls]
-        else:
-            try:
-                raw_list = list(image_urls or [])
-            except TypeError:
-                raw_list = []
-        for raw in raw_list:
-            text = str(raw or "").strip()
-            if text.startswith("//"):
-                text = "https:" + text
-            if text and text not in seen:
-                seen.add(text)
-                urls.append(text)
-        if not urls:
+        """Compliant fallback image from webhook-provided images (non-thumb first, max 2 tries).
+
+        Pure syntax/order filtering happens before any download; at most two download
+        attempts are made under the shared budget. Known Guangdiu tutorial or long
+        non-main images are skipped and the next candidate is attempted (still budgeted).
+        """
+        ordered = order_webhook_image_urls(image_urls)
+        if not ordered:
             return None
-        ordered = sorted(
-            enumerate(urls),
-            key=lambda pair: (1 if looks_like_thumbnail(pair[1]) else 0, pair[0]),
-        )
-        candidates = [url for _idx, url in ordered[:2]]
         total_budget = float(self._timeout if budget is None else budget)
         deadline = self._clock() + max(0.01, total_budget)
-        for url in candidates:
+        attempts = 0
+        for url in ordered:
+            if attempts >= 2:
+                break
             if deadline - self._clock() <= 0.05:
                 break
+            if _is_guangdiu_unsuitable_for_main(url):
+                continue
+            attempts += 1
             try:
                 image = await self.download_image(
                     url, deadline=deadline, use_cache=True, allow_webhook_host=True

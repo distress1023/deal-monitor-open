@@ -921,3 +921,6 @@ steal_radar:
     - 广告
     - 抽奖
     - 开奖
+wecom_cover_mode: "off"
+wecom_cover_daily_cap: 200
+wecom_cover_monthly_cap: 2600

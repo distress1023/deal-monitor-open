@@ -957,6 +957,7 @@ KNOWN_RULE_KEYS: frozenset[str] = frozenset(
         "strict_brand_whitelist", "custom_categories",
         "require_spec_unit_in_gate", "steal_radar", "below_lower_bound_broadcast",
         "below_lower_bound_daily_public_cap", "brand_deal_cooldown_minutes",
+        "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap",
     }
 )
 _LIST_RULE_FIELDS = frozenset(
@@ -983,6 +984,7 @@ _CRITICAL_KEYS = (
     | {
         "custom_categories", "steal_radar", "below_lower_bound_daily_public_cap",
         "brand_deal_cooldown_minutes",
+        "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap",
     }
 )
 
@@ -1051,7 +1053,45 @@ def _is_bool_like(value: Any) -> bool:
     return False
 
 
+WECOM_COVER_MODES = frozenset({"off", "poster_v2"})
+WECOM_COVER_DAILY_CAP_MAX = 1000
+WECOM_COVER_MONTHLY_CAP_MAX = 3000
+
+
+def _strict_wecom_cover_mode(value: Any) -> str:
+    if value is False:
+        return "off"
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in WECOM_COVER_MODES:
+            return normalized
+    raise ValueError("关键字段类型错误：wecom_cover_mode 需为 off/poster_v2（或布尔 false）")
+
+
+def _strict_wecom_cover_cap(field_name: str, value: Any, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"关键字段类型错误：{field_name} 需为整数")
+    if value < 0 or value > maximum:
+        raise ValueError(f"关键字段类型错误：{field_name} 超出范围 [0, {maximum}]")
+    return int(value)
+
+
 def _validate_critical_types(data: dict[str, Any]) -> None:
+    cover_mode: str | None = None
+    if "wecom_cover_mode" in data:
+        cover_mode = _strict_wecom_cover_mode(data.get("wecom_cover_mode"))
+    if "wecom_cover_daily_cap" in data:
+        _strict_wecom_cover_cap(
+            "wecom_cover_daily_cap", data.get("wecom_cover_daily_cap"), WECOM_COVER_DAILY_CAP_MAX
+        )
+    if "wecom_cover_monthly_cap" in data:
+        _strict_wecom_cover_cap(
+            "wecom_cover_monthly_cap", data.get("wecom_cover_monthly_cap"), WECOM_COVER_MONTHLY_CAP_MAX
+        )
+    if cover_mode == "poster_v2":
+        for cap_key in ("wecom_cover_daily_cap", "wecom_cover_monthly_cap"):
+            if cap_key not in data:
+                raise ValueError(f"关键字段缺失：{cap_key}（启用 WeCom 海报封面时需同时配置日/月限额）")
     for field_name, value in data.items():
         if field_name not in KNOWN_RULE_KEYS:
             continue
@@ -1099,6 +1139,10 @@ def _validate_critical_types(data: dict[str, Any]) -> None:
         elif field_name == "brand_deal_cooldown_minutes":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("关键字段类型错误：brand_deal_cooldown_minutes 需为整数")
+        elif field_name in {
+            "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap"
+        }:
+            continue
         elif field_name == "version":
             if not isinstance(value, (str, int, float)):
                 raise ValueError("关键字段类型错误：version")
@@ -1130,7 +1174,7 @@ class RuleSet:
     repurchase_days: dict[str, int] = field(default_factory=dict)
     # v1.1.4: one-time per-category cold-start common-sense baselines (auto retire at local 3 days)
     cold_start_baselines: dict[str, float] = field(default_factory=dict)
-    # v1.1.8: pure milk / yogurt strict original-import-only mode (default off; production rules may enable true)
+    # v1.1.8: pure milk / yogurt strict original-import-only mode (default off; NAS rules enable true)
     dairy_import_only: bool = False
     dairy_keywords: list[str] = field(default_factory=list)
     dairy_domestic_brands: list[str] = field(default_factory=list)
@@ -1154,6 +1198,11 @@ class RuleSet:
     # v1.1.14: same-category/same-brand near-price cooldown (0 = disabled, max 1440)
     brand_deal_cooldown_minutes: int = 0
     brand_deal_cooldown_warnings: list[str] = field(default_factory=list)
+    # v1.1.17: WeCom news V2 poster cover mode + conservative local upload budgets
+    wecom_cover_mode: str = "off"
+    wecom_cover_daily_cap: int = 200
+    wecom_cover_monthly_cap: int = 2600
+    wecom_cover_warnings: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuleSet":
@@ -1177,6 +1226,55 @@ def _parse_brand_deal_cooldown_minutes(
         warnings.append("brand_deal_cooldown_minutes 超出范围 [0, 1440]，已收敛为 1440")
         return 1440
     return value
+
+
+def _parse_wecom_cover_config(
+    data: dict[str, Any], warnings: list[str]
+) -> tuple[str, int, int]:
+    """Lenient startup parse: invalid enabled config stops uploads (never auto-enables)."""
+    mode = "off"
+    mode_invalid = False
+    if "wecom_cover_mode" in data:
+        try:
+            mode = _strict_wecom_cover_mode(data.get("wecom_cover_mode"))
+        except ValueError:
+            mode = "off"
+            mode_invalid = True
+            warnings.append("wecom_cover_mode 非法，已关闭 WeCom 海报封面")
+
+    def _cap(field_name: str, maximum: int, default: int) -> tuple[int, bool, bool]:
+        if field_name not in data:
+            return default, False, False
+        raw = data.get(field_name)
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or raw > maximum:
+            warnings.append(f"{field_name} 非法，已置 0 并禁止新上传")
+            return 0, True, True
+        return int(raw), True, False
+
+    daily_default = 0 if mode == "poster_v2" else 200
+    monthly_default = 0 if mode == "poster_v2" else 2600
+    daily, daily_present, daily_invalid = _cap(
+        "wecom_cover_daily_cap", WECOM_COVER_DAILY_CAP_MAX, daily_default
+    )
+    monthly, monthly_present, monthly_invalid = _cap(
+        "wecom_cover_monthly_cap", WECOM_COVER_MONTHLY_CAP_MAX, monthly_default
+    )
+    if mode == "poster_v2":
+        missing = []
+        if not daily_present:
+            missing.append("wecom_cover_daily_cap")
+        if not monthly_present:
+            missing.append("wecom_cover_monthly_cap")
+        for name in missing:
+            warnings.append(f"{name} 缺失，已关闭 WeCom 海报封面")
+        if missing or daily_invalid or monthly_invalid or mode_invalid:
+            mode = "off"
+        # Invalid/missing caps never fall back to positive defaults while enabling.
+        if "wecom_cover_daily_cap" not in data:
+            daily = 0
+        if "wecom_cover_monthly_cap" not in data:
+            monthly = 0
+    return mode, int(daily), int(monthly)
 
 
 def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str, Any]]:
@@ -1239,6 +1337,10 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
     brand_cooldown_minutes = _parse_brand_deal_cooldown_minutes(
         data, brand_cooldown_warnings
     )
+    wecom_cover_warnings: list[str] = []
+    wecom_cover_mode, wecom_cover_daily_cap, wecom_cover_monthly_cap = (
+        _parse_wecom_cover_config(data, wecom_cover_warnings)
+    )
     rules = RuleSet(
         version=str(data.get("version", "2")),
         hard_blacklist=_clean_str_list(data.get("hard_blacklist")),
@@ -1275,6 +1377,10 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         below_lower_bound_daily_public_cap=blb_cap,
         brand_deal_cooldown_minutes=brand_cooldown_minutes,
         brand_deal_cooldown_warnings=brand_cooldown_warnings,
+        wecom_cover_mode=wecom_cover_mode,
+        wecom_cover_daily_cap=wecom_cover_daily_cap,
+        wecom_cover_monthly_cap=wecom_cover_monthly_cap,
+        wecom_cover_warnings=wecom_cover_warnings,
     )
     meta = {
         "present_keys": {str(k) for k in data.keys() if isinstance(k, str)},
@@ -1367,10 +1473,16 @@ def summarize_rules(
     if not isinstance(radar, dict):
         radar = _default_steal_radar()
     warning_list = [str(w) for w in (warnings or []) if str(w).strip()]
-    for internal_warning in getattr(rules, "brand_deal_cooldown_warnings", []) or []:
-        text = str(internal_warning or "").strip()
-        if text and text not in warning_list:
-            warning_list.append(text)
+    for key in ("brand_deal_cooldown_warnings", "wecom_cover_warnings"):
+        for internal_warning in getattr(rules, key, []) or []:
+            text = str(internal_warning or "").strip()
+            if text and text not in warning_list:
+                warning_list.append(text)
+    cover_mode = str(getattr(rules, "wecom_cover_mode", "off") or "off")
+    if cover_mode not in WECOM_COVER_MODES:
+        cover_mode = "off"
+    cover_daily = int(getattr(rules, "wecom_cover_daily_cap", 200) or 0)
+    cover_monthly = int(getattr(rules, "wecom_cover_monthly_cap", 2600) or 0)
     summary_text = (
         f"内置启用 {builtin_enabled}/{len(builtin_set)}，"
         f"自定义 {custom_enabled}/{len(custom_set)}，停用 {len(disabled)}；"
@@ -1380,6 +1492,7 @@ def summarize_rules(
         f"别名键 {len(rules.brand_aliases)}；"
         f"规格门禁={'开' if getattr(rules, 'require_spec_unit_in_gate', False) else '关'}；"
         f"同品牌近价冷却={int(getattr(rules, 'brand_deal_cooldown_minutes', 0) or 0)}分钟；"
+        f"WeCom封面={cover_mode}(日{cover_daily}/月{cover_monthly})；"
         f"大漏雷达={'开' if radar.get('enabled') else '关'}；"
         f"警告 {len(warning_list)}"
     )
@@ -1409,6 +1522,10 @@ def summarize_rules(
         "brand_deal_cooldown_minutes": int(
             getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
         ),
+        "wecom_cover_mode": cover_mode,
+        "wecom_cover_daily_cap": cover_daily,
+        "wecom_cover_monthly_cap": cover_monthly,
+        "wecom_cover_warnings_total": len(getattr(rules, "wecom_cover_warnings", []) or []),
         "steal_radar_warnings_total": len(getattr(rules, "steal_radar_warnings", []) or []),
         "warnings_total": len(warning_list),
         "warnings": warning_list,

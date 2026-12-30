@@ -71,6 +71,7 @@ from app.db import (
     get_event_row,
     get_last_event_ts,
     get_llm_usage,
+    get_wecom_cover_quota_usage,
     get_parse_cache,
     get_parse_observability,
     ingest_webhook_deal,
@@ -95,7 +96,12 @@ from app.llm_parser import (
     parse_analysis_json,
 )
 from app.cards import CardDeliveryService, build_reply_markup, render_card_plain
-from app.media_fetcher import CardMedia, MediaFetcher, validate_article_url
+from app.media_fetcher import (
+    CardMedia,
+    MediaFetcher,
+    is_guangdiu_standard_square_image,
+    validate_article_url,
+)
 from app.models import RawDeal, WebhookResponse
 from app.notifications import NotificationDispatcher
 from app.pipeline import evaluate_analysis, persist_analysis_side_effects
@@ -122,12 +128,20 @@ from app.wecom import (
     build_wecom_product_notification,
     image_dimensions_ok,
     is_wecom_detail_image_collision,
+    parse_wecom_queue_envelope,
     register_wecom_secret,
     unwrap_trusted_wecom_image_url,
+    validate_wecom_url,
     watch_outlet_context,
     wecom_allowed_to_send,
+    wecom_corp_fingerprint,
     wecom_status,
     wecom_webhook_direct_image_allowed,
+)
+from app.wecom_poster import (
+    COVER_DEGRADE_REASONS,
+    PendingCoverBytesStore,
+    WeComCoverRuntime,
 )
 from app.xianbao_public import XianbaoPublicClient, extract_xianbao_article_id
 
@@ -266,6 +280,10 @@ class RuntimeRulesSnapshot:
     below_lower_bound_daily_public_cap: int = 3
     brand_deal_cooldown_minutes: int = 0
     disabled_categories: tuple[str, ...] = ()
+    wecom_cover_mode: str = "off"
+    wecom_cover_daily_cap: int = 200
+    wecom_cover_monthly_cap: int = 2600
+    wecom_cover_warnings: tuple[str, ...] = ()
 
 
 def _load_rules_for_startup(
@@ -311,6 +329,7 @@ def _collect_rule_warnings(rules: RuleSet) -> list[str]:
         list(getattr(rules, "custom_category_warnings", []) or [])
         + list(getattr(rules, "steal_radar_warnings", []) or [])
         + list(getattr(rules, "brand_deal_cooldown_warnings", []) or [])
+        + list(getattr(rules, "wecom_cover_warnings", []) or [])
     ):
         text = str(item or "").strip()
         if text and text not in seen:
@@ -424,6 +443,22 @@ def _make_rules_snapshot(
             getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
         ),
         disabled_categories=disabled,
+        wecom_cover_mode=(
+            str(getattr(rules, "wecom_cover_mode", "off") or "off")
+            if str(getattr(rules, "wecom_cover_mode", "off") or "off") in {"off", "poster_v2"}
+            else "off"
+        ),
+        wecom_cover_daily_cap=int(
+            getattr(rules, "wecom_cover_daily_cap", 200)
+            if getattr(rules, "wecom_cover_daily_cap", 200) is not None else 200
+        ),
+        wecom_cover_monthly_cap=int(
+            getattr(rules, "wecom_cover_monthly_cap", 2600)
+            if getattr(rules, "wecom_cover_monthly_cap", 2600) is not None else 2600
+        ),
+        wecom_cover_warnings=tuple(
+            str(x) for x in (getattr(rules, "wecom_cover_warnings", []) or [])
+        ),
     )
 
 
@@ -449,6 +484,10 @@ def _publish_rules_snapshot(
     app.state.below_lower_bound_broadcast = snapshot.below_lower_bound_broadcast
     app.state.below_lower_bound_daily_public_cap = snapshot.below_lower_bound_daily_public_cap
     app.state.brand_deal_cooldown_minutes = snapshot.brand_deal_cooldown_minutes
+    app.state.wecom_cover_mode = snapshot.wecom_cover_mode
+    app.state.wecom_cover_daily_cap = snapshot.wecom_cover_daily_cap
+    app.state.wecom_cover_monthly_cap = snapshot.wecom_cover_monthly_cap
+    app.state.wecom_cover_warnings = snapshot.wecom_cover_warnings
     if meta is not None:
         app.state.rules_meta = meta
     if target is not None:
@@ -608,6 +647,12 @@ def _validate_reload_transition(
                     f"关键字段缺失：steal_radar.{key}（启用中不能因漏写放宽或丢失配置）"
                 )
 
+    old_cover_mode = getattr(old_rules, "wecom_cover_mode", "off")
+    if old_cover_mode == "poster_v2" and "wecom_cover_mode" not in new_present:
+        raise ValueError(
+            "关键字段缺失：wecom_cover_mode（原先已开启 WeCom 海报封面；显式写 \"off\" 可关闭）"
+        )
+
     if (
         old_rules.strict_brand_whitelist
         and not new_rules.strict_brand_whitelist
@@ -740,6 +785,10 @@ async def reload_runtime_rules(app: FastAPI) -> dict[str, Any]:
             old_info = (
                 old_snapshot.rules_info if old_snapshot is not None else {}
             ) or {}
+            actual_cover_mode = (
+                getattr(old_snapshot, "wecom_cover_mode", "off")
+                if old_snapshot is not None else "off"
+            )
             return {
                 "ok": False,
                 "error": reason,
@@ -749,6 +798,15 @@ async def reload_runtime_rules(app: FastAPI) -> dict[str, Any]:
                 "custom_enabled": old_info.get("custom_enabled", 0),
                 "brand_deal_cooldown_minutes": old_info.get(
                     "brand_deal_cooldown_minutes", 0
+                ),
+                "wecom_cover_mode": actual_cover_mode,
+                "wecom_cover_daily_cap": int(
+                    getattr(old_snapshot, "wecom_cover_daily_cap", 0)
+                    if old_snapshot is not None else 0
+                ),
+                "wecom_cover_monthly_cap": int(
+                    getattr(old_snapshot, "wecom_cover_monthly_cap", 0)
+                    if old_snapshot is not None else 0
                 ),
                 "warnings_total": old_info.get("warnings_total", 0),
                 "warnings": [],
@@ -1430,6 +1488,7 @@ async def _process_pending_event(
     # ONLY for confirmed live pushes (existing policy). Network work stays outside DB txns.
     media = None
     webhook_image = None
+    final_product_image = None
     media_deadline: float | None = None
     media_clock = None
     media_fetcher = getattr(app.state, "media_fetcher", None)
@@ -1721,6 +1780,34 @@ async def _process_pending_event(
                     source_article_id = None
                     if deal.url:
                         source_article_id = extract_xianbao_article_id(deal.url)
+                    poster_enabled = (
+                        str(getattr(event_rules_snapshot, "wecom_cover_mode", "off") or "off")
+                        == "poster_v2"
+                        and final_product_image is not None
+                    )
+                    if (
+                        poster_enabled
+                        and trusted_image_source == "webhook"
+                        and final_product_image is not None
+                    ):
+                        final_url = str(getattr(final_product_image, "url", "") or "")
+                        try:
+                            final_host = (urllib.parse.urlsplit(final_url).hostname or "").lower()
+                        except ValueError:
+                            final_host = ""
+                        raw_deal_images = [
+                            str(x) for x in (getattr(deal, "images", None) or [])
+                            if str(x or "").strip()
+                        ]
+                        if (
+                            final_host == "l.guangdiu.com"
+                            and len(raw_deal_images) > 1
+                            and not is_guangdiu_standard_square_image(final_url)
+                        ):
+                            # Multi-image Guangdiu upload requires an unambiguous
+                            # 800x800 candidate; otherwise keep the legacy direct
+                            # link (news without poster spec) and never upload it.
+                            poster_enabled = False
                     wecom_notification = build_wecom_product_notification(
                         card_snapshot,
                         runtime,
@@ -1730,6 +1817,7 @@ async def _process_pending_event(
                         allow_trusted_direct_fallback=False,
                         source_article_id=source_article_id,
                         benchmark=getattr(outcome, "benchmark", None),
+                        poster_enabled=poster_enabled,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1820,6 +1908,64 @@ async def _process_pending_event(
 
     watch_result = commit_result.get("watch_result") or {}
     queue_status = commit_result.get("queue_status")
+    # v1.1.17: pass verified original image bytes into the shared cover pool BEFORE
+    # dispatcher.wake()/any subsequent await, keyed by the exact committed tuple.
+    if (
+        queue_status in {"enqueued", "updated_lower"}
+        and isinstance(wecom_notification, dict)
+        and final_product_image is not None
+    ):
+        try:
+            cover_qid = commit_result.get("wecom_queue_id")
+            cover_ver = commit_result.get("wecom_queue_version")
+            cover_cid = commit_result.get("wecom_queue_card_id")
+            cover_eid = commit_result.get("wecom_queue_event_id")
+            if (
+                cover_qid is not None
+                and cover_ver is not None
+                and cover_cid is not None
+                and cover_eid is not None
+                and int(cover_eid) == int(event_id)
+            ):
+                envelope = parse_wecom_queue_envelope(
+                    wecom_notification.get("reply_markup_json")
+                )
+                if envelope is not None and envelope.get("spec") is not None:
+                    meta_for_store = envelope.get("meta") or {}
+                    picurl_for_store = str(meta_for_store.get("picurl") or "")
+                    image_url_for_store = str(getattr(final_product_image, "url", "") or "")
+                    image_bytes_for_store = getattr(final_product_image, "content", None)
+                    image_url_matches = bool(
+                        image_url_for_store
+                        and (
+                            image_url_for_store == picurl_for_store
+                            or validate_wecom_url(image_url_for_store) == picurl_for_store
+                        )
+                    )
+                    if (
+                        picurl_for_store
+                        and image_url_matches
+                        and isinstance(image_bytes_for_store, (bytes, bytearray))
+                    ):
+                        cover_store = getattr(app.state, "pending_cover_bytes", None)
+                        if cover_store is None:
+                            cover_store = PendingCoverBytesStore()
+                            try:
+                                app.state.pending_cover_bytes = cover_store
+                            except Exception:
+                                pass
+                        cover_store.put(
+                            (
+                                int(cover_qid),
+                                int(cover_ver),
+                                int(cover_eid),
+                                str(cover_cid),
+                                picurl_for_store,
+                            ),
+                            bytes(image_bytes_for_store),
+                        )
+        except Exception:
+            logger.debug("暂存 WeCom 封面原图失败（后续回退原链）", exc_info=True)
     if watch_result.get("queued"):
         dispatcher = getattr(app.state, "dispatcher", None)
         if dispatcher is not None:
@@ -2019,7 +2165,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.16 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.17 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2078,6 +2224,12 @@ async def lifespan(app: FastAPI):
     logger.info(
         "规则摘要：%s",
         rules_snapshot.rules_info.get("summary", ""),
+    )
+    logger.info(
+        "WeCom 海报封面：mode=%s（日限 %s / 月限 %s；仅在开启且非干跑/允许发图/兑换成功 news 时尝试上传，失败回退原链）",
+        rules_snapshot.wecom_cover_mode,
+        rules_snapshot.wecom_cover_daily_cap,
+        rules_snapshot.wecom_cover_monthly_cap,
     )
     logger.info(
         "乳品进口门禁：DAIRY_IMPORT_ONLY=%s（%s；纯牛奶/酸奶严格仅收原装进口，面包/吐司等烘焙主商品豁免）",
@@ -2155,6 +2307,11 @@ async def lifespan(app: FastAPI):
         logger.warning("Telegram Bot 未配置（TG_BOT_TOKEN / TG_ALLOWED_CHAT_ID 为空），已降级为仅 Webhook 服务")
     app.state.bot = bot
 
+    cover_runtime = WeComCoverRuntime(clock=time.monotonic)
+    app.state.wecom_cover_runtime = cover_runtime
+    app.state.pending_cover_bytes = cover_runtime.pending_store
+    app.state.wecom_cover_cache = cover_runtime.cache
+
     card_delivery = None
     if bot is not None:
         card_delivery = CardDeliveryService(
@@ -2172,6 +2329,9 @@ async def lifespan(app: FastAPI):
         wecom_client=wecom_client,
         wecom_settings=settings,
         rules_getter=lambda: getattr(app.state, "rules", None),
+        pending_cover_bytes=cover_runtime.pending_store,
+        wecom_cover_cache=cover_runtime.cache,
+        cover_runtime=cover_runtime,
     )
     app.state.dispatcher = dispatcher
     app.state.card_delivery = card_delivery
@@ -2309,6 +2469,10 @@ async def lifespan(app: FastAPI):
         await _maybe_close(xianbao_public)
         await _maybe_close(media_fetcher)
         await _maybe_close(wecom_client)
+        try:
+            cover_runtime.shutdown()
+        except Exception:
+            pass
         logger.info("deal-monitor 已停止")
 
 
@@ -2328,7 +2492,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.16: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.17: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()
@@ -2553,6 +2717,94 @@ def create_app(
         radar_cfg_state = getattr(request.app.state, "steal_radar", {}) or {}
         if not isinstance(radar_cfg_state, dict):
             radar_cfg_state = {}
+        rules_snapshot_hz = getattr(request.app.state, "rules_snapshot", None)
+        cover_mode = str(
+            getattr(rules_snapshot_hz, "wecom_cover_mode",
+                    getattr(request.app.state, "wecom_cover_mode", "off"))
+            or "off"
+        )
+        if cover_mode not in {"off", "poster_v2"}:
+            cover_mode = "off"
+        raw_daily_cap = (
+            getattr(rules_snapshot_hz, "wecom_cover_daily_cap", None)
+            if rules_snapshot_hz is not None
+            else getattr(request.app.state, "wecom_cover_daily_cap", 200)
+        )
+        raw_monthly_cap = (
+            getattr(rules_snapshot_hz, "wecom_cover_monthly_cap", None)
+            if rules_snapshot_hz is not None
+            else getattr(request.app.state, "wecom_cover_monthly_cap", 2600)
+        )
+        cover_daily_cap = int(raw_daily_cap if raw_daily_cap is not None else 0)
+        cover_monthly_cap = int(raw_monthly_cap if raw_monthly_cap is not None else 0)
+        cover_runtime = getattr(request.app.state, "wecom_cover_runtime", None)
+        if cover_runtime is not None:
+            cover_counters = cover_runtime.counters()
+        else:
+            cover_counters = {
+                "cache_hits": 0,
+                "upload_successes": 0,
+                "upload_failures": 0,
+                "consecutive_failures": 0,
+                "circuit_open": False,
+                "circuit_remaining_seconds": 0,
+                "degraded": {key: 0 for key in COVER_DEGRADE_REASONS},
+            }
+        cover_degraded = {
+            key: int((cover_counters.get("degraded") or {}).get(key, 0))
+            for key in COVER_DEGRADE_REASONS
+        }
+        cover_daily_used: int | None = None
+        cover_monthly_used: int | None = None
+        cover_quota_known = False
+        if db_ok:
+            try:
+                cover_usage = await asyncio.to_thread(
+                    get_wecom_cover_quota_usage,
+                    runtime.db_path,
+                    corp_fingerprint=wecom_corp_fingerprint(
+                        getattr(runtime, "wecom_corp_id", "")
+                    ),
+                    now=now,
+                )
+                cover_daily_used = int(cover_usage.get("daily_used"))
+                cover_monthly_used = int(cover_usage.get("monthly_used"))
+                cover_quota_known = True
+            except Exception:
+                cover_daily_used = None
+                cover_monthly_used = None
+                cover_quota_known = False
+        wecom_cover_status = {
+            "mode": cover_mode,
+            "enabled": cover_mode == "poster_v2",
+            "template": "v2",
+            "daily_used": cover_daily_used,
+            "monthly_used": cover_monthly_used,
+            "daily_cap": cover_daily_cap,
+            "monthly_cap": cover_monthly_cap,
+            "daily": {"used": cover_daily_used, "cap": cover_daily_cap},
+            "monthly": {"used": cover_monthly_used, "cap": cover_monthly_cap},
+            "quota_known": cover_quota_known,
+            "circuit_open": bool(cover_counters.get("circuit_open")),
+            "circuit_remaining_seconds": int(
+                cover_counters.get("circuit_remaining_seconds") or 0
+            ),
+            "consecutive_failures": int(cover_counters.get("consecutive_failures") or 0),
+            "circuit": {
+                "open": bool(cover_counters.get("circuit_open")),
+                "remaining_seconds": int(
+                    cover_counters.get("circuit_remaining_seconds") or 0
+                ),
+                "consecutive_failures": int(
+                    cover_counters.get("consecutive_failures") or 0
+                ),
+            },
+            "cache_hits": int(cover_counters.get("cache_hits") or 0),
+            "upload_successes": int(cover_counters.get("upload_successes") or 0),
+            "upload_failures": int(cover_counters.get("upload_failures") or 0),
+            "degraded": cover_degraded,
+            "degraded_reasons": cover_degraded,
+        }
         body: dict[str, Any] = {
             "status": "ok" if db_ok else "error",
             "service": "deal-monitor",
@@ -2587,6 +2839,7 @@ def create_app(
                 runtime,
                 client_available=getattr(request.app.state, "wecom_client", None) is not None,
             ),
+            "wecom_cover": wecom_cover_status,
             "llm": {
                 "configured": deepseek is not None,
                 "model": runtime.deepseek_model,

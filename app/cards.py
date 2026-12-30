@@ -31,6 +31,7 @@ from app.db import (
 from app.media_fetcher import (
     MediaFetcher,
     extract_buy_url_from_text,
+    is_guangdiu_tutorial_image,
     validate_article_url,
     validate_buy_url,
 )
@@ -925,6 +926,23 @@ def markup_json(markup: dict[str, Any] | None) -> str | None:
     return json.dumps(markup, ensure_ascii=False)
 
 
+def _media_cache_entry_usable(
+    cached: Any, *, role: str, current_url: Any
+) -> bool:
+    """Guard product-role TG file reuse against wrong source or tutorial images."""
+    if not isinstance(cached, dict) or not cached.get("telegram_file_id"):
+        return False
+    if role != "product":
+        return True
+    cached_url = str(cached.get("source_url") or "")
+    current = str(current_url or "")
+    if not cached_url or not current or cached_url != current:
+        return False
+    if is_guangdiu_tutorial_image(current) or is_guangdiu_tutorial_image(cached_url):
+        return False
+    return True
+
+
 def media_cache_source(snapshot: Any) -> str:
     """Media cache source namespace: 'webhook' for wb: fallback, else 'smzdm' article media."""
     post_id = str(_s(snapshot, "post_id", "") or "")
@@ -1260,6 +1278,8 @@ class CardDeliveryService:
                     continue
                 seen_urls.add(url)
                 cached = get_media_cache(self.db_path, source, post_id, role)
+                if not _media_cache_entry_usable(cached, role=role, current_url=url):
+                    continue
                 file_id = str(cached.get("telegram_file_id") or "") if cached else ""
                 if not file_id:
                     continue
@@ -1326,7 +1346,7 @@ class CardDeliveryService:
                 file_id = None
                 if source and post_id:
                     cached = get_media_cache(self.db_path, source, post_id, role)
-                    if cached and cached.get("telegram_file_id"):
+                    if _media_cache_entry_usable(cached, role=role, current_url=image_url):
                         file_id = str(cached["telegram_file_id"])
                 image_bytes = None
                 mime = "image/jpeg"

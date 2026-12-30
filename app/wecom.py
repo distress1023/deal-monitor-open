@@ -35,10 +35,25 @@ from app.config import (
     WECOM_USER_RE,
     parse_wecom_to_users,
 )
-from app.media_fetcher import validate_buy_url
+from app.media_fetcher import (
+    ALLOWED_IMAGE_TYPES as _WECOM_IMAGE_TYPES,
+    _all_public_ips,
+    _resolve_host_ips,
+    detect_image_type as _detect_image_type,
+    is_guangdiu_tutorial_image,
+    validate_buy_url,
+)
 from app.url_upgrade import (
     is_trusted_official_article_upgrade,
     upgrade_trusted_official_https,
+)
+from app.wecom_poster import (
+    PendingCoverBytesStore,
+    WeComCoverRuntime,
+    WeComCoverUrlCache,
+    build_wecom_poster_spec,
+    validate_wecom_poster_spec,
+    render_wecom_poster,
 )
 
 logger = logging.getLogger("deal_monitor.wecom")
@@ -58,6 +73,12 @@ WECOM_IMAGE_PROXY_HOSTS = frozenset(
     {"img01.sogoucdn.com", "img02.sogoucdn.com", "img03.sogoucdn.com", "img04.sogoucdn.com"}
 )
 WECOM_WEBHOOK_DIRECT_IMAGE_HOSTS = frozenset({"l.guangdiu.com"})
+WECOM_UPLOAD_IMAGE_PATH = "/cgi-bin/media/uploadimg"
+WECOM_COVER_CORP_FINGERPRINT_LEN = 24
+WECOM_COVER_MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+WECOM_COVER_MIN_UPLOAD_BYTES = 5
+WECOM_COVER_VERIFY_MAX_BYTES = 64 * 1024
+WECOM_HOSTED_COVER_HOSTS = ("wework.qpic.cn", "p.qpic.cn")
 WECOM_IMAGE_VERIFY_TIMEOUT_SECONDS = 2.0
 WECOM_RETRY_DELAYS: tuple[int, ...] = (60, 180, 300)
 WECOM_MAX_QUEUE_TTL = 7200
@@ -181,6 +202,12 @@ def wecom_binding_fingerprint(corp_id: Any, agent_id: Any) -> str:
         agent = 0
     digest = hashlib.sha256(f"{corp}|{agent}".encode("utf-8")).hexdigest()[:32]
     return f"v1:{digest}"
+
+
+def wecom_corp_fingerprint(corp_id: Any) -> str:
+    """Enterprise-only fingerprint (normalized corp id, sha256 first 24 hex, no agent)."""
+    corp = str(corp_id or "").strip().casefold()
+    return hashlib.sha256(corp.encode("utf-8")).hexdigest()[:WECOM_COVER_CORP_FINGERPRINT_LEN]
 
 
 def wecom_status(settings: Any, *, client_available: bool | None = None) -> dict[str, Any]:
@@ -568,8 +595,24 @@ def wecom_webhook_direct_image_allowed(url: Any) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
+    if parts.scheme.lower() != "https":
+        return False
+    if not parts.netloc or "@" in parts.netloc:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
     host = (parts.hostname or "").lower()
     if not host or host.endswith(".") or not _HOST_LABEL_RE.fullmatch(host):
+        return False
+    if not (parts.path or "").strip("/"):
+        return False
+    if is_guangdiu_tutorial_image(url):
         return False
     return (
         host in WECOM_WEBHOOK_DIRECT_IMAGE_HOSTS
@@ -577,6 +620,80 @@ def wecom_webhook_direct_image_allowed(url: Any) -> bool:
         or host in {"360buyimg.com", "alicdn.com"}
         or host.endswith((".360buyimg.com", ".alicdn.com"))
     )
+
+
+def validate_hosted_wecom_cover_url(url: Any) -> str | None:
+    """Strict validator for WeCom uploaded-image hosted URLs (https only, pure)."""
+    if not isinstance(url, str) or not url:
+        return None
+    if url != url.strip():
+        return None
+    if len(url.encode("utf-8", errors="ignore")) > WECOM_URL_MAX_BYTES:
+        return None
+    if "\\" in url or "#" in url:
+        return None
+    try:
+        raw_parts = urlsplit(url)
+    except ValueError:
+        return None
+    raw_host = raw_parts.hostname or ""
+    if not raw_host or raw_host.endswith(".") or raw_host != raw_host.lower():
+        # Hosts are normalized by validate_wecom_url, but a literal trailing dot is rejected.
+        if raw_host.endswith(".") or not raw_host:
+            return None
+    if raw_parts.scheme.lower() != "https":
+        return None
+    if raw_parts.username is not None or raw_parts.password is not None or "@" in raw_parts.netloc:
+        return None
+    try:
+        port = raw_parts.port
+    except ValueError:
+        return None
+    if port not in (None, 443):
+        return None
+    validated = validate_wecom_url(url)
+    if not validated:
+        return None
+    parts = urlsplit(validated)
+    host = (parts.hostname or "").lower()
+    if raw_host.rstrip(".").lower() != host:
+        return None
+    path = parts.path or ""
+    if host == "wework.qpic.cn":
+        prefix = "/wwpic3az/"
+    elif host == "p.qpic.cn":
+        prefix = "/pic_wework/"
+    else:
+        return None
+    if not path.startswith(prefix):
+        return None
+    remainder = path[len(prefix):]
+    if not remainder or not remainder.strip("/"):
+        return None
+    if "//" in path or not _image_path_is_safe(path):
+        return None
+    if _IMAGE_BAD_PERCENT_RE.search(path):
+        return None
+    for segment in path.split("/"):
+        decoded = segment
+        for _ in range(2):
+            nxt = unquote(decoded)
+            if nxt == decoded:
+                break
+            decoded = nxt
+        if decoded.strip() in {".", ".."} or "/" in decoded or "\\" in decoded:
+            return None
+    if _image_query_reject_keys(parts.query, allow_single_url=False):
+        return None
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        low_key = str(key or "").strip().lower()
+        if WECOM_BAD_QUERY_KEY_RE.search(low_key):
+            return None
+        if low_key in WECOM_REDIRECT_KEYS:
+            decoded = unquote(str(value or "")).strip().lower()
+            if decoded.startswith(("http://", "https://", "//")) or "://" in decoded:
+                return None
+    return validated
 
 
 def is_wecom_detail_image_collision(
@@ -1320,6 +1437,7 @@ def build_wecom_product_notification(
     allow_trusted_direct_fallback: bool = True,
     source_article_id: str | None = None,
     benchmark: Any = None,
+    poster_enabled: bool = False,
 ) -> dict[str, Any] | None:
     """Build the queue payload for a product WeCom child task (None when skipped)."""
     if not bool(getattr(settings, "wecom_configured", False)):
@@ -1347,11 +1465,23 @@ def build_wecom_product_notification(
     meta = _make_public_meta(
         card, to_users=getattr(settings, "wecom_to_users", ()) or (), binding=binding
     )
+    poster_spec = None
+    if (
+        poster_enabled
+        and final_product_image is not None
+        and card.get("msgtype") == "news"
+        and not _is_below_lower_bound(snapshot)
+        and bool(getattr(settings, "enable_photo_cards", False))
+    ):
+        try:
+            poster_spec = build_wecom_poster_spec(snapshot, normalized_kind, benchmark)
+        except Exception:
+            poster_spec = None
     price = _positive_finite(_snapshot_get(snapshot, "effective_unit_price"))
     return {
         "kind": f"wecom:{normalized_kind}",
         "html_text": _plain_preview(card),
-        "reply_markup_json": json.dumps({"wecom": meta}, ensure_ascii=False),
+        "reply_markup_json": build_wecom_queue_markup(meta, spec=poster_spec),
         "unit_price": price,
         "source_article_id": source_article_id,
     }
@@ -1466,6 +1596,97 @@ def validate_wecom_meta(meta: Any) -> dict[str, Any] | None:
     return normalized
 
 
+def _is_strict_decision_marker(value: Any) -> bool:
+    return type(value) is int and value == 1
+
+
+def build_wecom_queue_markup(
+    meta: dict[str, Any],
+    *,
+    spec: dict[str, Any] | None = None,
+    decided: bool = False,
+) -> str:
+    payload: dict[str, Any] = {"wecom": meta}
+    if decided:
+        payload["_cover_decided"] = 1
+    elif spec is not None:
+        clean_spec = validate_wecom_poster_spec(spec)
+        if clean_spec is not None:
+            payload["_poster_spec"] = clean_spec
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def parse_wecom_queue_envelope(reply_markup_json: Any) -> dict[str, Any] | None:
+    """Parse outer queue JSON while validating the inner WeCom meta strictly."""
+    raw_markup: str | None = reply_markup_json if isinstance(reply_markup_json, str) else None
+    raw: Any = reply_markup_json
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, dict):
+        return None
+    meta = validate_wecom_meta(raw.get("wecom"))
+    if meta is None:
+        return None
+    spec_present = "_poster_spec" in raw
+    spec = validate_wecom_poster_spec(raw.get("_poster_spec")) if spec_present else None
+    decided = _is_strict_decision_marker(raw.get("_cover_decided"))
+    return {
+        "meta": meta,
+        "spec": spec,
+        "spec_present": spec_present,
+        "decided": decided,
+        "raw": raw,
+        "raw_markup": raw_markup if raw_markup is not None else json.dumps(raw, ensure_ascii=False),
+    }
+
+
+def sanitize_wecom_queue_markup(reply_markup_json: Any) -> str | None:
+    """Validate incoming markup; keep only wecom + valid _poster_spec, drop other outer keys."""
+    raw: Any = reply_markup_json
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, dict):
+        return None
+    meta = validate_wecom_meta(raw.get("wecom"))
+    if meta is None:
+        return None
+    spec = None
+    if "_poster_spec" in raw:
+        spec = validate_wecom_poster_spec(raw.get("_poster_spec"))
+    return build_wecom_queue_markup(meta, spec=spec, decided=False)
+
+
+def build_wecom_decided_markup(
+    reply_markup_json: Any,
+    new_picurl: Any,
+    *,
+    hosted: bool,
+) -> tuple[str, dict[str, Any]] | None:
+    """Build fixed-decision markup: picurl updated, spec removed, marker=1."""
+    envelope = parse_wecom_queue_envelope(reply_markup_json)
+    if envelope is None:
+        return None
+    meta = dict(envelope["meta"])
+    if not isinstance(new_picurl, str) or not new_picurl:
+        return None
+    if hosted:
+        validated = validate_hosted_wecom_cover_url(new_picurl)
+    else:
+        validated = validate_wecom_url(new_picurl)
+        if validated and validated != meta.get("picurl"):
+            return None
+    if not validated:
+        return None
+    meta["picurl"] = validated
+    return build_wecom_queue_markup(meta, decided=True), meta
+
+
 def _canonical_recipients(recipients: Any, configured_users: Iterable[str]) -> list[str]:
     configured: dict[str, str] = {}
     for user in configured_users or ():
@@ -1526,6 +1747,24 @@ def _result(category: str, reason: str = "", **extra: Any) -> dict[str, Any]:
     }
     out.update(extra)
     return out
+
+
+def _upload_result(
+    category: str,
+    reason: str = "",
+    *,
+    url: str | None = None,
+    code: int | None = None,
+    retry_after: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "category": category,
+        "reason": reason,
+        "url": url,
+        "code": code,
+        "retry_after": retry_after,
+        "accepted": category == "ok",
+    }
 
 
 def _parse_retry_after(value: Any) -> int | None:
@@ -1592,6 +1831,7 @@ class WeComClient:
         transport: Any = None,
         timeout: float = 10.0,
         clock: Callable[[], float] | None = None,
+        resolver: Any = None,
     ) -> None:
         self._corp_id = str(corp_id or "")
         self._agent_id = int(agent_id)
@@ -1601,6 +1841,8 @@ class WeComClient:
         self._base_url = base
         self._binding = wecom_binding_fingerprint(self._corp_id, self._agent_id)
         self._clock = clock or time.monotonic
+        self._timeout = float(timeout)
+        self._resolver = resolver
         self._client = httpx.AsyncClient(
             trust_env=False,
             follow_redirects=False,
@@ -1654,12 +1896,22 @@ class WeComClient:
     def _token_valid(self, now: float) -> bool:
         return bool(self._token) and now < self._token_refresh_at
 
-    async def _fetch_token_with_expiry(self) -> tuple[str | None, float, dict[str, Any] | None]:
+    async def _fetch_token_with_expiry(
+        self, timeout: float | None = None
+    ) -> tuple[str | None, float, dict[str, Any] | None]:
         # Wrapper preserves the expiry without exposing it on the public client state.
         url = self._endpoint("/cgi-bin/gettoken")
+        request_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            remaining = float(timeout)
+            if remaining <= 0:
+                return None, 0.0, _result("retry", "wecom_token_retry:timeout")
+            request_kwargs["timeout"] = httpx.Timeout(remaining)
         try:
             resp = await self._client.get(
-                url, params={"corpid": self._corp_id, "corpsecret": self._secret}
+                url,
+                params={"corpid": self._corp_id, "corpsecret": self._secret},
+                **request_kwargs,
             )
         except asyncio.CancelledError:
             raise
@@ -1714,17 +1966,38 @@ class WeComClient:
             return None, 0.0, _result("retry", f"wecom_retry:{code}", code=code)
         return None, 0.0, _result("retry", f"wecom_code:{code}", code=code, unknown_code=code)
 
-    async def _get_token(self) -> tuple[str | None, dict[str, Any] | None]:
+    async def _get_token(
+        self, timeout: float | None = None
+    ) -> tuple[str | None, dict[str, Any] | None]:
         if self._token_fatal is not None:
             return None, dict(self._token_fatal)
+        deadline = (float(self._clock()) + float(timeout)) if timeout is not None else None
+        if deadline is not None and deadline - float(self._clock()) <= 0:
+            return None, _result("retry", "wecom_token_retry:timeout")
         now = float(self._clock())
         if self._token_valid(now):
             return self._token, None
-        async with self._token_lock:
+        if deadline is None:
+            await self._token_lock.acquire()
+        else:
+            remaining = deadline - float(self._clock())
+            if remaining <= 0:
+                return None, _result("retry", "wecom_token_retry:timeout")
+            try:
+                await asyncio.wait_for(self._token_lock.acquire(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return None, _result("retry", "wecom_token_retry:timeout")
+        try:
             now = float(self._clock())
             if self._token_valid(now):
                 return self._token, None
-            token, expires, error = await self._fetch_token_with_expiry()
+            if deadline is None:
+                token, expires, error = await self._fetch_token_with_expiry()
+            else:
+                remaining = deadline - float(self._clock())
+                if remaining <= 0:
+                    return None, _result("retry", "wecom_token_retry:timeout")
+                token, expires, error = await self._fetch_token_with_expiry(timeout=remaining)
             if error is not None or not token:
                 return None, error or _result("retry", "wecom_token_retry:invalid_response")
             now = float(self._clock())
@@ -1733,6 +2006,8 @@ class WeComClient:
             self._token_refresh_at = now + max(0.0, expires - lead)
             register_wecom_secret(token)
             return token, None
+        finally:
+            self._token_lock.release()
 
     async def _invalidate_token_if_same(self, stale: str | None) -> None:
         async with self._token_lock:
@@ -1841,6 +2116,215 @@ class WeComClient:
         if not isinstance(data, dict):
             return None, _result("ambiguous", "wecom_unknown:not_object")
         return data, None
+
+    async def _verify_hosted_cover_https(
+        self,
+        url: str,
+        *,
+        deadline: float,
+        clock: Callable[[], float],
+    ) -> bool:
+        """Independent HTTPS verification for historical http:// upload URLs (no credentials)."""
+        if not isinstance(url, str) or validate_hosted_wecom_cover_url(url) != url:
+            return False
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return False
+        if not host:
+            return False
+        remaining = float(deadline) - float(clock())
+        if remaining <= 0:
+            return False
+        try:
+            ips = await asyncio.wait_for(
+                asyncio.to_thread(_resolve_host_ips, host, self._resolver),
+                timeout=remaining,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        if not ips or not _all_public_ips(ips):
+            return False
+        remaining = float(deadline) - float(clock())
+        if remaining <= 0:
+            return False
+        timeout = min(float(self._timeout), remaining)
+        if timeout <= 0:
+            return False
+        try:
+            async with self._client.stream(
+                "GET", url, timeout=httpx.Timeout(timeout)
+            ) as resp:
+                if resp.status_code != 200:
+                    return False
+                declared = resp.headers.get("content-length")
+                if declared and declared.strip().isdigit():
+                    if int(declared.strip()) > WECOM_COVER_VERIFY_MAX_BYTES:
+                        return False
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ctype not in _WECOM_IMAGE_TYPES:
+                    return False
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > WECOM_COVER_VERIFY_MAX_BYTES:
+                        return False
+                    if float(deadline) - float(clock()) <= 0:
+                        return False
+                    chunks.append(chunk)
+                content = b"".join(chunks)
+                if not content:
+                    return False
+                detected = _detect_image_type(content)
+                if detected not in _WECOM_IMAGE_TYPES or detected != ctype:
+                    return False
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+
+    async def upload_image(
+        self,
+        image_bytes: Any,
+        *,
+        pre_post_check: Callable[[], Any] | None = None,
+        deadline: float | None = None,
+        timeout: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> dict[str, Any]:
+        """Upload one JPEG cover via /cgi-bin/media/uploadimg with per-POST hook.
+
+        The pre_post_check callback runs BEFORE EVERY upload POST attempt and is
+        the caller's chance to re-validate state and reserve quota atomically.
+        """
+        clock_fn = clock or self._clock
+        if not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+            return _upload_result("permanent", "wecom_cover_invalid_input")
+        raw = bytes(image_bytes)
+        if len(raw) < WECOM_COVER_MIN_UPLOAD_BYTES or len(raw) > WECOM_COVER_MAX_UPLOAD_BYTES:
+            return _upload_result("permanent", "wecom_cover_invalid_input")
+        started = float(clock_fn())
+        if deadline is None:
+            span = float(timeout) if timeout is not None else float(self._timeout)
+            deadline_ts = started + max(0.0, span)
+        else:
+            deadline_ts = float(deadline)
+        endpoint = self._endpoint(WECOM_UPLOAD_IMAGE_PATH)
+        retried_token = False
+        while True:
+            remaining = deadline_ts - float(clock_fn())
+            if remaining <= 0:
+                return _upload_result("ambiguous", "wecom_cover_timeout")
+            token, token_err = await self._get_token(timeout=remaining)
+            if token_err is not None or not token:
+                err = token_err or _result("retry", "wecom_token_retry:invalid_response")
+                return _upload_result(
+                    str(err.get("category") or "retry"),
+                    str(err.get("reason") or "wecom_token_retry:retry"),
+                    code=err.get("code"),
+                    retry_after=err.get("retry_after"),
+                )
+            if deadline_ts - float(clock_fn()) <= 0:
+                return _upload_result("ambiguous", "wecom_cover_timeout")
+            changed = await self._call_pre_post(pre_post_check)
+            if changed:
+                return _upload_result("cancelled", str(changed))
+            remaining = deadline_ts - float(clock_fn())
+            if remaining <= 0:
+                return _upload_result("ambiguous", "wecom_cover_timeout")
+            try:
+                resp = await self._client.post(
+                    endpoint,
+                    params={"access_token": token},
+                    files={"media": ("cover.jpg", raw, "image/jpeg")},
+                    timeout=httpx.Timeout(remaining),
+                )
+            except asyncio.CancelledError:
+                raise
+            except httpx.TimeoutException:
+                return _upload_result("ambiguous", "wecom_cover_timeout")
+            except httpx.HTTPError:
+                return _upload_result("ambiguous", "wecom_cover_transport")
+            except Exception:
+                return _upload_result("ambiguous", "wecom_cover_transport")
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 429:
+                return _upload_result(
+                    "rate_limit", "wecom_cover_rate_limited:429",
+                    retry_after=_parse_retry_after(resp.headers.get("retry-after")),
+                )
+            if 300 <= status < 400:
+                return _upload_result("permanent", f"wecom_cover_permanent:{status}")
+            if status == 408:
+                return _upload_result("ambiguous", "wecom_cover_timeout")
+            if 400 <= status < 500:
+                return _upload_result("permanent", f"wecom_cover_permanent:{status}")
+            if status >= 500:
+                return _upload_result("ambiguous", f"wecom_cover_http:{status}")
+            if status != 200:
+                return _upload_result("ambiguous", f"wecom_cover_unknown_http:{status}")
+            body = bytes(getattr(resp, "content", b"") or b"")
+            if not body.strip():
+                return _upload_result("ambiguous", "wecom_cover_truncated")
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                stripped = body.strip()
+                if stripped[:1] in (b"{", b"[") and stripped[-1:] not in (b"}", b"]"):
+                    return _upload_result("ambiguous", "wecom_cover_truncated")
+                return _upload_result("ambiguous", "wecom_cover_non_json")
+            if not isinstance(data, dict):
+                return _upload_result("ambiguous", "wecom_cover_not_object")
+            code = _numeric_code(data.get("errcode"))
+            if code is None:
+                return _upload_result("ambiguous", "wecom_cover_invalid_response")
+            if code == 0:
+                url_value = data.get("url")
+                if not isinstance(url_value, str) or not url_value:
+                    return _upload_result("ambiguous", "wecom_cover_invalid_url")
+                if url_value.startswith("https://"):
+                    validated = validate_hosted_wecom_cover_url(url_value)
+                    if not validated:
+                        return _upload_result("ambiguous", "wecom_cover_invalid_url")
+                    return _upload_result("ok", "", url=validated, code=0)
+                if url_value.startswith("http://"):
+                    try:
+                        parts = urlsplit(url_value)
+                    except ValueError:
+                        return _upload_result("ambiguous", "wecom_cover_invalid_url")
+                    candidate = urlunsplit(("https", parts.netloc, parts.path, parts.query, ""))
+                    validated = validate_hosted_wecom_cover_url(candidate)
+                    if not validated or validated != candidate:
+                        return _upload_result("ambiguous", "wecom_cover_invalid_url")
+                    if not await self._verify_hosted_cover_https(
+                        validated, deadline=deadline_ts, clock=clock_fn
+                    ):
+                        return _upload_result("ambiguous", "wecom_cover_https_verify_failed")
+                    return _upload_result("ok", "", url=validated, code=0)
+                return _upload_result("ambiguous", "wecom_cover_invalid_url")
+            if code in WECOM_TOKEN_EXPIRED_CODES:
+                if not retried_token and deadline_ts - float(clock_fn()) > 0.05:
+                    await self._invalidate_token_if_same(token)
+                    retried_token = True
+                    continue
+                return _upload_result(
+                    "permanent", f"wecom_cover_token_expired:{code}", code=code
+                )
+            if code in {45009, 45033}:
+                return _upload_result(
+                    "rate_limit", f"wecom_cover_rate_limited:{code}", code=code
+                )
+            if code in WECOM_PERMANENT_CODES:
+                return _upload_result(
+                    "permanent", f"wecom_cover_permanent:{code}", code=code
+                )
+            return _upload_result("retry", f"wecom_cover_code:{code}", code=code)
 
     def _classify_message_response(
         self, data: dict[str, Any], active: list[str]

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import html
+import inspect
 import json
 import logging
 import re
 import time
 from contextlib import closing
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from app.benchmark import BenchmarkSnapshot
 from app.calculator import PROCESSED_MEAT_RISK_FLAG, CalcResult
@@ -21,6 +23,7 @@ from app.db import (
     connect,
     expire_notifications,
     fetch_due_notifications,
+    finalize_wecom_cover_decision,
     get_card_snapshot,
     mark_notification_expired,
     mark_notification_failed,
@@ -31,6 +34,7 @@ from app.db import (
     mark_wecom_notification_sent,
     mark_wecom_notification_terminal,
     requeue_stale_claims,
+    reserve_wecom_cover_quota,
 )
 from app.wecom import (
     WECOM_MAX_UNKNOWN_RETRIES,
@@ -39,13 +43,23 @@ from app.wecom import (
     WECOM_RETRY_DELAYS,
     WECOM_STEAL_KIND,
     WECOM_WATCH_KIND,
+    build_wecom_decided_markup,
     intersect_recipients,
+    parse_wecom_queue_envelope,
     parse_wecom_queue_meta,
     register_wecom_secret,
+    validate_hosted_wecom_cover_url,
     validate_wecom_meta,
+    validate_wecom_url,
     wecom_allowed_to_send,
     wecom_binding_fingerprint,
+    wecom_corp_fingerprint,
     wecom_status,
+)
+from app.wecom_poster import (
+    WeComCoverRuntime,
+    poster_cache_key,
+    validate_wecom_poster_spec,
 )
 from app.xianbao_public import (
     article_id_from_record,
@@ -59,6 +73,7 @@ QUEUE_TTL_SECONDS = 7200
 QUEUE_RETRY_DELAYS: tuple[int, ...] = (60, 180, 300)
 CLAIM_TIMEOUT_SECONDS = 300
 DELAYED_CONSENSUS_THRESHOLD_SECONDS = 900
+_COVER_ROW_ERROR = object()
 _XB_LINK_RE = re.compile(r"https?://(?:www\.|new\.)?xianbao\.fun/[^\s\"'<>]+", re.IGNORECASE)
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -659,9 +674,35 @@ class NotificationDispatcher:
         settings: Any = None,
         max_wecom_per_tick: int = 5,
         rules_getter: Any = None,
+        pending_cover_bytes: Any = None,
+        wecom_cover_cache: Any = None,
+        cover_runtime: Any = None,
+        cover_clock: Any = None,
+        cover_wall_clock: Any = None,
     ) -> None:
         self.db_path = db_path
         self._rules_getter = rules_getter
+        self._cover_runtime = cover_runtime or WeComCoverRuntime(
+            store=pending_cover_bytes,
+            cache=wecom_cover_cache,
+            clock=cover_clock or time.monotonic,
+        )
+        self.pending_cover_bytes = self._cover_runtime.pending_store
+        self.wecom_cover_cache = self._cover_runtime.cache
+        self._cover_clock = cover_clock or getattr(
+            self._cover_runtime, "clock", time.monotonic
+        )
+        self._cover_wall_clock = cover_wall_clock or time.time
+        shared_inflight = getattr(self.wecom_cover_cache, "inflight", None)
+        if not isinstance(shared_inflight, dict):
+            shared_inflight = {}
+            try:
+                self.wecom_cover_cache.inflight = shared_inflight
+            except Exception:
+                pass
+        self._cover_inflight: dict[str, tuple[Any, Any]] = shared_inflight
+        self._cover_round_budget_seconds = 2.0
+        self._cover_item_budget_seconds = 1.0
         self._steal_liveness_cache: dict[str, tuple[int, str]] = {}
         self.sender = sender
         self.retry_delays = tuple(int(d) for d in retry_delays) or QUEUE_RETRY_DELAYS
@@ -1546,6 +1587,764 @@ class NotificationDispatcher:
             )
         return actions
 
+    # ------------------------------------------------------------------
+    # v1.1.17 WeCom V2 cover decision pipeline (bounded, fail-safe)
+    # ------------------------------------------------------------------
+    def _cover_now(self) -> float:
+        return float(self._cover_clock())
+
+    def _cover_wall_now(self) -> int:
+        return int(self._cover_wall_clock())
+
+    def _cover_rules_info(self) -> dict[str, Any] | None:
+        rules = self._latest_rules()
+        if rules is None:
+            return None
+        if not hasattr(rules, "wecom_cover_mode") and hasattr(rules, "rules"):
+            rules = getattr(rules, "rules")
+        mode = str(getattr(rules, "wecom_cover_mode", "off") or "off").strip().lower()
+        if mode not in {"off", "poster_v2"}:
+            mode = "off"
+        daily = getattr(rules, "wecom_cover_daily_cap", 200)
+        monthly = getattr(rules, "wecom_cover_monthly_cap", 2600)
+        if isinstance(daily, bool) or not isinstance(daily, int) or daily < 0:
+            daily = 0
+        if isinstance(monthly, bool) or not isinstance(monthly, int) or monthly < 0:
+            monthly = 0
+        return {"mode": mode, "daily_cap": int(daily), "monthly_cap": int(monthly)}
+
+    def _cover_fetch_row_sync(self, item_id: int) -> Any:
+        try:
+            with closing(connect(self.db_path, timeout=0.25)) as conn:
+                row = conn.execute(
+                    "SELECT id, status, COALESCE(version, 1) AS version, claimed_at, "
+                    "expires_at, event_id, card_id, kind, reply_markup_json "
+                    "FROM notify_queue WHERE id = ?",
+                    (int(item_id),),
+                ).fetchone()
+            return dict(row) if row is not None else None
+        except Exception:
+            return _COVER_ROW_ERROR
+
+    def _cover_degrade(self, reason: str) -> None:
+        mapping = {
+            "cover_mode_off": "mode_off",
+            "cover_spec_invalid": "spec_invalid",
+            "cover_no_bytes": "no_bytes",
+            "cover_rules_unavailable": "rules_unavailable",
+            "cover_circuit_open": "circuit_open",
+            "cover_busy": "busy",
+            "cover_budget": "budget",
+            "cover_encode_failed": "encode_failed",
+            "cover_image_invalid": "image_invalid",
+            "cover_quota_zero": "quota_zero",
+            "cover_quota_exhausted": "quota_exhausted",
+            "cover_upload_failed": "upload_failed",
+            "cover_upload_rate_limited": "upload_rate_limited",
+            "cover_upload_ambiguous": "upload_ambiguous",
+            "cover_cache_invalid": "cache_invalid",
+            "cover_db_error": "db_error",
+            "cover_business": "business_cancelled",
+            "cover_state_changed": "state_changed",
+        }
+        self._cover_runtime.record_degrade(mapping.get(str(reason or ""), "other"))
+
+    async def _cover_check_state(
+        self,
+        item: dict[str, Any],
+        *,
+        expected_version: int,
+        expected_claimed_at: int,
+        meta: dict[str, Any],
+        expected_raw: str | None = None,
+    ) -> dict[str, Any]:
+        wall_now = self._cover_wall_now()
+        try:
+            row = await asyncio.to_thread(self._cover_fetch_row_sync, int(item["id"]))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            row = _COVER_ROW_ERROR
+        if row is _COVER_ROW_ERROR:
+            return {"reason": "cover_db_error", "row": None, "active": [], "now": wall_now}
+        if row is None:
+            return {"reason": "wecom_state_changed", "row": None, "active": [], "now": wall_now}
+        try:
+            row_version = int(row.get("version") or 1)
+            row_claimed = int(row.get("claimed_at") or 0)
+            row_expires = int(row.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            return {"reason": "wecom_state_changed", "row": row, "active": [], "now": wall_now}
+        if (
+            str(row.get("status") or "") != "sending"
+            or row_version != int(expected_version)
+            or row_claimed != int(expected_claimed_at)
+            or row.get("event_id") != item.get("event_id")
+            or row.get("card_id") != item.get("card_id")
+            or str(row.get("kind") or "").strip().lower()
+            != str(item.get("kind") or "").strip().lower()
+        ):
+            return {"reason": "wecom_state_changed", "row": row, "active": [], "now": wall_now}
+        if expected_raw is not None and str(row.get("reply_markup_json") or "") != str(expected_raw):
+            return {"reason": "wecom_state_changed", "row": row, "active": [], "now": wall_now}
+        if row_expires <= wall_now:
+            return {"reason": "wecom_expired", "row": row, "active": [], "now": wall_now}
+        cfg = self.wecom_settings
+        if cfg is None or not wecom_allowed_to_send(cfg, self.wecom_client):
+            reason_biz = (
+                "wecom_dry_run"
+                if cfg is not None and bool(getattr(cfg, "dry_run", True))
+                else "wecom_disabled"
+            )
+            return {"reason": reason_biz, "row": row, "active": [], "now": wall_now}
+        binding = wecom_binding_fingerprint(
+            getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
+        )
+        if str(meta.get("binding") or "") != binding:
+            return {"reason": "wecom_binding_changed", "row": row, "active": [], "now": wall_now}
+        active = intersect_recipients(
+            meta.get("to_users"), tuple(getattr(cfg, "wecom_to_users", ()) or ())
+        )
+        if not active:
+            return {"reason": "wecom_recipients_removed", "row": row, "active": [], "now": wall_now}
+        return {"reason": None, "row": row, "active": active, "now": wall_now}
+
+    async def _cover_terminalize(
+        self,
+        item: dict[str, Any],
+        reason: str,
+        expected_version: int,
+        expected_claimed_at: int,
+    ) -> str:
+        safe = self._safe_wecom_reason(reason, "wecom_state_changed")
+        status = "expired" if safe == "wecom_expired" else "cancelled"
+        try:
+            confirmed = await asyncio.to_thread(
+                mark_wecom_notification_terminal,
+                self.db_path,
+                int(item["id"]),
+                status,
+                safe,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            confirmed = False
+        if confirmed:
+            return (
+                f"wecom_expired:{int(item['id'])}"
+                if status == "expired"
+                else f"wecom_cancelled:{int(item['id'])}"
+            )
+        return f"wecom_unconfirmed:{int(item['id'])}"
+
+    async def _cover_schedule_retry(
+        self,
+        item: dict[str, Any],
+        reason: str,
+        expected_version: int,
+        expected_claimed_at: int,
+    ) -> str:
+        safe = self._safe_wecom_reason(reason, "wecom_cover_decision_unconfirmed")
+        new_retry = int(item.get("retry_count") or 0) + 1
+        delay = self._wecom_delay_for(new_retry)
+        now_wall = self._cover_wall_now()
+        next_retry = now_wall + delay
+        try:
+            if next_retry >= int(item.get("expires_at") or 0):
+                confirmed = await asyncio.to_thread(
+                    mark_wecom_notification_terminal,
+                    self.db_path,
+                    int(item["id"]),
+                    "expired",
+                    safe,
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                )
+                return (
+                    f"wecom_expired:{int(item['id'])}"
+                    if confirmed else f"wecom_unconfirmed:{int(item['id'])}"
+                )
+            updated = await asyncio.to_thread(
+                mark_wecom_notification_retry,
+                self.db_path,
+                int(item["id"]),
+                new_retry,
+                next_retry,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                last_error=safe,
+            )
+            return (
+                f"wecom_retry:{int(item['id'])}:{delay}"
+                if updated else f"wecom_unconfirmed:{int(item['id'])}"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return f"wecom_unconfirmed:{int(item['id'])}"
+
+    async def _cover_apply_decision(
+        self,
+        item: dict[str, Any],
+        *,
+        expected_version: int,
+        expected_claimed_at: int,
+        expected_binding: str,
+        original_meta: dict[str, Any],
+        original_raw: str,
+        chosen_picurl: str,
+        hosted: bool,
+    ) -> dict[str, Any]:
+        pre_state = await self._cover_check_state(
+            item,
+            expected_version=expected_version,
+            expected_claimed_at=expected_claimed_at,
+            meta=original_meta,
+            expected_raw=original_raw,
+        )
+        if pre_state.get("reason"):
+            pre_reason = str(pre_state["reason"])
+            if pre_reason.startswith("wecom_"):
+                return {"ok": False, "business_reason": pre_reason}
+            return {"ok": False, "retry_reason": "wecom_cover_decision_unconfirmed"}
+        try:
+            built = build_wecom_decided_markup(
+                original_raw, chosen_picurl, hosted=bool(hosted)
+            )
+        except Exception:
+            built = None
+        if built is None:
+            return {"ok": False, "retry_reason": "wecom_cover_decision_unconfirmed"}
+        expected_markup, expected_meta = built
+        wall_now = self._cover_wall_now()
+        try:
+            fin = await asyncio.to_thread(
+                finalize_wecom_cover_decision,
+                self.db_path,
+                queue_id=int(item["id"]),
+                version=int(expected_version),
+                claimed_at=int(expected_claimed_at),
+                event_id=item.get("event_id"),
+                card_id=item.get("card_id"),
+                expires_at=int(item.get("expires_at") or 0),
+                now=wall_now,
+                kind=str(item.get("kind") or "").strip().lower(),
+                expected_reply_markup_json=original_raw,
+                new_picurl=chosen_picurl,
+                hosted=bool(hosted),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            fin = {"status": "error"}
+        if not isinstance(fin, dict):
+            fin = {"status": "error"}
+        try:
+            row = await asyncio.to_thread(self._cover_fetch_row_sync, int(item["id"]))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            row = _COVER_ROW_ERROR
+        if row is _COVER_ROW_ERROR or row is None:
+            return {"ok": False, "retry_reason": "wecom_cover_decision_unconfirmed"}
+        wall_after = self._cover_wall_now()
+        try:
+            identity_ok = (
+                str(row.get("status") or "") == "sending"
+                and int(row.get("version") or 1) == int(expected_version)
+                and int(row.get("claimed_at") or 0) == int(expected_claimed_at)
+                and row.get("event_id") == item.get("event_id")
+                and row.get("card_id") == item.get("card_id")
+                and str(row.get("kind") or "").strip().lower()
+                == str(item.get("kind") or "").strip().lower()
+                and int(row.get("expires_at") or 0) == int(item.get("expires_at") or 0)
+                and int(row.get("expires_at") or 0) > wall_after
+            )
+        except (TypeError, ValueError):
+            identity_ok = False
+        if not identity_ok:
+            return {"ok": False, "retry_reason": "wecom_cover_decision_unconfirmed"}
+        read_markup = str(row.get("reply_markup_json") or "")
+        envelope = parse_wecom_queue_envelope(read_markup)
+        if (
+            read_markup == expected_markup
+            and envelope is not None
+            and envelope.get("decided")
+            and not envelope.get("spec_present")
+        ):
+            meta_r = dict(envelope.get("meta") or {})
+            same = (
+                meta_r.get("version") == original_meta.get("version")
+                and meta_r.get("msgtype") == original_meta.get("msgtype")
+                and meta_r.get("title") == original_meta.get("title")
+                and meta_r.get("description") == original_meta.get("description")
+                and meta_r.get("url") == original_meta.get("url")
+                and meta_r.get("to_users") == original_meta.get("to_users")
+                and meta_r.get("binding") == original_meta.get("binding")
+            )
+            pic = str(meta_r.get("picurl") or "")
+            if hosted:
+                valid_pic = validate_hosted_wecom_cover_url(pic)
+            else:
+                valid_pic = (
+                    validate_wecom_url(pic)
+                    if pic == str(original_meta.get("picurl") or "")
+                    else None
+                )
+            if (
+                same
+                and valid_pic
+                and str(meta_r.get("binding") or "") == str(expected_binding or "")
+                and pic == str(expected_meta.get("picurl") or "")
+            ):
+                cfg = self.wecom_settings
+                active = (
+                    intersect_recipients(
+                        meta_r.get("to_users"),
+                        tuple(getattr(cfg, "wecom_to_users", ()) or ()),
+                    )
+                    if cfg is not None else []
+                )
+                if not active:
+                    return {"ok": False, "business_reason": "wecom_recipients_removed"}
+                return {
+                    "ok": True,
+                    "markup": read_markup,
+                    "meta": meta_r,
+                    "active": active,
+                }
+        if read_markup == original_raw or str(fin.get("status") or "") in {
+            "error", "invalid", "not_matched"
+        }:
+            return {"ok": False, "retry_reason": "wecom_cover_decision_unconfirmed"}
+        return {"ok": False, "retry_reason": "wecom_cover_decision_conflict"}
+
+    async def _handle_cover_for_item(
+        self,
+        item: dict[str, Any],
+        *,
+        kind: str,
+        meta: dict[str, Any],
+        expected_version: int,
+        expected_claimed_at: int,
+        round_deadline: float,
+    ) -> dict[str, Any] | None:
+        raw_markup = item.get("reply_markup_json")
+        envelope = parse_wecom_queue_envelope(raw_markup)
+        if envelope is None:
+            return None
+        if envelope.get("decided"):
+            pic = str(meta.get("picurl") or "")
+            try:
+                host = (urlsplit(pic).hostname or "").lower()
+            except Exception:
+                host = ""
+            if host in {"wework.qpic.cn", "p.qpic.cn"}:
+                valid_fixed = validate_hosted_wecom_cover_url(pic)
+            else:
+                valid_fixed = validate_wecom_url(pic)
+            if not valid_fixed:
+                action = await self._cover_terminalize(
+                    item, "wecom_invalid_payload", expected_version, expected_claimed_at
+                )
+                return {"mode": "done", "action": action}
+            return None
+        if not envelope.get("spec_present"):
+            return None
+        if kind not in WECOM_PRODUCT_QUEUE_KINDS or meta.get("msgtype") != "news":
+            return None
+        if kind == "wecom:spec_warning" and self._is_blb_card_id(item.get("card_id")):
+            return None
+
+        runtime = self._cover_runtime
+        expected_binding = str(meta.get("binding") or "")
+        original_meta = dict(meta)
+        original_raw = str(raw_markup or "")
+        original_picurl = str(meta.get("picurl") or "")
+        spec = envelope.get("spec")
+        item_deadline = min(
+            float(round_deadline), self._cover_now() + self._cover_item_budget_seconds
+        )
+
+        async def _finish(dec_result: dict[str, Any]) -> dict[str, Any]:
+            if dec_result.get("ok"):
+                return {
+                    "mode": "send",
+                    "meta": dec_result["meta"],
+                    "active": dec_result["active"],
+                    "markup": dec_result["markup"],
+                }
+            if dec_result.get("retry_reason"):
+                action = await self._cover_schedule_retry(
+                    item,
+                    str(dec_result["retry_reason"]),
+                    expected_version,
+                    expected_claimed_at,
+                )
+                return {"mode": "done", "action": action}
+            if dec_result.get("business_reason"):
+                self._cover_degrade("cover_business")
+                action = await self._cover_terminalize(
+                    item,
+                    str(dec_result["business_reason"]),
+                    expected_version,
+                    expected_claimed_at,
+                )
+                return {"mode": "done", "action": action}
+            action = await self._cover_schedule_retry(
+                item, "wecom_cover_decision_unconfirmed", expected_version, expected_claimed_at
+            )
+            return {"mode": "done", "action": action}
+
+        async def _fallback_original(reason: str) -> dict[str, Any]:
+            self._cover_degrade(reason)
+            dec_result = await self._cover_apply_decision(
+                item,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                expected_binding=expected_binding,
+                original_meta=original_meta,
+                original_raw=original_raw,
+                chosen_picurl=original_picurl,
+                hosted=False,
+            )
+            return await _finish(dec_result)
+
+        async def _business_result(reason: str) -> dict[str, Any]:
+            runtime.record_degrade("business_cancelled")
+            action = await self._cover_terminalize(
+                item, reason, expected_version, expected_claimed_at
+            )
+            return {"mode": "done", "action": action}
+
+        if spec is None:
+            return await _fallback_original("cover_spec_invalid")
+        if not bool(getattr(self.wecom_settings, "enable_photo_cards", False)):
+            return await _fallback_original("cover_mode_off")
+
+        rules_info = self._cover_rules_info()
+        if rules_info is None:
+            return await _fallback_original("cover_rules_unavailable")
+        if rules_info["mode"] != "poster_v2":
+            try:
+                self.pending_cover_bytes.take(
+                    (
+                        int(item["id"]),
+                        int(expected_version),
+                        item.get("event_id"),
+                        str(item.get("card_id")),
+                        original_picurl,
+                    )
+                )
+            except Exception:
+                pass
+            return await _fallback_original("cover_mode_off")
+
+        key_tuple = (
+            int(item["id"]),
+            int(expected_version),
+            item.get("event_id"),
+            str(item.get("card_id")),
+            original_picurl,
+        )
+        try:
+            image_bytes = self.pending_cover_bytes.take(key_tuple)
+        except Exception:
+            image_bytes = None
+        if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes:
+            return await _fallback_original("cover_no_bytes")
+        image_bytes = bytes(image_bytes)
+        cache_key = poster_cache_key(
+            binding=expected_binding,
+            provider="wecom_upload_image",
+            image_bytes=image_bytes,
+            spec=spec,
+        )
+        if not cache_key:
+            return await _fallback_original("cover_spec_invalid")
+
+        cached = None
+        try:
+            cached = self.wecom_cover_cache.get(cache_key)
+        except Exception:
+            cached = None
+        if cached:
+            try:
+                runtime.record_cache_hit()
+            except Exception:
+                pass
+            dec_result = await self._cover_apply_decision(
+                item,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                expected_binding=expected_binding,
+                original_meta=original_meta,
+                original_raw=original_raw,
+                chosen_picurl=cached,
+                hosted=True,
+            )
+            return await _finish(dec_result)
+
+        if runtime.circuit_open():
+            return await _fallback_original("cover_circuit_open")
+        if rules_info["daily_cap"] <= 0 or rules_info["monthly_cap"] <= 0:
+            return await _fallback_original("cover_quota_zero")
+        if item_deadline - self._cover_now() <= 0:
+            return await _fallback_original("cover_budget")
+
+        # Single-flight per cache key inside this dispatcher event loop.
+        loop = asyncio.get_running_loop()
+        inflight = self._cover_inflight.get(cache_key)
+        if inflight is not None and inflight[0] is loop and not inflight[1].done():
+            existing_future = inflight[1]
+            remaining = item_deadline - self._cover_now()
+            if remaining <= 0:
+                return await _fallback_original("cover_budget")
+            try:
+                result_flag = await asyncio.wait_for(
+                    asyncio.shield(existing_future), timeout=remaining
+                )
+            except asyncio.TimeoutError:
+                return await _fallback_original("cover_budget")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                result_flag = False
+            if not result_flag:
+                return await _fallback_original("cover_busy")
+            info_now = self._cover_rules_info()
+            if info_now is None:
+                return await _fallback_original("cover_rules_unavailable")
+            if info_now["mode"] != "poster_v2":
+                return await _fallback_original("cover_mode_off")
+            try:
+                cached_after = self.wecom_cover_cache.get(cache_key)
+            except Exception:
+                cached_after = None
+            if not cached_after:
+                return await _fallback_original("cover_busy")
+            try:
+                runtime.record_cache_hit()
+            except Exception:
+                pass
+            dec_result = await self._cover_apply_decision(
+                item,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                expected_binding=expected_binding,
+                original_meta=original_meta,
+                original_raw=original_raw,
+                chosen_picurl=cached_after,
+                hosted=True,
+            )
+            return await _finish(dec_result)
+
+        owner_future = loop.create_future()
+        self._cover_inflight[cache_key] = (loop, owner_future)
+
+        def _resolve_owner(value: bool) -> None:
+            if not owner_future.done():
+                try:
+                    owner_future.set_result(bool(value))
+                except Exception:
+                    pass
+
+        try:
+            enc_timeout = max(0.0, item_deadline - self._cover_now())
+            if enc_timeout <= 0:
+                _resolve_owner(False)
+                return await _fallback_original("cover_budget")
+            enc_status, poster_bytes = await runtime.encode(
+                spec, image_bytes, timeout=enc_timeout
+            )
+            if enc_status != "ok" or not isinstance(poster_bytes, (bytes, bytearray)) or not poster_bytes:
+                _resolve_owner(False)
+                if enc_status == "busy":
+                    return await _fallback_original("cover_busy")
+                if enc_status == "timeout":
+                    return await _fallback_original("cover_budget")
+                if enc_status == "invalid":
+                    return await _fallback_original("cover_image_invalid")
+                return await _fallback_original("cover_encode_failed")
+            poster_bytes = bytes(poster_bytes)
+
+            state = await self._cover_check_state(
+                item,
+                expected_version=expected_version,
+                expected_claimed_at=expected_claimed_at,
+                meta=original_meta,
+                expected_raw=original_raw,
+            )
+            if state.get("reason"):
+                reason_state = str(state["reason"])
+                _resolve_owner(False)
+                if reason_state.startswith("wecom_"):
+                    return await _business_result(reason_state)
+                return await _fallback_original(reason_state)
+            info_pre = self._cover_rules_info()
+            if info_pre is None:
+                _resolve_owner(False)
+                return await _fallback_original("cover_rules_unavailable")
+            if info_pre["mode"] != "poster_v2":
+                _resolve_owner(False)
+                return await _fallback_original("cover_mode_off")
+            if info_pre["daily_cap"] <= 0 or info_pre["monthly_cap"] <= 0:
+                _resolve_owner(False)
+                return await _fallback_original("cover_quota_zero")
+            if item_deadline - self._cover_now() <= 0:
+                _resolve_owner(False)
+                return await _fallback_original("cover_budget")
+
+            upload_fn = getattr(self.wecom_client, "upload_image", None)
+            if not callable(upload_fn):
+                _resolve_owner(False)
+                return await _fallback_original("cover_upload_failed")
+
+            cfg = self.wecom_settings
+            corp_fp = wecom_corp_fingerprint(getattr(cfg, "wecom_corp_id", ""))
+
+            async def _cover_pre_post_upload() -> str | None:
+                st = await self._cover_check_state(
+                    item,
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    meta=original_meta,
+                    expected_raw=original_raw,
+                )
+                if st.get("reason"):
+                    return str(st["reason"])
+                info_now = self._cover_rules_info()
+                if info_now is None:
+                    return "cover_rules_unavailable"
+                if info_now["mode"] != "poster_v2":
+                    return "cover_mode_off"
+                if info_now["daily_cap"] <= 0 or info_now["monthly_cap"] <= 0:
+                    return "cover_quota_zero"
+                if item_deadline - self._cover_now() <= 0:
+                    return "cover_budget"
+                wall_now = self._cover_wall_now()
+                try:
+                    quota_res = await asyncio.to_thread(
+                        reserve_wecom_cover_quota,
+                        self.db_path,
+                        corp_fingerprint=corp_fp,
+                        now=wall_now,
+                        daily_cap=info_now["daily_cap"],
+                        monthly_cap=info_now["monthly_cap"],
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return "cover_db_error"
+                if not quota_res.get("reserved"):
+                    reason_q = str(quota_res.get("reason") or "error")
+                    if reason_q in {
+                        "daily_cap_exceeded", "monthly_cap_exceeded",
+                        "quota_zero", "invalid_cap",
+                    }:
+                        return "cover_quota_exhausted"
+                    return "cover_db_error"
+                if item_deadline - self._cover_now() <= 0:
+                    # Reservation is conservative and never refunded if the budget
+                    # expires before the actual POST.
+                    return "cover_budget"
+                return None
+
+            upload_kwargs: dict[str, Any] = {"pre_post_check": _cover_pre_post_upload}
+            try:
+                sig = inspect.signature(upload_fn)
+                accepts_kwargs = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if accepts_kwargs or "deadline" in sig.parameters:
+                    upload_kwargs["deadline"] = item_deadline
+            except (TypeError, ValueError):
+                upload_kwargs["deadline"] = item_deadline
+            upload_remaining = item_deadline - self._cover_now()
+            if upload_remaining <= 0:
+                _resolve_owner(False)
+                return await _fallback_original("cover_budget")
+            try:
+                upload_coro = upload_fn(poster_bytes, **upload_kwargs)
+                upload_res = await asyncio.wait_for(
+                    upload_coro, timeout=upload_remaining
+                )
+            except asyncio.TimeoutError:
+                upload_res = {"category": "ambiguous", "reason": "wecom_cover_timeout"}
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                upload_res = {"category": "ambiguous", "reason": "wecom_cover_transport"}
+            if not isinstance(upload_res, dict):
+                upload_res = {"category": "ambiguous", "reason": "wecom_cover_bad_response"}
+            category = str(upload_res.get("category") or "")
+            up_reason = str(upload_res.get("reason") or "")
+            if category == "ok":
+                hosted_url = validate_hosted_wecom_cover_url(upload_res.get("url"))
+                if not hosted_url:
+                    runtime.record_upload_failure()
+                    _resolve_owner(False)
+                    return await _fallback_original("cover_upload_ambiguous")
+                try:
+                    self.wecom_cover_cache.put(cache_key, hosted_url)
+                except Exception:
+                    pass
+                runtime.record_upload_success()
+                _resolve_owner(True)
+                state_after = await self._cover_check_state(
+                    item,
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    meta=original_meta,
+                    expected_raw=original_raw,
+                )
+                if state_after.get("reason"):
+                    reason_state = str(state_after["reason"])
+                    if reason_state.startswith("wecom_"):
+                        return await _business_result(reason_state)
+                    return await _fallback_original(reason_state)
+                info_after = self._cover_rules_info()
+                if info_after is None:
+                    return await _fallback_original("cover_rules_unavailable")
+                if info_after["mode"] != "poster_v2":
+                    return await _fallback_original("cover_mode_off")
+                dec_result = await self._cover_apply_decision(
+                    item,
+                    expected_version=expected_version,
+                    expected_claimed_at=expected_claimed_at,
+                    expected_binding=expected_binding,
+                    original_meta=original_meta,
+                    original_raw=original_raw,
+                    chosen_picurl=hosted_url,
+                    hosted=True,
+                )
+                return await _finish(dec_result)
+            if category == "cancelled":
+                _resolve_owner(False)
+                if up_reason.startswith("cover_"):
+                    return await _fallback_original(up_reason)
+                return await _business_result(up_reason)
+            _resolve_owner(False)
+            if category == "rate_limit":
+                runtime.record_upload_failure(rate_limited=True)
+                return await _fallback_original("cover_upload_rate_limited")
+            runtime.record_upload_failure()
+            if category == "ambiguous":
+                return await _fallback_original("cover_upload_ambiguous")
+            return await _fallback_original("cover_upload_failed")
+        except asyncio.CancelledError:
+            _resolve_owner(False)
+            raise
+        finally:
+            _resolve_owner(False)
+            current_inflight = self._cover_inflight.get(cache_key)
+            if current_inflight is not None and current_inflight[1] is owner_future:
+                self._cover_inflight.pop(cache_key, None)
+
     async def _process_wecom_due(self, current: int) -> list[str]:
         actions: list[str] = []
         cfg = self.wecom_settings
@@ -1553,6 +2352,7 @@ class NotificationDispatcher:
             return actions
         if not wecom_allowed_to_send(cfg, self.wecom_client):
             return actions
+        cover_round_deadline = self._cover_now() + self._cover_round_budget_seconds
         processed = 0
         due = fetch_due_notifications(
             self.db_path, current, limit=self.max_wecom_per_tick, channel="wecom"
@@ -1678,6 +2478,35 @@ class NotificationDispatcher:
                 _strict_terminal("cancelled", "wecom_recipients_removed")
                 actions.append(f"wecom_cancelled:{item_id}")
                 continue
+            if kind in WECOM_PRODUCT_QUEUE_KINDS and meta.get("msgtype") == "news":
+                try:
+                    cover_outcome = await self._handle_cover_for_item(
+                        item,
+                        kind=kind,
+                        meta=meta,
+                        expected_version=expected_version,
+                        expected_claimed_at=expected_claimed_at,
+                        round_deadline=cover_round_deadline,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("WeCom 封面处理异常（队列 #%s，回退原链）", item_id)
+                    cover_outcome = None
+                if cover_outcome is not None:
+                    if cover_outcome.get("mode") == "done":
+                        action = str(cover_outcome.get("action") or "")
+                        if action:
+                            actions.append(action)
+                        continue
+                    if cover_outcome.get("mode") == "send":
+                        meta = dict(cover_outcome.get("meta") or {})
+                        active = list(cover_outcome.get("active") or [])
+                        item["reply_markup_json"] = str(cover_outcome.get("markup") or "")
+                        if not active:
+                            _strict_terminal("cancelled", "wecom_recipients_removed")
+                            actions.append(f"wecom_cancelled:{item_id}")
+                            continue
 
             async def pre_post() -> str | None:
                 now_pre = int(time.time())

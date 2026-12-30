@@ -22,6 +22,7 @@ import time
 import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -535,16 +536,17 @@ LLM_OK_DECISIONS = (
 COOLDOWN_SPEC_PREFIXES = ("spec:", "ref:")
 
 
-def connect(db_path: str | Path) -> sqlite3.Connection:
+def connect(db_path: str | Path, *, timeout: float = 5.0) -> sqlite3.Connection:
     """Open a new connection and apply the required PRAGMAs on every connect."""
     path = Path(db_path)
     if path.parent and str(path.parent) not in ("", "."):
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+    timeout_value = max(0.05, float(timeout))
+    conn = sqlite3.connect(str(path), timeout=timeout_value, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout_value * 1000))}")
     return conn
 
 
@@ -1858,8 +1860,16 @@ def _sync_wecom_row_tx(
     now: int,
     ttl_seconds: int = 7200,
     cancel_reason: str | None = None,
-) -> int | None:
-    """Insert/replace/cancel the unsent WeCom child of a TG primary queue item."""
+) -> tuple[int | None, int | None]:
+    """Insert/replace/cancel the unsent WeCom child of a TG primary queue item.
+
+    Returns the exact committed (queue_id, queue_version) on successful
+    enqueued/updated_lower paths; every cancel/skip/in-flight/terminal/invalid path
+    returns (None, None). Incoming outer markup is re-validated: only wecom meta and
+    a valid _poster_spec survive; unknown outer keys and stale decision markers are
+    discarded. Updates always replace old spec/decision/hosted image data with the
+    fresh verified original notification.
+    """
     if not isinstance(wecom_notification, dict):
         wecom_notification = None
     existing = conn.execute(
@@ -1875,9 +1885,9 @@ def _sync_wecom_row_tx(
     sending_rows = [row for row in existing if row["status"] == "sending"]
     # Never overwrite an in-flight send, and never duplicate an already terminal child.
     if sending_rows:
-        return None
+        return (None, None)
     if existing and not pending_rows:
-        return None
+        return (None, None)
     if len(pending_rows) > 1:
         for extra in pending_rows[1:]:
             conn.execute(
@@ -1890,74 +1900,64 @@ def _sync_wecom_row_tx(
                 (int(extra["id"]),),
             )
 
+    def _sanitize_markup(value: Any) -> str | None:
+        try:
+            from app.wecom import sanitize_wecom_queue_markup
+
+            return sanitize_wecom_queue_markup(value)
+        except Exception:
+            return None
+
+    def _cancel_pending(active_id: int, reason: str) -> tuple[int | None, int | None]:
+        conn.execute(
+            """
+            UPDATE notify_queue
+            SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
+                last_error = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (reason, int(active_id)),
+        )
+        return (None, None)
+
     reason = str(cancel_reason or "wecom_unavailable")[:80]
     if pending_rows:
         active = pending_rows[0]
         active_id = int(active["id"])
         if wecom_notification is None:
-            conn.execute(
-                """
-                UPDATE notify_queue
-                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
-                    last_error = ?
-                WHERE id = ? AND status = 'pending'
-                """,
-                (reason, active_id),
-            )
-            return None
+            return _cancel_pending(active_id, reason)
         kind = str(wecom_notification.get("kind") or "")
-        new_meta = _parse_wecom_meta_json(wecom_notification.get("reply_markup_json"))
-        if kind not in WECOM_PRODUCT_QUEUE_KINDS or new_meta is None:
-            conn.execute(
-                """
-                UPDATE notify_queue
-                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
-                    last_error = 'wecom_invalid_payload'
-                WHERE id = ? AND status = 'pending'
-                """,
-                (active_id,),
-            )
-            return None
+        if kind not in WECOM_PRODUCT_QUEUE_KINDS:
+            return _cancel_pending(active_id, "wecom_invalid_payload")
+        clean_markup = _sanitize_markup(wecom_notification.get("reply_markup_json"))
+        if clean_markup is None:
+            return _cancel_pending(active_id, "wecom_invalid_payload")
+        new_meta = _parse_wecom_meta_json(clean_markup)
+        if new_meta is None:
+            return _cancel_pending(active_id, "wecom_invalid_payload")
         old_meta = _parse_wecom_meta_json(active["reply_markup_json"])
         if old_meta is None:
-            conn.execute(
-                """
-                UPDATE notify_queue
-                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
-                    last_error = 'wecom_invalid_payload'
-                WHERE id = ? AND status = 'pending'
-                """,
-                (active_id,),
-            )
-            return None
+            return _cancel_pending(active_id, "wecom_invalid_payload")
         if str(old_meta.get("binding") or "") != str(new_meta.get("binding") or ""):
-            conn.execute(
-                """
-                UPDATE notify_queue
-                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
-                    last_error = 'wecom_binding_changed'
-                WHERE id = ? AND status = 'pending'
-                """,
-                (active_id,),
-            )
-            return None
+            return _cancel_pending(active_id, "wecom_binding_changed")
         intersection = _intersect_wecom_users(
             old_meta.get("to_users"), new_meta.get("to_users")
         )
         if not intersection:
-            conn.execute(
-                """
-                UPDATE notify_queue
-                SET status = 'cancelled', claimed_at = NULL, next_retry_at = NULL,
-                    last_error = 'wecom_recipients_removed'
-                WHERE id = ? AND status = 'pending'
-                """,
-                (active_id,),
+            return _cancel_pending(active_id, "wecom_recipients_removed")
+        try:
+            from app.wecom import build_wecom_queue_markup, parse_wecom_queue_envelope
+
+            envelope = parse_wecom_queue_envelope(clean_markup)
+            if envelope is None:
+                return _cancel_pending(active_id, "wecom_invalid_payload")
+            merged_meta = dict(new_meta)
+            merged_meta["to_users"] = intersection
+            markup = build_wecom_queue_markup(
+                merged_meta, spec=envelope.get("spec"), decided=False
             )
-            return None
-        new_meta = dict(new_meta)
-        new_meta["to_users"] = intersection
-        markup = json.dumps({"wecom": new_meta}, ensure_ascii=False)
+        except Exception:
+            return _cancel_pending(active_id, "wecom_invalid_payload")
         expiry = int(now) + int(ttl_seconds)
         cur = conn.execute(
             """
@@ -1975,14 +1975,26 @@ def _sync_wecom_row_tx(
                 source_article_id, active_id,
             ),
         )
-        return active_id if cur.rowcount else None
+        if not cur.rowcount:
+            return (None, None)
+        row = conn.execute(
+            "SELECT COALESCE(version, 1) AS v FROM notify_queue WHERE id = ?",
+            (active_id,),
+        ).fetchone()
+        version = int(row["v"] or 1) if row is not None else None
+        return (active_id, version)
 
     if wecom_notification is None:
-        return None
+        return (None, None)
     kind = str(wecom_notification.get("kind") or "")
-    new_meta = _parse_wecom_meta_json(wecom_notification.get("reply_markup_json"))
-    if kind not in WECOM_PRODUCT_QUEUE_KINDS or new_meta is None:
-        return None
+    if kind not in WECOM_PRODUCT_QUEUE_KINDS:
+        return (None, None)
+    clean_markup = _sanitize_markup(wecom_notification.get("reply_markup_json"))
+    if clean_markup is None:
+        return (None, None)
+    new_meta = _parse_wecom_meta_json(clean_markup)
+    if new_meta is None:
+        return (None, None)
     expiry = int(now) + int(ttl_seconds)
     cur = conn.execute(
         """
@@ -1997,7 +2009,7 @@ def _sync_wecom_row_tx(
         (
             int(event_id),
             str(wecom_notification.get("html_text") or ""),
-            json.dumps({"wecom": new_meta}, ensure_ascii=False),
+            clean_markup,
             expiry,
             int(now),
             kind,
@@ -2007,8 +2019,15 @@ def _sync_wecom_row_tx(
             source_article_id,
         ),
     )
-    return int(cur.lastrowid)
-
+    if cur.lastrowid is None:
+        return (None, None)
+    qid = int(cur.lastrowid)
+    row = conn.execute(
+        "SELECT COALESCE(version, 1) AS v FROM notify_queue WHERE id = ?",
+        (qid,),
+    ).fetchone()
+    version = int(row["v"] or 1) if row is not None else 1
+    return (qid, version)
 
 def commit_event_outcome(
     db_path: str | Path,
@@ -2054,6 +2073,9 @@ def commit_event_outcome(
             queue_id: int | None = None
             broadcast_queue_ids: list[int] = []
             wecom_queue_id: int | None = None
+            wecom_queue_version: int | None = None
+            wecom_queue_card_id: str | None = None
+            wecom_queue_event_id: int | None = None
             watch_result: dict[str, Any] | None = None
             brand_suppressed = False
             brand_now = int(clock()) if callable(clock) else int(now)
@@ -2186,7 +2208,7 @@ def commit_event_outcome(
                             broadcasts=broadcasts_for_tx,
                             now=int(now),
                         )
-                        wecom_queue_id = _sync_wecom_row_tx(
+                        sync_wecom_id, sync_wecom_version = _sync_wecom_row_tx(
                             conn,
                             parent_queue_id=int(queue_id) if queue_id is not None else -1,
                             event_id=int(event_id),
@@ -2201,6 +2223,11 @@ def commit_event_outcome(
                             ttl_seconds=int(notification.get("ttl_seconds") or 7200),
                             cancel_reason=wecom_cancel_reason,
                         )
+                        if sync_wecom_id is not None and sync_wecom_version is not None:
+                            wecom_queue_id = int(sync_wecom_id)
+                            wecom_queue_version = int(sync_wecom_version)
+                            wecom_queue_card_id = str(bcast_card_id)
+                            wecom_queue_event_id = int(event_id)
                 if below_lower_bound:
                     if queue_status in {"enqueued", "updated_lower"}:
                         final_reason = f"{final_reason};below_lower_bound_queued"
@@ -2274,6 +2301,10 @@ def commit_event_outcome(
                 "broadcast_queue_ids": broadcast_queue_ids,
                 "broadcast_queue_count": len(broadcast_queue_ids),
                 "wecom_queue_id": wecom_queue_id,
+                "wecom_queue_version": wecom_queue_version,
+                "wecom_queue_card_id": wecom_queue_card_id,
+                "wecom_queue_event_id": wecom_queue_event_id,
+                "event_id": int(event_id),
                 "reason": final_reason,
                 "watch_result": watch_result,
             }
@@ -3109,11 +3140,296 @@ def cleanup_old_events(
                     "AND last_pushed_at < ?",
                     (radar_cutoff,),
                 )
+            # v1.1.17 WeCom poster quota keys: 14-day daily keys, 62-day monthly keys,
+            # always preserving today's / this month's keys and never touching other keys.
+            bj_tz = timezone(timedelta(hours=8))
+            now_dt = datetime.fromtimestamp(timestamp, tz=bj_tz)
+            today_str = now_dt.strftime("%Y-%m-%d")
+            current_month = today_str[:7]
+            day_cutoff = (now_dt - timedelta(days=14)).strftime("%Y-%m-%d")
+            month_cutoff = (now_dt - timedelta(days=62)).strftime("%Y-%m")
+            cover_rows = conn.execute(
+                "SELECT dedup_key FROM alert_dedup "
+                "WHERE dedup_key LIKE 'wecom\\_cover\\_day:%' ESCAPE '\\' "
+                "OR dedup_key LIKE 'wecom\\_cover\\_month:%' ESCAPE '\\'"
+            ).fetchall()
+            for row in cover_rows:
+                key = str(row["dedup_key"] or "")
+                if key.startswith(WECOM_COVER_DAY_PREFIX):
+                    suffix = key.rsplit(":", 1)[-1]
+                    try:
+                        datetime.strptime(suffix, "%Y-%m-%d")
+                    except ValueError:
+                        continue
+                    if suffix != today_str and suffix <= day_cutoff:
+                        conn.execute("DELETE FROM alert_dedup WHERE dedup_key = ?", (key,))
+                elif key.startswith(WECOM_COVER_MONTH_PREFIX):
+                    suffix = key.rsplit(":", 1)[-1]
+                    try:
+                        datetime.strptime(suffix, "%Y-%m")
+                    except ValueError:
+                        continue
+                    if suffix != current_month and suffix <= month_cutoff:
+                        conn.execute("DELETE FROM alert_dedup WHERE dedup_key = ?", (key,))
             conn.execute("COMMIT")
         except Exception:
             _rollback_quietly(conn)
             raise
     return int(cur_events.rowcount or 0), int(cur_dedup.rowcount or 0)
+
+
+# ===========================================================================
+# v1.1.17 WeCom V2 cover: local conservative quota + fixed decision
+# (alert_dedup only; zero schema change)
+# ===========================================================================
+WECOM_COVER_DAY_PREFIX = "wecom_cover_day:"
+WECOM_COVER_MONTH_PREFIX = "wecom_cover_month:"
+
+
+def _wecom_cover_quota_keys(
+    corp_fingerprint: str, now: int
+) -> tuple[str, str, str, str]:
+    day = _beijing_day_str(now)
+    month = day[:7]
+    fp = str(corp_fingerprint or "")
+    return (
+        f"{WECOM_COVER_DAY_PREFIX}{fp}:{day}",
+        f"{WECOM_COVER_MONTH_PREFIX}{fp}:{month}",
+        day,
+        month,
+    )
+
+
+def _cover_quota_count(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(value) or value <= 0:
+        return 0
+    return int(round(value))
+
+
+def reserve_wecom_cover_quota(
+    db_path: str | Path,
+    *,
+    corp_fingerprint: str,
+    now: int,
+    daily_cap: int,
+    monthly_cap: int,
+    timeout: float = 0.25,
+) -> dict[str, Any]:
+    """Atomically check day+month caps and reserve BOTH counters before upload POST."""
+    if not isinstance(corp_fingerprint, str) or not corp_fingerprint:
+        return {
+            "reserved": False,
+            "reason": "invalid_corp",
+            "daily_used": None,
+            "monthly_used": None,
+        }
+    if (
+        isinstance(daily_cap, bool)
+        or isinstance(monthly_cap, bool)
+        or not isinstance(daily_cap, int)
+        or not isinstance(monthly_cap, int)
+        or daily_cap < 0
+        or monthly_cap < 0
+    ):
+        return {
+            "reserved": False,
+            "reason": "invalid_cap",
+            "daily_used": None,
+            "monthly_used": None,
+        }
+    if daily_cap == 0 or monthly_cap == 0:
+        return {
+            "reserved": False,
+            "reason": "quota_zero",
+            "daily_used": None,
+            "monthly_used": None,
+        }
+    day_key, month_key, day, month = _wecom_cover_quota_keys(corp_fingerprint, int(now))
+    conn = None
+    try:
+        conn = connect(db_path, timeout=timeout)
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT dedup_key, last_unit_price FROM alert_dedup WHERE dedup_key IN (?, ?)",
+            (day_key, month_key),
+        ).fetchall()
+        counts = {str(r["dedup_key"]): _cover_quota_count(r["last_unit_price"]) for r in rows}
+        day_used = counts.get(day_key, 0)
+        month_used = counts.get(month_key, 0)
+        if day_used >= int(daily_cap):
+            _rollback_quietly(conn)
+            return {
+                "reserved": False,
+                "reason": "daily_cap_exceeded",
+                "daily_used": day_used,
+                "monthly_used": month_used,
+                "day": day,
+                "month": month,
+            }
+        if month_used >= int(monthly_cap):
+            _rollback_quietly(conn)
+            return {
+                "reserved": False,
+                "reason": "monthly_cap_exceeded",
+                "daily_used": day_used,
+                "monthly_used": month_used,
+                "day": day,
+                "month": month,
+            }
+        ts = int(now)
+        for key in (day_key, month_key):
+            conn.execute(
+                """
+                INSERT INTO alert_dedup (dedup_key, last_unit_price, last_pushed_at)
+                VALUES (?, 1, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    last_unit_price = CAST(COALESCE(last_unit_price, 0) AS INTEGER) + 1,
+                    last_pushed_at = excluded.last_pushed_at
+                """,
+                (key, ts),
+            )
+        conn.execute("COMMIT")
+        return {
+            "reserved": True,
+            "reason": "ok",
+            "daily_used": day_used + 1,
+            "monthly_used": month_used + 1,
+            "day": day,
+            "month": month,
+        }
+    except Exception as exc:
+        if conn is not None:
+            _rollback_quietly(conn)
+        return {
+            "reserved": False,
+            "reason": "db_error",
+            "error": type(exc).__name__,
+            "daily_used": None,
+            "monthly_used": None,
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def get_wecom_cover_quota_usage(
+    db_path: str | Path,
+    *,
+    corp_fingerprint: str,
+    now: int,
+    timeout: float = 0.25,
+) -> dict[str, Any]:
+    """Read-only quota usage lookup (never creates rows or files)."""
+    if not isinstance(corp_fingerprint, str) or not corp_fingerprint:
+        raise ValueError("invalid corp_fingerprint")
+    day_key, month_key, day, month = _wecom_cover_quota_keys(corp_fingerprint, int(now))
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError("database file is unavailable")
+    timeout_value = max(0.05, float(timeout))
+    conn = sqlite3.connect(
+        f"file:{path.as_posix()}?mode=ro", uri=True, timeout=timeout_value, isolation_level=None
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout_value * 1000))}")
+        rows = conn.execute(
+            "SELECT dedup_key, last_unit_price FROM alert_dedup WHERE dedup_key IN (?, ?)",
+            (day_key, month_key),
+        ).fetchall()
+        counts = {str(r["dedup_key"]): _cover_quota_count(r["last_unit_price"]) for r in rows}
+        return {
+            "daily_used": counts.get(day_key, 0),
+            "monthly_used": counts.get(month_key, 0),
+            "day": day,
+            "month": month,
+            "quota_known": True,
+        }
+    finally:
+        conn.close()
+
+
+def finalize_wecom_cover_decision(
+    db_path: str | Path,
+    *,
+    queue_id: int,
+    version: int,
+    claimed_at: int,
+    event_id: int | None,
+    card_id: str | None,
+    expires_at: int,
+    now: int,
+    kind: str,
+    expected_reply_markup_json: str,
+    new_picurl: str,
+    hosted: bool,
+    timeout: float = 0.25,
+) -> dict[str, Any]:
+    """Compare-and-set only the delivery row's cover + outer marker (short transaction)."""
+    try:
+        from app.wecom import build_wecom_decided_markup
+
+        built = build_wecom_decided_markup(
+            expected_reply_markup_json, new_picurl, hosted=bool(hosted)
+        )
+    except Exception:
+        built = None
+    if built is None:
+        return {"status": "invalid", "rowcount": 0}
+    new_markup, new_meta = built
+    conn = None
+    try:
+        conn = connect(db_path, timeout=timeout)
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            """
+            UPDATE notify_queue
+            SET reply_markup_json = ?
+            WHERE id = ? AND status = 'sending' AND COALESCE(version, 1) = ?
+              AND claimed_at = ? AND event_id IS ? AND card_id IS ?
+              AND expires_at = ? AND expires_at > ?
+              AND kind = ? AND reply_markup_json = ?
+            """,
+            (
+                new_markup,
+                int(queue_id),
+                int(version),
+                int(claimed_at),
+                event_id,
+                card_id,
+                int(expires_at),
+                int(now),
+                str(kind),
+                str(expected_reply_markup_json),
+            ),
+        )
+        rowcount = int(cur.rowcount or 0)
+        conn.execute("COMMIT")
+        return {
+            "status": "updated" if rowcount else "not_matched",
+            "rowcount": rowcount,
+            "markup": new_markup,
+            "meta": new_meta,
+        }
+    except Exception as exc:
+        if conn is not None:
+            _rollback_quietly(conn)
+        return {
+            "status": "error",
+            "rowcount": 0,
+            "error": type(exc).__name__,
+            "markup": new_markup,
+            "meta": new_meta,
+        }
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 # ===========================================================================

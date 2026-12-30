@@ -2668,6 +2668,6 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(__import__("logging").NullHandler())
-        self.assertEqual(data["version"], "1.1.16")
+        self.assertEqual(data["version"], "1.1.17")
         self.assertEqual(data["rules_info"]["brand_deal_cooldown_minutes"], 120)
         self.assertIn("同品牌近价冷却=120分钟", data["rules_info"]["summary"])

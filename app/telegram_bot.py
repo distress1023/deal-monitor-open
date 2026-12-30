@@ -199,7 +199,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
 ]
 
 HELP_TEXT = (
-    "💡 <b>deal-monitor 使用帮助（v1.1.16）</b>\n\n"
+    "💡 <b>deal-monitor 使用帮助（v1.1.17）</b>\n\n"
     "<b>【日常逛车】</b>\n"
     "<b>最近 [条数]</b>（<code>/recent 5</code>）：查看最新入站好价，默认 5 条、最多 10 条。\n"
     "<b>热榜 [今日|3小时]</b>（<code>/hot</code>）：线报酷公开热榜，默认 1 小时榜，可切今日或 3 小时榜。\n"
@@ -941,8 +941,8 @@ class TelegramBot:
     @property
     def startup_text(self) -> str:
         if self._dry_run:
-            return "✅ deal-monitor v1.1.16 已启动（实时监控 · 干跑采样模式）"
-        return "✅ deal-monitor v1.1.16 已启动（实时响铃推送模式）"
+            return "✅ deal-monitor v1.1.17 已启动（实时监控 · 干跑采样模式）"
+        return "✅ deal-monitor v1.1.17 已启动（实时响铃推送模式）"
 
     # ------------------------------------------------------------------ public
     async def start(self) -> None:
@@ -2547,6 +2547,16 @@ class TelegramBot:
                 except (TypeError, ValueError):
                     cooldown_minutes = 0
                 lines.append(f"同品牌近价冷却：{max(0, cooldown_minutes)} 分钟")
+            if "wecom_cover_mode" in data:
+                mode_text = str(data.get("wecom_cover_mode") or "off")
+                try:
+                    dc = int(data.get("wecom_cover_daily_cap", 0) or 0)
+                    mc = int(data.get("wecom_cover_monthly_cap", 0) or 0)
+                except (TypeError, ValueError):
+                    dc, mc = 0, 0
+                lines.append(
+                    f"WeCom 封面：{_escape(mode_text)}（日限 {dc} / 月限 {mc}）"
+                )
             warnings = data.get("warnings") or []
             if isinstance(warnings, list) and warnings:
                 lines.append("⚠️ 告警：")
@@ -2569,6 +2579,9 @@ class TelegramBot:
             lines = ["❌ <b>重载失败，继续使用原规则</b>"]
             if reason_esc:
                 lines.append("原因：" + reason_esc)
+            if "wecom_cover_mode" in data:
+                actual_mode = str(data.get("wecom_cover_mode") or "off")
+                lines.append(f"当前生效 WeCom 封面：{_escape(actual_mode)}")
             text = "\n".join(lines)
         await self.send_message(text)
 
