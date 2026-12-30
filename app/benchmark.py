@@ -55,6 +55,7 @@ from app.categories import (
 from app.db import connect
 from app.prefilter import (
     brand_field_matches_tokens,
+    evaluate_series_brand_access,
     is_whitelisted_brand_for_category,
     normalize_field_text,
 )
@@ -995,11 +996,13 @@ def is_verified_head_brand(
     custom_categories: Any = None,
     category_allowed_brands: Any = None,
     brand_aliases: Any = None,
+    title: str | None = None,
 ) -> bool:
     """Per-category head-brand verification; custom categories use their own whitelist only."""
     key = _norm_brand_key(brand)
     if not key:
         return False
+    rules_obj = rules if (rules is not None and not isinstance(rules, dict)) else None
     if isinstance(rules, dict) and not hasattr(rules, "category_allowed_brands"):
         if custom_categories is None and rules and all(
             isinstance(v, dict) for v in rules.values()
@@ -1013,6 +1016,27 @@ def is_verified_head_brand(
     )
     cat = str(category or "").strip()
     if cat:
+        if cat in custom_map:
+            bound = evaluate_series_brand_access(
+                category=cat,
+                brand=brand,
+                title=title,
+                custom_categories=custom_map,
+                category_allowed_brands=allowed_map,
+                brand_aliases=aliases,
+                category_blocked_terms=(
+                    getattr(rules_obj, "category_blocked_terms", None)
+                    if rules_obj is not None
+                    else None
+                ),
+                negation_prefixes=(
+                    getattr(rules_obj, "negation_prefixes", None)
+                    if rules_obj is not None
+                    else None
+                ),
+            )
+            if bound is not None:
+                return bool(bound)
         if cat in BUILTIN_CATEGORY_SET or cat in custom_map:
             # Strict per-category whitelist hit is authoritative for BOTH builtins
             # and registered custom categories (no custom required).
@@ -1049,8 +1073,10 @@ def verified_brand_tier(
     custom_categories: Any = None,
     category_allowed_brands: Any = None,
     brand_aliases: Any = None,
+    title: str | None = None,
 ) -> str:
     """Return safe brand tier: strict per-category whitelist hit promotes to 'head'."""
+    rules_obj = rules if (rules is not None and not isinstance(rules, dict)) else None
     if isinstance(rules, dict) and not hasattr(rules, "category_allowed_brands"):
         if custom_categories is None and rules and all(
             isinstance(v, dict) for v in rules.values()
@@ -1080,6 +1106,27 @@ def verified_brand_tier(
         rules, custom_categories, category_allowed_brands, brand_aliases
     )
     cat = str(category or "").strip()
+    if cat in custom_map:
+        bound = evaluate_series_brand_access(
+            category=cat,
+            brand=brand,
+            title=title,
+            custom_categories=custom_map,
+            category_allowed_brands=allowed_map,
+            brand_aliases=aliases,
+            category_blocked_terms=(
+                getattr(rules_obj, "category_blocked_terms", None)
+                if rules_obj is not None
+                else None
+            ),
+            negation_prefixes=(
+                getattr(rules_obj, "negation_prefixes", None)
+                if rules_obj is not None
+                else None
+            ),
+        )
+        if bound is not None:
+            return "head" if bound else "other"
     # Whitelist promotion is checked before any raw declared tier can block it.
     if cat and is_whitelisted_brand_for_category(
         brand,
@@ -1096,6 +1143,7 @@ def verified_brand_tier(
         custom_categories=custom_map,
         category_allowed_brands=allowed_map,
         brand_aliases=aliases,
+        title=title,
     )
     if not tier:
         return "head" if verified_builtin else "other"
@@ -1121,6 +1169,7 @@ def classify_alert(
     custom_categories: Any = None,
     category_allowed_brands: Any = None,
     brand_aliases: Any = None,
+    title: str | None = None,
 ) -> AlertClassification:
     """Tier the quote via 3 layers + Phase 3.1 category mode (low/muted/normal).
 
@@ -1148,9 +1197,11 @@ def classify_alert(
             brand_name,
             category_name,
             declared_tier=str(getattr(analysis, "brand_tier", "unknown") or "unknown"),
+            rules=rules,
             custom_categories=custom_map,
             category_allowed_brands=allowed_map,
             brand_aliases=alias_map,
+            title=title,
         )
         == "head"
     )
@@ -1372,13 +1423,16 @@ def append_price_history_quote(
     custom_map, allowed_map, alias_map = _resolve_brand_context(
         rules, custom_categories, category_allowed_brands, brand_aliases
     )
+    deal_title = str(getattr(deal, "title", "") or "")
     brand_tier = verified_brand_tier(
         analysis,
         calc.category or str(getattr(analysis, "category", "") or ""),
         str(getattr(analysis, "brand_tier", "unknown") or "unknown"),
+        rules=rules,
         custom_categories=custom_map,
         category_allowed_brands=allowed_map,
         brand_aliases=alias_map,
+        title=deal_title,
     )
     platform = str(getattr(analysis, "platform", "") or "")
     rebate_desc = str(getattr(analysis, "rebate_desc", "") or "")

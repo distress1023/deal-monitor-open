@@ -44,6 +44,7 @@ from app.config import (
     BASE_DIR,
     RuleSet,
     Settings,
+    _normalize_series_key,
     _safe_rule_error,
     load_rules,
     load_rules_with_meta,
@@ -544,6 +545,63 @@ def _validate_reload_transition(
                 if "import_only" not in fields:
                     raise ValueError(
                         "关键字段缺失：custom_categories 自定义品类的 import_only（原先已开启）"
+                    )
+
+    # v1.1.21: protect existing series bindings and required_title restrictions
+    # while their category remains enabled.
+    new_disabled = set(
+        normalize_disabled_categories(
+            getattr(new_rules, "disabled_categories", ()),
+            getattr(new_rules, "custom_categories", {}),
+        )
+    )
+    for old_key, old_cfg in old_custom.items():
+        if not isinstance(old_cfg, dict):
+            continue
+        old_bindings = old_cfg.get("series_bindings")
+        if not isinstance(old_bindings, dict) or not old_bindings:
+            continue
+        if old_key in new_disabled:
+            continue
+        new_cfg = new_custom.get(old_key)
+        if not isinstance(new_cfg, dict):
+            raise ValueError("关键字段缺失：custom_categories 带 series_bindings 的原有品类")
+        new_bindings = new_cfg.get("series_bindings")
+        if not isinstance(new_bindings, dict) or not new_bindings:
+            raise ValueError(
+                "关键字段缺失：custom_categories series_bindings（原有系列绑定不能漏写）"
+            )
+        new_by_norm = {
+            _normalize_series_key(k): (k, v)
+            for k, v in new_bindings.items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
+        for old_child, old_entry in old_bindings.items():
+            if not isinstance(old_entry, dict):
+                continue
+            norm_child = _normalize_series_key(old_child)
+            new_pair = new_by_norm.get(norm_child)
+            if new_pair is None:
+                raise ValueError(
+                    "关键字段缺失：custom_categories series_bindings 原有子品牌绑定不能漏写"
+                )
+            new_entry = new_pair[1]
+            old_parent = str(old_entry.get("parent") or "").strip()
+            new_parent = str(new_entry.get("parent") or "").strip()
+            if _normalize_series_key(old_parent) != _normalize_series_key(new_parent):
+                raise ValueError(
+                    "关键字段冲突：custom_categories series_bindings 原有子品牌父品牌不能放宽或改动"
+                )
+            old_req = old_entry.get("required_title")
+            if isinstance(old_req, str) and old_req.strip():
+                new_req = new_entry.get("required_title")
+                if not isinstance(new_req, str) or not new_req.strip():
+                    raise ValueError(
+                        "关键字段缺失：custom_categories series_bindings 原有 required_title 限制不能漏写"
+                    )
+                if _normalize_series_key(old_req) != _normalize_series_key(new_req):
+                    raise ValueError(
+                        "关键字段冲突：custom_categories series_bindings 原有 required_title 不能改动"
                     )
 
     # v1.1.13: protect enabled radar gate/radar switches/caps/keywords against
@@ -2108,7 +2166,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.20 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.21 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2435,7 +2493,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.20: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.21: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

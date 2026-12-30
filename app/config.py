@@ -786,18 +786,67 @@ def _parse_custom_bool(value: Any) -> tuple[bool, bool]:
     return True, False
 
 
+def _normalize_series_key(value: Any) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFKC", str(value or "")).casefold()).strip()
+
+
+def _parse_series_bindings(
+    raw_bindings: Any, label: str, warnings: list[str]
+) -> dict[str, dict[str, str]] | None:
+    """Validate one custom category's optional series_bindings mapping."""
+    if not isinstance(raw_bindings, dict) or not raw_bindings:
+        warnings.append(f"custom_categories[{label}]: series_bindings 必须为非空映射，已跳过该品类")
+        return None
+    result: dict[str, dict[str, str]] = {}
+    seen_norm: set[str] = set()
+    for raw_child, raw_entry in raw_bindings.items():
+        if not isinstance(raw_child, str) or not raw_child.strip():
+            warnings.append(f"custom_categories[{label}]: series_bindings 子品牌名非法，已跳过该品类")
+            return None
+        if not isinstance(raw_entry, dict) or not raw_entry:
+            warnings.append(f"custom_categories[{label}]: series_bindings 条目必须为非空映射，已跳过该品类")
+            return None
+        if any(str(k) not in {"parent", "required_title"} for k in raw_entry.keys()):
+            warnings.append(f"custom_categories[{label}]: series_bindings 含未知字段，已跳过该品类")
+            return None
+        parent = raw_entry.get("parent")
+        if not isinstance(parent, str) or not parent.strip():
+            warnings.append(f"custom_categories[{label}]: series_bindings.parent 必须为非空字符串，已跳过该品类")
+            return None
+        parent_text = _WS_RE.sub(" ", parent).strip()
+        child_text = raw_child.strip()
+        norm_child = _normalize_series_key(child_text)
+        if not norm_child or norm_child in seen_norm:
+            warnings.append(f"custom_categories[{label}]: series_bindings 规范化后子品牌重复，已跳过该品类")
+            return None
+        seen_norm.add(norm_child)
+        entry: dict[str, str] = {"parent": parent_text}
+        if "required_title" in raw_entry:
+            req = raw_entry.get("required_title")
+            if not isinstance(req, str) or not req.strip():
+                warnings.append(f"custom_categories[{label}]: series_bindings.required_title 必须为非空字符串，已跳过该品类")
+                return None
+            entry["required_title"] = _WS_RE.sub(" ", req).strip()
+        result[child_text] = entry
+    return result
+
+
 def _parse_custom_categories(
     raw: Any,
+    *,
+    raw_category_allowed_brands: Any = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, Any]]:
     """Validate/sanitize custom_categories with safe warnings. Never raises."""
     warnings: list[str] = []
     sanitized: dict[str, dict[str, Any]] = {}
+    pending_bindings: list[tuple[Any, str, dict[str, Any], dict[str, dict[str, str]]]] = []
     meta: dict[str, Any] = {
         "non_mapping": False,
         "invalid_keys": set(),
         "raw_keys": set(),
         "warning_codes": {},
         "field_presence": {},
+        "series_binding_errors": [],
     }
     if raw is None and not isinstance(raw, dict):
         warnings.append("custom_categories 必须为映射，已忽略")
@@ -933,7 +982,7 @@ def _parse_custom_categories(
             raw_cfg.get("report_group"), 24, "其他自定义"
         )
         description = _sanitize_custom_text(raw_cfg.get("description"), 80, "")
-        sanitized[stripped] = {
+        entry_out: dict[str, Any] = {
             "unit_mode": unit_mode,
             "range": range_value,
             "baseline": baseline,
@@ -941,7 +990,72 @@ def _parse_custom_categories(
             "report_group": report_group,
             "description": description,
         }
+        if "series_bindings" in raw_cfg:
+            bindings = _parse_series_bindings(
+                raw_cfg.get("series_bindings"), _safe_custom_label(stripped), warnings
+            )
+            if bindings is None:
+                meta["invalid_keys"].add(raw_name)
+                meta["series_binding_errors"].append("shape")
+                if meta["warning_codes"].get(stripped) is not None:
+                    meta["warning_codes"].pop(stripped, None)
+                if stripped in meta["field_presence"]:
+                    meta["field_presence"].pop(stripped, None)
+                continue
+            entry_out["series_bindings"] = bindings
+            pending_bindings.append((raw_name, stripped, raw_cfg, bindings))
+        sanitized[stripped] = entry_out
         seen_normalized.add(normalized)
+
+    if pending_bindings:
+        raw_allowed_map: dict[str, list[str]] = {}
+        if isinstance(raw_category_allowed_brands, dict):
+            for raw_cat, raw_vals in raw_category_allowed_brands.items():
+                if not isinstance(raw_cat, str) or not isinstance(raw_vals, (list, tuple)):
+                    continue
+                cat_name = raw_cat.strip()
+                if not cat_name:
+                    continue
+                cleaned_vals = [
+                    item.strip()
+                    for item in raw_vals
+                    if isinstance(item, str) and item.strip()
+                ]
+                if cleaned_vals:
+                    raw_allowed_map[cat_name] = cleaned_vals
+        for raw_name, stripped, raw_cfg, bindings in pending_bindings:
+            label = _safe_custom_label(stripped)
+            errors: list[str] = []
+            if raw_cfg.get("import_only") is not False:
+                warnings.append(
+                    f"custom_categories[{label}]: 带 series_bindings 的品类须在原始配置显式写 import_only: false，已跳过该品类"
+                )
+                errors.append("import_only")
+            allowed_vals = raw_allowed_map.get(stripped, [])
+            if not allowed_vals:
+                warnings.append(
+                    f"custom_categories[{label}]: 带 series_bindings 的品类缺少非空 category_allowed_brands，已跳过该品类"
+                )
+                errors.append("whitelist")
+            allowed_norm = {_normalize_series_key(v): v for v in allowed_vals}
+            canonical_bindings: dict[str, dict[str, str]] = {}
+            for child_key, entry in bindings.items():
+                norm_child = _normalize_series_key(child_key)
+                if norm_child not in allowed_norm:
+                    warnings.append(
+                        f"custom_categories[{label}]: series_bindings 子品牌未在本品类白名单正名中，已跳过该品类"
+                    )
+                    errors.append("unknown_key")
+                    break
+                canonical_bindings[allowed_norm[norm_child]] = entry
+            if errors:
+                sanitized.pop(stripped, None)
+                meta["invalid_keys"].add(raw_name)
+                meta["series_binding_errors"].extend(errors)
+                meta["warning_codes"].pop(stripped, None)
+                meta["field_presence"].pop(stripped, None)
+                continue
+            sanitized[stripped]["series_bindings"] = canonical_bindings
     return sanitized, warnings, meta
 
 
@@ -1293,11 +1407,13 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         strict_whitelist = str(raw_strict or "").strip().lower() in _TRUE_STRINGS
     if "custom_categories" in data:
         custom_categories, custom_warnings, custom_meta = _parse_custom_categories(
-            data.get("custom_categories")
+            data.get("custom_categories"),
+            raw_category_allowed_brands=data.get("category_allowed_brands"),
         )
     else:
         custom_categories, custom_warnings, custom_meta = {}, [], {
-            "non_mapping": False, "invalid_keys": set(), "raw_keys": set()
+            "non_mapping": False, "invalid_keys": set(), "raw_keys": set(),
+            "series_binding_errors": [],
         }
     custom_kwargs = {
         "custom_categories": custom_categories,
@@ -1399,6 +1515,7 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
             str(k): sorted(str(f) for f in (fields or set()))
             for k, fields in (custom_meta.get("field_presence") or {}).items()
         },
+        "series_binding_errors": list(custom_meta.get("series_binding_errors") or []),
         "raw_dairy_import_only_present": "dairy_import_only" in data,
         "steal_mapping_present": bool(steal_meta.get("mapping_present")),
         "steal_non_mapping": bool(steal_meta.get("non_mapping")),
@@ -1429,6 +1546,10 @@ def parse_rules_text(
     if strict_types:
         _validate_critical_types(data)
     rules, meta = _rules_from_dict_with_meta(data)
+    if strict_types and meta.get("series_binding_errors"):
+        raise ValueError(
+            "自定义品类 series_bindings 配置错误（类型/空值/重复键/未知键/缺少显式 import_only false 或白名单）"
+        )
     return rules, meta
 
 

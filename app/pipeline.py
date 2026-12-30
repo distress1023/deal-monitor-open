@@ -74,6 +74,8 @@ from app.prefilter import (
     any_brand_token_matches,
     brand_field_matches_tokens,
     brand_token_matches,
+    category_blocked_term_hit,
+    evaluate_series_brand_access,
     expand_allowed_brand_tokens,
     is_whitelisted_brand_for_category,
     normalize_brand_text,
@@ -103,6 +105,8 @@ def _is_effective_head_brand(
     category: str,
     rules: RuleSet | None,
     custom_categories: dict[str, dict[str, Any]],
+    *,
+    title: str | None = None,
 ) -> bool:
     brand = str(getattr(analysis, "brand", "") or "")
     declared = str(getattr(analysis, "brand_tier", "unknown") or "unknown")
@@ -112,6 +116,7 @@ def _is_effective_head_brand(
         declared_tier=declared,
         rules=rules,
         custom_categories=custom_categories,
+        title=title,
     )
     return tier == "head"
 
@@ -640,24 +645,18 @@ async def evaluate_analysis(
         blocked_terms_map.get(category, []) if isinstance(blocked_terms_map, dict) else []
     ) or []
     if blocked_terms:
-        term_haystack = f"{deal.title or ''}\n{analysis.series_or_product or ''}".casefold()
-        negation_prefixes = [
-            str(prefix).casefold()
-            for prefix in (getattr(rules, "negation_prefixes", ()) or ())
-            if prefix
-        ]
-        for term in blocked_terms:
-            needle = str(term or "").strip().casefold()
-            if not needle:
-                continue
-            for match in re.finditer(re.escape(needle), term_haystack):
-                if _is_negated(term_haystack, match.start(), negation_prefixes):
-                    continue
-                return AnalysisOutcome(
-                    decision=DECISION_DROPPED_NON_TARGET,
-                    reason=f"category_blocked_term:{category}:{str(term).strip()}",
-                    **meta,
-                )
+        blocked_hit = category_blocked_term_hit(
+            deal.title,
+            analysis.series_or_product,
+            blocked_terms,
+            getattr(rules, "negation_prefixes", None) if rules is not None else None,
+        )
+        if blocked_hit:
+            return AnalysisOutcome(
+                decision=DECISION_DROPPED_NON_TARGET,
+                reason=f"category_blocked_term:{category}:{blocked_hit}",
+                **meta,
+            )
 
     allowed_brands_map = (
         getattr(rules, "category_allowed_brands", {}) if rules is not None else {}
@@ -665,11 +664,32 @@ async def evaluate_analysis(
     allowed_brands = (
         allowed_brands_map.get(category, []) if isinstance(allowed_brands_map, dict) else []
     ) or []
-    if allowed_brands:
+    brand_raw = str(analysis.brand or "").strip()
+    series_access = evaluate_series_brand_access(
+        category=category,
+        brand=analysis.brand,
+        title=deal.title,
+        custom_categories=resolved_custom,
+        category_allowed_brands=allowed_brands_map if isinstance(allowed_brands_map, dict) else {},
+        brand_aliases=(getattr(rules, "brand_aliases", {}) if rules is not None else {}) or {},
+        category_blocked_terms=(
+            getattr(rules, "category_blocked_terms", {}) if rules is not None else {}
+        ) or {},
+        negation_prefixes=(
+            getattr(rules, "negation_prefixes", None) if rules is not None else None
+        ),
+    )
+    if series_access is not None:
+        if not series_access:
+            return AnalysisOutcome(
+                decision=DECISION_DROPPED_NON_TARGET,
+                reason=f"category_brand_not_allowed:{category}:{brand_raw or 'unknown'}",
+                **meta,
+            )
+    elif allowed_brands:
         expanded_tokens = expand_allowed_brand_tokens(
             allowed_brands, getattr(rules, "brand_aliases", {}) or {}
         )
-        brand_raw = str(analysis.brand or "").strip()
         brand_cf = unicodedata.normalize("NFKC", brand_raw).casefold()
         if brand_cf not in _UNKNOWN_BRAND_VALUES:
             matched = _brand_field_matches_tokens(expanded_tokens, brand_cf)
@@ -940,7 +960,7 @@ async def evaluate_analysis(
     # including strict per-category whitelist promotion) when exact local days <3.
     cohort_stats = LocalStats()
     if local_stats.days < 3 and _is_effective_head_brand(
-        analysis, category, rules, resolved_custom
+        analysis, category, rules, resolved_custom, title=str(deal.title or "")
     ):
         try:
             cohort_stats = query_cohort_local_stats(db_path, calc=calc, now=now)
@@ -970,6 +990,7 @@ async def evaluate_analysis(
         calc=calc, benchmark=benchmark, analysis=analysis, history_low=deal.history_low,
         category_mode=category_mode, cold_start_baselines=cold_start_baselines,
         rules=rules, custom_categories=resolved_custom,
+        title=str(deal.title or ""),
     )
     # Append immutable snapshot only in immediate-persist mode; deferred mode writes once
     # after the final candidate is chosen (persist_analysis_side_effects).

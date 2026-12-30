@@ -22,8 +22,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-from app.categories import CONTROLLED_CATEGORIES, valid_custom_categories
-from app.config import RuleSet
+from app.categories import (
+    CONTROLLED_CATEGORIES,
+    custom_category_config,
+    normalize_disabled_categories,
+    valid_custom_categories,
+)
+from app.config import DEFAULT_NEGATION_PREFIXES, RuleSet
 from app.models import RawDeal
 
 DEDUP_PREFIX = "raw:"
@@ -76,6 +81,47 @@ _MULTI_PRICE_RE = re.compile(
 )
 # Paper-bucket fingerprint in titles even when the word 抽纸/卷纸 is absent (e.g. "100抽×16包").
 _PAPER_SPEC_RE = re.compile(r"\d+\s*(?:抽|卷)")
+# v1.1.21 helpers: keep _PAPER_SPEC_RE / _DAIRY_BREAD_TERMS definitions intact.
+_PAPER_DRAW_SPEC_RE = re.compile(r"\d+\s*抽")
+_ICE_CREAM_TERMS: tuple[str, ...] = (
+    "冰淇淋", "冰激凌", "雪糕", "冰棍", "冰糕", "甜筒", "脆筒",
+)
+_ICE_CREAM_CATEGORY_HINTS: tuple[str, ...] = (*_ICE_CREAM_TERMS, "冻品", "冷冻")
+_YOGURT_CATEGORY_HINTS: tuple[str, ...] = ("酸奶",)
+_YOGURT_MAIN_TERMS: tuple[str, ...] = ("酸奶", "发酵乳", "酪乳", "酸乳")
+_NON_PAPER_ROLL_TERMS: tuple[str, ...] = (
+    "保鲜膜", "保鲜袋", "密封袋", "密实袋", "冷冻袋", "自封袋", "食品袋", "连卷袋",
+    "垃圾袋", "胶带", "锡纸", "铝箔", "烘焙纸", "吸油纸", "硅油纸", "花卷", "春卷",
+    "牛肉卷", "肥牛卷", "羊肉卷", "鸡肉卷", "肉卷", "蛋卷",
+)
+_LOGISTICS_DELIVERY_TERMS: tuple[str, ...] = (
+    "配送", "直送", "派送", "运送", "闪送", "速送", "急送",
+)
+_GIFT_MARKERS: tuple[str, ...] = (
+    "赠送", "附赠", "满赠", "加赠", "买赠", "再送", "还送", "加送", "满送", "买送",
+    "白送", "拍送", "赠",
+)
+_SERIES_NUMBER_SPEC_RE = re.compile(
+    r"\d+(?:\.\d+)?(?:g|kg|ml|l|斤|升|克|千克|毫升|杯|盒|瓶|袋|包|支|桶|件|个|只|颗|粒|片|抽|卷|%|°|℃)?",
+    re.IGNORECASE,
+)
+_SERIES_DESCRIPTOR_WORDS: tuple[str, ...] = tuple(
+    sorted(
+        set(
+            """
+            0蔗糖 零蔗糖 无蔗糖 低糖 蔗糖 零添加 无添加 低脂 脱脂 全脂 高钙 高蛋白
+            有机 纯净 希腊 风味 原味 低温 常温 生牛乳 纯牛乳 牛乳 牛奶 酸奶 发酵乳
+            活性乳酸菌 乳酸菌 保加利亚式 浓缩 晶球 益生菌 裸酸奶 裸 经典 脆筒 甜筒
+            雪糕 冰淇淋 冰激凌 原装 进口 大号 小号 中号 家庭 分享 装 款 型 新 鲜 纯
+            脱 低 高 无 零 浓 醇 厚 轻 减 奶 乳 冰 果 味 酸 甜 香 草 巧 克 力 焦 糖
+            抹 茶 牛 油 仁 坚 豆 绿 芝 士 海 盐 可 黑 白 莓 蓝 芒 桃 提 葡 萄 朗 姆
+            车 厘 子 曲 奇 脆 皮 筒 杯 盒 包 袋 支 桶 件 个 只 颗 粒 片 抽 卷
+            """.split()
+        ),
+        key=len,
+        reverse=True,
+    )
+)
 # Small-spec words only apply inside paper/wipes/wash buckets (never to food tubs like 迷你小馒头).
 _SCOPED_SMALL_SPEC_WORDS = frozenset({"便携", "迷你", "旅行装", "随身装"})
 _SMALL_SPEC_BUCKET_EXTRA: tuple[str, ...] = (
@@ -618,6 +664,441 @@ def is_whitelisted_brand_for_category(
     return brand_field_matches_tokens(tokens, brand_norm)
 
 
+# ---------------------------------------------------------------------------
+# v1.1.21: main-product vs gift clauses, series bindings & category term checks
+# ---------------------------------------------------------------------------
+def _normalize_negation_prefixes(negation_prefixes: Iterable[str] | None) -> list[str]:
+    source = DEFAULT_NEGATION_PREFIXES if negation_prefixes is None else negation_prefixes
+    out: list[str] = []
+    for prefix in source or ():
+        if not isinstance(prefix, str):
+            continue
+        text = unicodedata.normalize("NFKC", prefix).casefold()
+        if text:
+            out.append(text)
+    return out
+
+
+def _strip_title_links(text: str) -> str:
+    cleaned = _URL_RE.sub(" ", str(text or ""))
+    return _BARE_SHORTLINK_RE.sub(" ", cleaned)
+
+
+def split_main_product_title(title: Any) -> tuple[str, bool]:
+    """Split the main-product prefix from gift clauses; logistics '送' is preserved."""
+    raw = "" if title is None else str(title)
+    if not raw.strip():
+        return "", False
+    cuts: list[int] = []
+    for marker in _GIFT_MARKERS:
+        start = 0
+        while True:
+            idx = raw.find(marker, start)
+            if idx < 0:
+                break
+            cuts.append(idx)
+            start = idx + len(marker)
+    for match in re.finditer("送", raw):
+        idx = match.start()
+        if any(
+            phrase_start <= idx < phrase_start + len(phrase)
+            for phrase in _LOGISTICS_DELIVERY_TERMS
+            for phrase_start in [raw.find(phrase, max(0, idx - len(phrase) + 1))]
+            if phrase_start >= 0
+        ):
+            continue
+        cuts.append(idx)
+    if not cuts:
+        return raw, bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff]", raw))
+    cut = min(cuts)
+    main = raw[:cut]
+    return main, bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff]", main))
+
+
+def _positive_token_spans(
+    text_norm: str, tokens: Iterable[Any], prefixes: list[str]
+) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    if not text_norm:
+        return spans
+    for raw_token in tokens:
+        if not isinstance(raw_token, str):
+            continue
+        token = normalize_brand_text(raw_token)
+        if not token:
+            continue
+        patterns = _compile_brand_patterns((token,))
+        if not patterns:
+            continue
+        for match in patterns[0].finditer(text_norm):
+            if _is_negated(text_norm, match.start(), prefixes):
+                continue
+            spans.append((match.start(), match.end(), raw_token))
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    return spans
+
+
+def _title_has_positive_phrase(text_norm: str, phrase: Any, prefixes: list[str]) -> bool:
+    if not isinstance(phrase, str) or not phrase.strip():
+        return False
+    token = normalize_brand_text(phrase)
+    if not token:
+        return False
+    patterns = _compile_brand_patterns((token,))
+    if not patterns:
+        return False
+    return any(
+        not _is_negated(text_norm, match.start(), prefixes)
+        for match in patterns[0].finditer(text_norm)
+    )
+
+
+def _series_gap_allowed(gap: str) -> bool:
+    text = normalize_brand_text(gap)
+    if not text:
+        return True
+    if any(ch in text for ch in "+＋/|｜&;；\n\r\t。！!？?、"):
+        return False
+    # Strip connector punctuation/spaces; then consume allowed descriptor/spec tokens.
+    cleaned = re.sub(r"[\s,，\-·•_—–]+", "", text)
+    if not cleaned:
+        return True
+    idx = 0
+    while idx < len(cleaned):
+        match = _SERIES_NUMBER_SPEC_RE.match(cleaned, idx)
+        if match and match.end() > idx:
+            idx = match.end()
+            continue
+        matched = False
+        for word in _SERIES_DESCRIPTOR_WORDS:
+            if cleaned.startswith(word, idx):
+                idx += len(word)
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def series_bindings_for_category(category: Any, custom_categories: Any = None) -> dict[str, dict[str, Any]]:
+    cat = str(category or "").strip()
+    cfg = custom_category_config(cat, custom_categories)
+    if not isinstance(cfg, dict):
+        return {}
+    raw = cfg.get("series_bindings")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(value, dict):
+            continue
+        parent = value.get("parent")
+        if not isinstance(parent, str) or not parent.strip():
+            continue
+        entry: dict[str, Any] = {"parent": parent.strip()}
+        req = value.get("required_title")
+        if isinstance(req, str) and req.strip():
+            entry["required_title"] = req.strip()
+        out[key.strip()] = entry
+    return out
+
+
+def _binding_groups(bindings: dict[str, dict[str, Any]]) -> dict[str, tuple[str, list[tuple[str, dict[str, Any]]]]]:
+    groups: dict[str, tuple[str, list[tuple[str, dict[str, Any]]]]] = {}
+    for child, entry in bindings.items():
+        parent = str(entry.get("parent") or "").strip()
+        parent_norm = normalize_brand_text(parent)
+        if not parent_norm:
+            continue
+        if parent_norm not in groups:
+            groups[parent_norm] = (parent, [])
+        groups[parent_norm][1].append((child, entry))
+    return groups
+
+
+def _parent_child_combo_valid(
+    main_norm: str,
+    parent: str,
+    child: str,
+    entry: dict[str, Any],
+    aliases: dict[str, Any],
+    prefixes: list[str],
+) -> bool:
+    parent_spans = _positive_token_spans(main_norm, (parent,), prefixes)
+    if not parent_spans:
+        return False
+    req = entry.get("required_title")
+    if isinstance(req, str) and req.strip():
+        target_tokens: tuple[str, ...] = (req.strip(),)
+    else:
+        target_tokens = expand_allowed_brand_tokens([child], aliases or {})
+    target_spans = _positive_token_spans(main_norm, target_tokens, prefixes)
+    if not target_spans:
+        return False
+    for _ps, pe, _ in parent_spans:
+        for ts, _te, _ in target_spans:
+            if ts < pe:
+                continue
+            if _series_gap_allowed(main_norm[pe:ts]):
+                return True
+    return False
+
+
+def _title_series_parents_valid(
+    main_norm: str,
+    bindings: dict[str, dict[str, Any]],
+    aliases: dict[str, Any],
+    prefixes: list[str],
+) -> bool:
+    for parent_norm, (parent, group_bindings) in _binding_groups(bindings).items():
+        parent_spans = _positive_token_spans(main_norm, (parent,), prefixes)
+        if not parent_spans:
+            continue
+        valid = any(
+            _parent_child_combo_valid(main_norm, parent, child, entry, aliases, prefixes)
+            for child, entry in group_bindings
+        )
+        if not valid:
+            return False
+    return True
+
+
+def _title_has_series_evidence(
+    main_norm: str,
+    bindings: dict[str, dict[str, Any]],
+    allowed_brands: list[str],
+    aliases: dict[str, Any],
+    prefixes: list[str],
+) -> bool:
+    tokens: list[str] = []
+    binding_child_norms: set[str] = set()
+    for child, entry in bindings.items():
+        binding_child_norms.add(normalize_brand_text(child))
+        req = entry.get("required_title")
+        if isinstance(req, str) and req.strip():
+            tokens.append(req.strip())
+        else:
+            tokens.extend(expand_allowed_brand_tokens([child], aliases or {}))
+    for brand in allowed_brands:
+        if not isinstance(brand, str) or not brand.strip():
+            continue
+        if normalize_brand_text(brand) in binding_child_norms:
+            continue
+        tokens.extend(expand_allowed_brand_tokens([brand], aliases or {}))
+    return bool(_positive_token_spans(main_norm, tokens, prefixes))
+
+
+def category_blocked_term_hit(
+    title: Any,
+    series_or_product: Any,
+    terms: Any,
+    negation_prefixes: Any = None,
+) -> str | None:
+    """Shared NFKC/casefold + negation/nested-negation check for category terms."""
+    if not isinstance(terms, (list, tuple)):
+        return None
+    clean_terms: list[tuple[str, str]] = []
+    for raw in terms:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        needle = unicodedata.normalize("NFKC", text).casefold()
+        if needle:
+            clean_terms.append((text, needle))
+    if not clean_terms:
+        return None
+    prefixes = _normalize_negation_prefixes(negation_prefixes)
+    for field in (title, series_or_product):
+        if field is None:
+            continue
+        haystack = unicodedata.normalize("NFKC", str(field)).casefold()
+        if not haystack.strip():
+            continue
+        all_matches: list[tuple[int, str, int, int, bool]] = []
+        for index, (orig, needle) in enumerate(clean_terms):
+            for match in re.finditer(re.escape(needle), haystack):
+                negated = _is_negated(haystack, match.start(), prefixes)
+                all_matches.append((index, orig, match.start(), match.end(), negated))
+        neg_spans = [
+            (start, end) for _idx, _orig, start, end, negated in all_matches if negated
+        ]
+        for index, (orig, needle) in enumerate(clean_terms):
+            term_matches = [
+                (start, end)
+                for idx, _o, start, end, _neg in all_matches
+                if idx == index
+            ]
+            for start, end in term_matches:
+                if _is_negated(haystack, start, prefixes):
+                    continue
+                if any(
+                    ns <= start and end <= ne and (ne - ns) > (end - start)
+                    for ns, ne in neg_spans
+                ):
+                    continue
+                return orig
+    return None
+
+
+def _target_series_categories(rules: Any, kind: str) -> list[tuple[str, dict[str, Any]]]:
+    custom = valid_custom_categories(getattr(rules, "custom_categories", {}) or {})
+    if not custom:
+        return []
+    disabled = set(
+        normalize_disabled_categories(getattr(rules, "disabled_categories", ()), custom)
+    )
+    allowed_map = getattr(rules, "category_allowed_brands", {}) or {}
+    if not isinstance(allowed_map, dict):
+        allowed_map = {}
+    hints = _YOGURT_CATEGORY_HINTS if kind == "yogurt" else _ICE_CREAM_CATEGORY_HINTS
+    out: list[tuple[str, dict[str, Any]]] = []
+    for cat, cfg in custom.items():
+        if cat in disabled or not isinstance(cfg, dict):
+            continue
+        if cfg.get("import_only") is not False:
+            continue
+        bindings = cfg.get("series_bindings")
+        if not isinstance(bindings, dict) or not bindings:
+            continue
+        allowed = allowed_map.get(cat)
+        if not isinstance(allowed, (list, tuple)) or not any(
+            isinstance(item, str) and item.strip() for item in allowed
+        ):
+            continue
+        cat_text = normalize_brand_text(f"{cat} {cfg.get('description') or ''}")
+        if not any(hint in cat_text for hint in hints):
+            continue
+        out.append((cat, cfg))
+    return out
+
+
+def _target_title_valid(
+    category: str,
+    cfg: dict[str, Any],
+    main_text: str,
+    main_norm: str,
+    main_known: bool,
+    rules: Any,
+    aliases: dict[str, Any],
+    prefixes: list[str],
+) -> bool:
+    if not main_known or not main_norm:
+        return False
+    bindings = series_bindings_for_category(category, {category: cfg})
+    if not bindings:
+        return False
+    allowed_map = getattr(rules, "category_allowed_brands", {}) or {}
+    allowed_raw = allowed_map.get(category) if isinstance(allowed_map, dict) else None
+    allowed_brands = [
+        item.strip()
+        for item in (allowed_raw if isinstance(allowed_raw, (list, tuple)) else [])
+        if isinstance(item, str) and item.strip()
+    ]
+    if not allowed_brands:
+        return False
+    blocked_map = getattr(rules, "category_blocked_terms", {}) or {}
+    terms = blocked_map.get(category) if isinstance(blocked_map, dict) else None
+    if terms and category_blocked_term_hit(main_text, None, terms, prefixes):
+        return False
+    if not _title_series_parents_valid(main_norm, bindings, aliases, prefixes):
+        return False
+    if not _title_has_series_evidence(main_norm, bindings, allowed_brands, aliases, prefixes):
+        return False
+    return True
+
+
+def evaluate_series_brand_access(
+    *,
+    category: Any,
+    brand: Any,
+    title: Any = None,
+    custom_categories: Any = None,
+    category_allowed_brands: Any = None,
+    brand_aliases: Any = None,
+    category_blocked_terms: Any = None,
+    negation_prefixes: Any = None,
+) -> bool | None:
+    """Return None when the category has no series_bindings; else allow/deny.
+
+    Applies the same restricted-series rules to Stage-1 title validation,
+    Stage-2 brand checks, head-tier verification and both ledger paths.
+    """
+    cat = str(category or "").strip()
+    bindings = series_bindings_for_category(cat, custom_categories)
+    if not bindings:
+        return None
+    allowed_map = category_allowed_brands if isinstance(category_allowed_brands, dict) else {}
+    allowed_raw = allowed_map.get(cat)
+    allowed_brands = [
+        str(item).strip()
+        for item in (allowed_raw if isinstance(allowed_raw, (list, tuple)) else [])
+        if isinstance(item, str) and item.strip()
+    ]
+    if not allowed_brands:
+        return False
+    aliases = brand_aliases if isinstance(brand_aliases, dict) else {}
+    prefixes = _normalize_negation_prefixes(negation_prefixes)
+    brand_norm = normalize_brand_text(brand)
+    if not brand_norm or brand_norm in UNKNOWN_BRAND_VALUES:
+        return False
+
+    main_known = False
+    main_norm = ""
+    main_text = ""
+    if title is not None and str(title).strip():
+        main_raw, main_known = split_main_product_title(title)
+        main_text = _strip_title_links(main_raw)
+        main_norm = normalize_brand_text(main_text)
+
+    if main_known and main_norm:
+        if isinstance(category_blocked_terms, dict):
+            terms = category_blocked_terms.get(cat)
+            if terms and category_blocked_term_hit(main_text, None, terms, prefixes):
+                return False
+        if not _title_series_parents_valid(main_norm, bindings, aliases, prefixes):
+            return False
+        cfg = custom_category_config(cat, custom_categories) or {}
+        cat_hint_text = normalize_brand_text(
+            f"{cat} {cfg.get('description') or ''}"
+        )
+        if any(hint in cat_hint_text for hint in _YOGURT_CATEGORY_HINTS):
+            if not any(term in main_norm for term in _YOGURT_MAIN_TERMS):
+                return False
+        elif any(hint in cat_hint_text for hint in _ICE_CREAM_CATEGORY_HINTS):
+            if not any(term in main_norm for term in _ICE_CREAM_TERMS):
+                return False
+
+    child_roles: list[tuple[str, dict[str, Any], tuple[str, ...]]] = []
+    parent_roles: list[tuple[str, dict[str, Any]]] = []
+    for child, entry in bindings.items():
+        child_tokens = expand_allowed_brand_tokens([child], aliases)
+        if brand_field_matches_tokens(child_tokens, brand_norm):
+            child_roles.append((child, entry, child_tokens))
+            continue
+        parent = str(entry.get("parent") or "").strip()
+        if parent and brand_field_matches_tokens((parent,), brand_norm):
+            parent_roles.append((child, entry))
+
+    if child_roles or parent_roles:
+        if not (main_known and main_norm):
+            return False
+        for _child, entry, child_tokens in child_roles:
+            req = entry.get("required_title")
+            if isinstance(req, str) and req.strip():
+                if _title_has_positive_phrase(main_norm, req.strip(), prefixes):
+                    return True
+            elif _positive_token_spans(main_norm, child_tokens, prefixes):
+                return True
+        for child, entry in parent_roles:
+            parent = str(entry.get("parent") or "").strip()
+            if _parent_child_combo_valid(main_norm, parent, child, entry, aliases, prefixes):
+                return True
+        return False
+
+    plain_tokens = expand_allowed_brand_tokens(allowed_brands, aliases)
+    return brand_field_matches_tokens(plain_tokens, brand_norm)
+
+
 # v1.1.13: optional final spec-unit gate (hot-reloadable, default off).
 _SPEC_UNIT_NUMERIC_RE = re.compile(
     r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:kg|Kg|KG|kG|ml|mL|Ml|ML|g|L|l|"
@@ -717,39 +1198,81 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
                 continue
             return f"blocklist:{keyword}"
 
+    # v1.1.21 main-product/gift split shared by the new target-category exemptions.
+    main_raw, main_known = split_main_product_title(deal.title)
+    main_text = _strip_title_links(main_raw) if main_known else ""
+    main_norm = normalize_brand_text(main_text)
+    aliases = getattr(rules, "brand_aliases", {}) or {}
+    prefixes_norm = _normalize_negation_prefixes(
+        getattr(rules, "negation_prefixes", ()) or ()
+    )
+    icecream_exempt = False
+    if main_known and main_norm and any(term in main_norm for term in _ICE_CREAM_TERMS):
+        icecream_target_present = False
+        for target_cat, target_cfg in _target_series_categories(rules, "icecream"):
+            icecream_target_present = True
+            if _target_title_valid(
+                target_cat, target_cfg, main_text, main_norm, main_known,
+                rules, aliases, prefixes_norm,
+            ):
+                icecream_exempt = True
+                break
+        if icecream_target_present and not icecream_exempt:
+            return "brand_not_in_whitelist"
+
     # v1.1.8 pure milk / yogurt strict original-import gate (only when rules enable it).
-    if bool(getattr(rules, "dairy_import_only", False)):
+    if bool(getattr(rules, "dairy_import_only", False)) and not icecream_exempt:
         dairy_keywords = [k for k in (getattr(rules, "dairy_keywords", []) or []) if k]
-        if any(str(k).strip().casefold() in title_cf for k in dairy_keywords):
-            if not any(term in title_cf for term in _DAIRY_BREAD_TERMS):
-                domestic = next(
-                    (
-                        b for b in (getattr(rules, "dairy_domestic_brands", []) or [])
-                        if b and str(b).strip().casefold() in title_cf
-                    ),
-                    None,
-                )
-                if domestic:
-                    return f"dairy_domestic_brand:{domestic}"
-                cleaned = title_cf
-                for weak in _DAIRY_WEAK_ORIGINS:
-                    cleaned = cleaned.replace(weak.casefold(), " ")
-                import_brand = next(
-                    (
-                        b for b in (getattr(rules, "dairy_import_brands", []) or [])
-                        if b and str(b).strip().casefold() in cleaned
-                    ),
-                    None,
-                )
-                import_clue = next(
-                    (
-                        c for c in (getattr(rules, "dairy_import_clues", []) or [])
-                        if c and str(c).strip().casefold() in cleaned
-                    ),
-                    None,
-                )
-                if not (import_brand or import_clue):
-                    return "dairy_import_required"
+        scan_title_cf = _strip_title_links(str(deal.title or "")).casefold()
+        gate_title_cf = (
+            main_text if main_known else _strip_title_links(str(deal.title or ""))
+        ).casefold()
+        if any(str(k).strip().casefold() in scan_title_cf for k in dairy_keywords):
+            if not any(term in gate_title_cf for term in _DAIRY_BREAD_TERMS):
+                yogurt_exempt = False
+                if main_known and main_norm:
+                    dairy_hits = [
+                        str(k).strip().casefold()
+                        for k in dairy_keywords
+                        if str(k).strip().casefold() in main_norm
+                    ]
+                    if dairy_hits and all("酸奶" in hit for hit in dairy_hits):
+                        for target_cat, target_cfg in _target_series_categories(rules, "yogurt"):
+                            if _target_title_valid(
+                                target_cat, target_cfg, main_text, main_norm, main_known,
+                                rules, aliases, prefixes_norm,
+                            ):
+                                yogurt_exempt = True
+                                break
+                if not yogurt_exempt:
+                    domestic = next(
+                        (
+                            b for b in (getattr(rules, "dairy_domestic_brands", []) or [])
+                            if b and str(b).strip().casefold() in gate_title_cf
+                        ),
+                        None,
+                    )
+                    if domestic:
+                        return f"dairy_domestic_brand:{domestic}"
+                    cleaned = gate_title_cf
+                    for weak in _DAIRY_WEAK_ORIGINS:
+                        cleaned = cleaned.replace(weak.casefold(), " ")
+                    import_brand = next(
+                        (
+                            b for b in (getattr(rules, "dairy_import_brands", []) or [])
+                            if b and str(b).strip().casefold() in cleaned
+                        ),
+                        None,
+                    )
+                    import_clue = next(
+                        (
+                            c for c in (getattr(rules, "dairy_import_clues", []) or [])
+                            if c and str(c).strip().casefold() in cleaned
+                        ),
+                        None,
+                    )
+                    if not (import_brand or import_clue):
+                        return "dairy_import_required"
 
     # Paper gate: reliable brand required for paper buckets (v1.1.11 sub-buckets).
     paper_hit = next(
@@ -758,9 +1281,15 @@ def evaluate_gates(deal: RawDeal, rules: RuleSet) -> str | None:
     if paper_hit is None and "厨房用纸" in title_cf:
         paper_hit = "厨房用纸"
     if paper_hit is None:
-        spec_match = _PAPER_SPEC_RE.search(title_cf)
-        if spec_match:
-            paper_hit = spec_match.group(0).replace(" ", "")
+        draw_match = _PAPER_DRAW_SPEC_RE.search(title_cf)
+        if draw_match:
+            paper_hit = draw_match.group(0).replace(" ", "")
+        else:
+            spec_match = _PAPER_SPEC_RE.search(title_cf)
+            if spec_match:
+                main_paper_cf = (main_text if main_known else "").casefold()
+                if not any(term in main_paper_cf for term in _NON_PAPER_ROLL_TERMS):
+                    paper_hit = spec_match.group(0).replace(" ", "")
     if paper_hit:
         category_allowed = getattr(rules, "category_allowed_brands", {}) or {}
         if not isinstance(category_allowed, dict):
