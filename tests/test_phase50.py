@@ -139,6 +139,52 @@ class ImagePolicyFormalTests(p49.V1118Base):
         policies = out["deal"].image_provenance.get("policies") or {}
         self.assertEqual(policies.get("https://img.example.com/unrelated.jpg"), "blocked")
 
+    async def test_a02b_sogou_snapshot_unwrap_matches_queued_official_image(self):
+        from urllib.parse import quote
+
+        inner = "https://y.zdmimg.com/202612/30/demo_product.jpg"
+        other = "https://y.zdmimg.com/202612/30/other_product.jpg"
+        proxy = "https://img01.sogoucdn.com/net/a/04/link?url=" + quote(inner, safe="")
+        proxy_other = "https://img01.sogoucdn.com/net/a/04/link?url=" + quote(other, safe="")
+        raw_payload = json.dumps({"title": "demo", "images": [proxy]}, ensure_ascii=False)
+        with closing(db.connect(self.path)) as c:
+            cur = c.execute(
+                "INSERT INTO event_log (source, raw_title, raw_payload, decision, reason, "
+                "created_at, processing_status) VALUES ('xianbao_zdm','demo',?,'done','x',?,'done')",
+                (raw_payload, self.now),
+            )
+            eid = int(cur.lastrowid)
+            c.execute(
+                "INSERT INTO card_snapshots (card_id, event_id, chat_id, source, post_id, brand, category, "
+                "product_name, series_or_product, platform, card_kind, tier, standard_unit_label, "
+                "effective_unit_price, order_total_known, main_image_url, detail_image_url, source_url, "
+                "how_open, media_role, created_at, updated_at) VALUES (?, ?, 1, 'xianbao_zdm', ?, '示例牌', "
+                "'米-东北大米', '示例牌 东北大米', '东北大米', '示例商城', 'deal', 'normal', '元/斤', "
+                "3.49, 1, ?, '', 'https://www.smzdm.com/p/900000001/', 1, 'product', ?, ?)",
+                (str(eid), eid, f"wb:{eid}", proxy, self.now, self.now),
+            )
+            c.commit()
+        item = {"id": 1, "event_id": eid, "card_id": str(eid)}
+        meta = {"picurl": inner}
+        self.assertEqual(self.d._event_image_access_sync(item, meta), "upload")
+        # A different official image not matching the snapshot unwrap is blocked.
+        self.assertEqual(self.d._event_image_access_sync(item, {"picurl": other}), "blocked")
+        # Wrong card id cannot borrow the same event snapshot.
+        self.assertEqual(
+            self.d._event_image_access_sync({"event_id": eid, "card_id": "other"}, {"picurl": inner}),
+            "blocked",
+        )
+        # Snapshot pointing at a direct non-official image is not trusted.
+        with closing(db.connect(self.path)) as c:
+            c.execute(
+                "UPDATE card_snapshots SET main_image_url=? WHERE event_id=? AND card_id=?",
+                (STANDARD, eid, str(eid)),
+            )
+            c.commit()
+        self.assertEqual(
+            self.d._event_image_access_sync(item, {"picurl": proxy_other}), "blocked"
+        )
+
     async def test_a03_transient_image_access_lock_defers_then_recovers(self):
         eid = self.insert_raw_event({"title": "demo", "images": [STANDARD]}, main_url=STANDARD)
         self.insert_news_row_for_event(eid, markup=fx._cover_markup())

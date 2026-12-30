@@ -2595,13 +2595,19 @@ class NotificationDispatcher:
             # remains eligible for retry; it is never re-uploaded here.
             return "upload"
         # Independent trusted article main image (e.g. SMZDM) is accepted only
-        # when the queued URL exactly matches the current event+card snapshot.
-        if (
-            snap_url
-            and picurl == snap_url
-            and _is_official_preferred_image_host(host)
-        ):
-            return "upload"
+        # when the queued URL equals the current event+card snapshot, or equals
+        # the validated one-layer Sogou proxy unwrap of that snapshot URL.
+        if snap_url and picurl and _is_official_preferred_image_host(host):
+            if picurl == snap_url:
+                return "upload"
+            try:
+                from app.wecom import unwrap_trusted_wecom_image_url
+
+                unwrapped_snap = unwrap_trusted_wecom_image_url(snap_url)
+            except Exception:
+                unwrapped_snap = None
+            if unwrapped_snap and unwrapped_snap == picurl:
+                return "upload"
         raw_candidates = 0
         try:
             raw_candidates = int(prov.get("raw_candidates") or 0)
