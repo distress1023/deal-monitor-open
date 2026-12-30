@@ -1191,7 +1191,8 @@ class CardDeliveryService:
         markup = build_reply_markup(snapshot, how_open=True, media_role=role, layout=self.layout, is_photo=False)
         result = await self._send_text_raw(plain, chat_id=chat_id, reply_markup=markup, parse_mode=None)
         if result.ok:
-            update_card_snapshot(
+            await asyncio.to_thread(
+                update_card_snapshot,
                 self.db_path, snapshot["card_id"], chat_id=int(chat_id), message_id=result.message_id,
                 is_photo=0, media_role=role, how_open=1, updated_at=int(time.time()),
             )
@@ -1221,7 +1222,10 @@ class CardDeliveryService:
     async def _send_broadcast_text(self, item: dict[str, Any], chat_id: int) -> DeliveryResult:
         """Send a plain broadcast card without touching private card state or personal data."""
         card_id = item.get("card_id")
-        snapshot = get_card_snapshot(self.db_path, str(card_id)) if card_id else None
+        snapshot = (
+            await asyncio.to_thread(get_card_snapshot, self.db_path, str(card_id))
+            if card_id else None
+        )
         if snapshot is not None:
             plain = render_card_plain(snapshot, how_open=True, layout=self.layout, broadcast=True)
             markup_obj = build_reply_markup(
@@ -1247,7 +1251,10 @@ class CardDeliveryService:
         if not chat_id:
             return DeliveryResult(False, "permanent", description="invalid_chat_id")
         card_id = item.get("card_id")
-        snapshot = get_card_snapshot(self.db_path, str(card_id)) if card_id else None
+        snapshot = (
+            await asyncio.to_thread(get_card_snapshot, self.db_path, str(card_id))
+            if card_id else None
+        )
         if snapshot is None:
             return await self._send_broadcast_text(item, chat_id)
         caption = render_card_caption(snapshot, how_open=True, layout=self.layout, broadcast=True)
@@ -1277,7 +1284,9 @@ class CardDeliveryService:
                 if not url or url in seen_urls:
                     continue
                 seen_urls.add(url)
-                cached = get_media_cache(self.db_path, source, post_id, role)
+                cached = await asyncio.to_thread(
+                    get_media_cache, self.db_path, source, post_id, role
+                )
                 if not _media_cache_entry_usable(cached, role=role, current_url=url):
                     continue
                 file_id = str(cached.get("telegram_file_id") or "") if cached else ""
@@ -1319,7 +1328,7 @@ class CardDeliveryService:
                 item.get("html_text") or "", chat_id=chat_id,
                 reply_markup=self._parse_markup(item.get("reply_markup_json")), parse_mode="HTML",
             )
-        snapshot = get_card_snapshot(self.db_path, str(card_id))
+        snapshot = await asyncio.to_thread(get_card_snapshot, self.db_path, str(card_id))
         if snapshot is None:
             return await self._send_text_raw(
                 item.get("html_text") or "", chat_id=chat_id,
@@ -1345,7 +1354,9 @@ class CardDeliveryService:
             for role, image_url in image_candidates:
                 file_id = None
                 if source and post_id:
-                    cached = get_media_cache(self.db_path, source, post_id, role)
+                    cached = await asyncio.to_thread(
+                        get_media_cache, self.db_path, source, post_id, role
+                    )
                     if _media_cache_entry_usable(cached, role=role, current_url=image_url):
                         file_id = str(cached["telegram_file_id"])
                 image_bytes = None
@@ -1390,12 +1401,14 @@ class CardDeliveryService:
                     message_id = info.get("message_id")
                     new_file_id = info.get("file_id")
                     if new_file_id and source and post_id:
-                        save_media_cache(
+                        await asyncio.to_thread(
+                            save_media_cache,
                             self.db_path, source=source, post_id=post_id, media_role=role,
                             source_url=image_url, telegram_file_id=str(new_file_id),
                             now=int(time.time()),
                         )
-                    update_card_snapshot(
+                    await asyncio.to_thread(
+                        update_card_snapshot,
                         self.db_path, snapshot["card_id"], chat_id=chat_id, message_id=message_id,
                         is_photo=1, media_role=role, how_open=1, updated_at=int(time.time()),
                     )

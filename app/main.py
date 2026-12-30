@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 
 from app import __version__
 from app.adapters.xianbao import parse_xianbao_payload, resolve_image_access
+from app.payload_parse import parse_webhook_payload
 from app.benchmark import XianbaoPriceClient, beijing_day
 from app.calculator import CALC_VERSION, CONTROLLED_CATEGORIES, SPEC_WARNING_REASONS
 from app.categories import (
@@ -222,37 +223,8 @@ def _decode_body(raw: bytes) -> str:
 
 
 def _parse_payload(raw_text: str, content_type: str | None) -> dict[str, Any]:
-    stripped = raw_text.strip()
-    if stripped:
-        try:
-            parsed: Any = json.loads(stripped)
-        except (ValueError, TypeError):
-            parsed = _UNPARSEABLE
-        if parsed is not _UNPARSEABLE:
-            if isinstance(parsed, dict):
-                return parsed
-            if isinstance(parsed, str):
-                return {"text": parsed}
-            return {"value": parsed}
-
-    content_type_lower = (content_type or "").lower()
-    looks_like_form = "application/x-www-form-urlencoded" in content_type_lower or (
-        "=" in stripped and not stripped.startswith(("{", "["))
-    )
-    if looks_like_form and stripped:
-        try:
-            pairs = urllib.parse.parse_qs(stripped, keep_blank_values=True)
-        except Exception:
-            pairs = {}
-        if pairs:
-            flattened: dict[str, Any] = {}
-            for key, values in pairs.items():
-                flattened[key] = values[0] if len(values) == 1 else values
-            return flattened
-
-    if stripped:
-        return {"text": stripped}
-    return {}
+    """Delegate to the shared pure parser (ingress == event recovery semantics)."""
+    return parse_webhook_payload(raw_text, content_type)
 
 
 # ---------------------------------------------------------------------------
@@ -499,33 +471,8 @@ def _publish_rules_snapshot(
                 notify(old_radar or {}, snapshot.steal_radar)
         except Exception:
             pass
-    # Cancel queued radar / BLB-public tasks on switch-off immediately (in addition to
-    # the dispatcher's per-tick cleanup), even before the dispatcher loop wakes.
-    try:
-        settings_obj = getattr(app.state, "settings", None)
-        db_path_obj = getattr(settings_obj, "db_path", None) if settings_obj is not None else None
-        if db_path_obj:
-            rules_obj = snapshot.rules
-            radar_obj = snapshot.steal_radar or {}
-            if not bool(radar_obj.get("enabled", False)):
-                cancel_steal_tasks(
-                    db_path_obj, reason="steal_radar_disabled", channel="all"
-                )
-            else:
-                if not bool(radar_obj.get("broadcast_tg", False)):
-                    cancel_steal_tasks(
-                        db_path_obj, reason="steal_broadcast_disabled", channel="broadcast"
-                    )
-                if not bool(radar_obj.get("broadcast_wecom", False)):
-                    cancel_steal_tasks(
-                        db_path_obj, reason="steal_broadcast_disabled", channel="wecom"
-                    )
-            if not bool(getattr(rules_obj, "below_lower_bound_broadcast", False)):
-                cancel_below_lower_bound_public_tasks(
-                    db_path_obj, reason="below_lower_bound_public_disabled"
-                )
-    except Exception:
-        pass
+    # Rule-switch cleanup is performed asynchronously by reload_runtime_rules / the
+    # dispatcher maintenance path; publishing must stay non-blocking (no SQLite here).
     wake = getattr(app.state, "radar_wake", None)
     if callable(wake):
         try:
@@ -772,8 +719,12 @@ async def reload_runtime_rules(app: FastAPI) -> dict[str, Any]:
             dispatcher = getattr(app.state, "dispatcher", None)
             if dispatcher is not None:
                 try:
-                    cleanup = getattr(dispatcher, "_cleanup_rule_based_tasks", None)
-                    cancelled = cleanup(int(time.time())) if callable(cleanup) else 0
+                    cleanup_async = getattr(dispatcher, "cleanup_rule_based_tasks_async", None)
+                    if callable(cleanup_async):
+                        cancelled = await cleanup_async(int(time.time()))
+                    else:
+                        cleanup = getattr(dispatcher, "_cleanup_rule_based_tasks", None)
+                        cancelled = await asyncio.to_thread(cleanup, int(time.time())) if callable(cleanup) else 0
                     if cancelled:
                         dispatcher.wake()
                 except Exception:
@@ -2157,7 +2108,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.18 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.19 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2364,9 +2315,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.debug("启动核验旧群广播任务失败（已忽略）", exc_info=True)
     try:
-        cancelled_wecom = await asyncio.to_thread(
-            dispatcher.cleanup_wecom_pending, int(time.time())
-        )
+        cancelled_wecom = await dispatcher.cleanup_wecom_pending_async(int(time.time()))
         if cancelled_wecom:
             logger.info(
                 "启动核验：已取消 %d 条企业微信旧任务（关闭/干跑/目标移除/绑定变更）",
@@ -2375,9 +2324,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.debug("启动核验企业微信旧任务失败（已忽略）", exc_info=True)
     try:
-        cancelled_rules = await asyncio.to_thread(
-            dispatcher._cleanup_rule_based_tasks, int(time.time())
-        )
+        cancelled_rules = await dispatcher.cleanup_rule_based_tasks_async(int(time.time()))
         if cancelled_rules:
             logger.info("启动核验：已按当前规则取消 %d 条雷达/异常卡公开任务", cancelled_rules)
     except Exception:
@@ -2454,6 +2401,10 @@ async def lifespan(app: FastAPI):
         for task in bg_tasks:
             task.cancel()
         await asyncio.gather(*loop_tasks, *bg_tasks, return_exceptions=True)
+        try:
+            await dispatcher.aclose()
+        except Exception:
+            pass
         if bot is not None:
             await bot.stop()
         await _maybe_close(deepseek)
@@ -2484,7 +2435,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.18: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.19: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

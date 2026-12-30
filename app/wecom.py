@@ -1830,6 +1830,23 @@ def _parse_rejected_users(value: Any) -> set[str]:
     return out
 
 
+class _NonClosingAsyncTransport(httpx.AsyncBaseTransport):
+    """Forward an injected transport without transferring close ownership.
+
+    The stateless HTTPS probe creates its own short-lived AsyncClient.  Closing
+    that probe client must not close the shared transport owned by the API client.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
+
+
 class WeComClient:
     """Outbound-only WeCom self-built app client (independent httpx AsyncClient)."""
 
@@ -1856,6 +1873,7 @@ class WeComClient:
         self._clock = clock or time.monotonic
         self._timeout = float(timeout)
         self._resolver = resolver
+        self._transport = transport
         self._client = httpx.AsyncClient(
             trust_env=False,
             follow_redirects=False,
@@ -2166,8 +2184,21 @@ class WeComClient:
         timeout = min(float(self._timeout), remaining)
         if timeout <= 0:
             return False
+        # Independent, stateless request client: fresh cookie jar per probe and no
+        # proxy/env/auth state from the API client.  It owns and closes its own pool.
+        probe_client: httpx.AsyncClient | None = None
         try:
-            async with self._client.stream(
+            probe_transport = (
+                _NonClosingAsyncTransport(self._transport)
+                if self._transport is not None else None
+            )
+            probe_client = httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=httpx.Timeout(timeout),
+                transport=probe_transport,
+            )
+            async with probe_client.stream(
                 "GET", url, timeout=httpx.Timeout(timeout)
             ) as resp:
                 if resp.status_code != 200:
@@ -2201,6 +2232,12 @@ class WeComClient:
             raise
         except Exception:
             return False
+        finally:
+            if probe_client is not None:
+                try:
+                    await probe_client.aclose()
+                except Exception:
+                    pass
 
     async def upload_image(
         self,

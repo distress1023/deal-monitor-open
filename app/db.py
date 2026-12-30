@@ -550,6 +550,34 @@ def connect(db_path: str | Path, *, timeout: float = 5.0) -> sqlite3.Connection:
     return conn
 
 
+def is_sqlite_lock_error(exc: BaseException | None) -> bool:
+    """True only for SQLite BUSY/LOCKED errors (incl. extended codes), never other errors."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    name = str(getattr(exc, "sqlite_errorname", "") or "").upper()
+    if isinstance(code, int):
+        primary = int(code) & 0xFF
+        if primary in (5, 6):
+            return True
+        if primary != 0:
+            return False
+    if name in {"SQLITE_BUSY", "SQLITE_LOCKED"} or name.startswith(("SQLITE_BUSY_", "SQLITE_LOCKED_")):
+        return True
+    if code is not None or name:
+        return False
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "database is locked",
+            "database table is locked",
+            "database schema is locked",
+            "database is busy",
+        )
+    )
+
+
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
     cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
@@ -2328,19 +2356,29 @@ def alert_pending_count(db_path: str | Path, dedup_key: str | None = None) -> in
     return int(row["c"] or 0)
 
 
-def expire_notifications(db_path: str | Path, now: int) -> int:
-    with closing(connect(db_path)) as conn:
+def expire_notifications(
+    db_path: str | Path, now: int, *, timeout: float = 5.0, batch_size: int = 200
+) -> int:
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        light = conn.execute(
+            "SELECT 1 FROM notify_queue WHERE status = 'pending' AND expires_at <= ? LIMIT 1",
+            (int(now),),
+        ).fetchone()
+        if light is None:
+            return 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT id FROM notify_queue WHERE status = 'pending' AND expires_at <= ?",
-                (int(now),),
+                "SELECT id FROM notify_queue WHERE status = 'pending' AND expires_at <= ? "
+                "ORDER BY id LIMIT ?",
+                (int(now), max(1, int(batch_size))),
             ).fetchall()
             ids = [int(r["id"]) for r in rows]
             for qid in ids:
                 conn.execute(
-                    "UPDATE notify_queue SET status = 'expired', claimed_at = NULL WHERE id = ? AND status = 'pending'",
-                    (qid,),
+                    "UPDATE notify_queue SET status = 'expired', claimed_at = NULL "
+                    "WHERE id = ? AND status = 'pending' AND expires_at <= ?",
+                    (qid, int(now)),
                 )
                 conn.execute("DELETE FROM alert_pending WHERE queue_id = ?", (qid,))
             conn.execute("COMMIT")
@@ -2350,28 +2388,50 @@ def expire_notifications(db_path: str | Path, now: int) -> int:
             raise
 
 
-def requeue_stale_claims(db_path: str | Path, now: int, timeout_seconds: int = 300) -> int:
+def requeue_stale_claims(
+    db_path: str | Path,
+    now: int,
+    timeout_seconds: int = 300,
+    *,
+    timeout: float = 5.0,
+    protected_ids: Any = None,
+    batch_size: int = 200,
+) -> int:
     """Recover notifications stuck in 'sending' after a dispatcher crash/restart."""
     cutoff = int(now) - int(timeout_seconds)
-    with closing(connect(db_path)) as conn:
+    protected = {int(x) for x in (protected_ids or ()) if isinstance(x, (int, str)) and str(x).isdigit()}
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        light = conn.execute(
+            "SELECT 1 FROM notify_queue WHERE status = 'sending' "
+            "AND (claimed_at IS NULL OR claimed_at <= ?) LIMIT 1",
+            (cutoff,),
+        ).fetchone()
+        if light is None:
+            return 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT id, expires_at FROM notify_queue WHERE status = 'sending' AND (claimed_at IS NULL OR claimed_at <= ?)",
-                (cutoff,),
+                "SELECT id, expires_at FROM notify_queue "
+                "WHERE status = 'sending' AND (claimed_at IS NULL OR claimed_at <= ?) "
+                "ORDER BY id LIMIT ?",
+                (cutoff, max(1, int(batch_size)) + len(protected)),
             ).fetchall()
             recovered = 0
             for row in rows:
                 qid = int(row["id"])
+                if qid in protected:
+                    continue
                 if int(row["expires_at"]) <= int(now):
                     conn.execute(
-                        "UPDATE notify_queue SET status = 'expired', claimed_at = NULL WHERE id = ?",
+                        "UPDATE notify_queue SET status = 'expired', claimed_at = NULL "
+                        "WHERE id = ? AND status = 'sending'",
                         (qid,),
                     )
                     conn.execute("DELETE FROM alert_pending WHERE queue_id = ?", (qid,))
                 else:
                     conn.execute(
-                        "UPDATE notify_queue SET status = 'pending', claimed_at = NULL WHERE id = ?",
+                        "UPDATE notify_queue SET status = 'pending', claimed_at = NULL "
+                        "WHERE id = ? AND status = 'sending'",
                         (qid,),
                     )
                     recovered += 1
@@ -2393,7 +2453,8 @@ def _queue_channel_clause(channel: str | None) -> str:
 
 
 def fetch_due_notifications(
-    db_path: str | Path, now: int, limit: int = 10, *, channel: str = "tg"
+    db_path: str | Path, now: int, limit: int = 10, *, channel: str = "tg",
+    timeout: float = 5.0,
 ) -> list[dict[str, Any]]:
     where_channel = _queue_channel_clause(channel)
     order = (
@@ -2401,7 +2462,7 @@ def fetch_due_notifications(
         if str(channel).strip().lower() == "tg"
         else "id ASC"
     )
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         rows = conn.execute(
             f"""
             SELECT id, event_id, chat_id, html_text, reply_markup_json, status,
@@ -2427,6 +2488,8 @@ def claim_due_notification(
     now: int,
     *,
     channel: str | None = None,
+    timeout: float = 5.0,
+    protected_ids: Any = None,
 ) -> dict[str, Any] | None:
     """Atomically claim pending -> sending AND return the latest full row in the same txn.
 
@@ -2434,9 +2497,15 @@ def claim_due_notification(
     returned snapshot and pass its version/claimed_at to mark_notification_sent.
     """
     where_channel = _queue_channel_clause(channel)
-    with closing(connect(db_path)) as conn:
+    protected = {int(x) for x in (protected_ids or ()) if isinstance(x, (int, str)) and str(x).isdigit()}
+    if int(notification_id) in protected:
+        return None
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if int(notification_id) in protected:
+                conn.execute("COMMIT")
+                return None
             row = conn.execute(
                 f"""
                 SELECT id FROM notify_queue
@@ -2492,9 +2561,10 @@ def mark_wecom_notification_sent(
     expected_version: int,
     expected_claimed_at: int,
     note: str | None = None,
+    timeout: float = 5.0,
 ) -> bool:
     """Strict id+sending+version+claimed_at confirmation for WeCom accepted tasks."""
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
@@ -2526,8 +2596,9 @@ def mark_wecom_notification_retry(
     expected_version: int,
     expected_claimed_at: int,
     last_error: str,
+    timeout: float = 5.0,
 ) -> bool:
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             cur = conn.execute(
                 """
@@ -2555,10 +2626,11 @@ def mark_wecom_notification_terminal(
     *,
     expected_version: int,
     expected_claimed_at: int,
+    timeout: float = 5.0,
 ) -> bool:
     if status not in {"failed_permanent", "expired", "cancelled", "expired_invalid"}:
         status = "failed_permanent"
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
@@ -2587,9 +2659,10 @@ def cancel_wecom_notification(
     *,
     expected_version: int | None = None,
     expected_claimed_at: int | None = None,
+    timeout: float = 5.0,
 ) -> bool:
     """Cancel a pending/sending WeCom row (optionally strict version+claimed_at)."""
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             if expected_version is not None or expected_claimed_at is not None:
@@ -2660,6 +2733,7 @@ def cancel_removed_broadcasts(
     now: int | None = None,
     *,
     watch_broadcast_enabled: bool = True,
+    timeout: float = 5.0,
 ) -> int:
     """Cancel pending/claimed broadcast rows whose target is no longer configured.
 
@@ -2670,7 +2744,19 @@ def cancel_removed_broadcasts(
     """
     _ = now
     allowed = {int(x) for x in (allowed_chat_ids or [])}
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        preview = conn.execute(
+            "SELECT id, chat_id, kind FROM notify_queue "
+            "WHERE kind LIKE 'broadcast:%' AND status IN ('pending', 'sending')"
+        ).fetchall()
+        needs_write = False
+        for row in preview:
+            kind = str(row["kind"] or "")
+            if (kind == "broadcast:watch_alert" and not watch_broadcast_enabled) or int(row["chat_id"]) not in allowed:
+                needs_write = True
+                break
+        if not needs_write:
+            return 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
@@ -2715,10 +2801,11 @@ def mark_notification_sent(
     expected_version: int | None = None,
     expected_claimed_at: int | None = None,
     sent_unit_price: float | None = None,
+    timeout: float = 5.0,
 ) -> bool:
     """Confirm delivery using the actually-sent version/price + write 12h cooldown."""
     delivered_at = int(time.time() if now is None else now)
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -2784,26 +2871,35 @@ def mark_notification_retry(
     next_retry_at: int,
     *,
     last_error: str | None = None,
-) -> None:
-    with closing(connect(db_path)) as conn:
-        conn.execute(
-            """
-            UPDATE notify_queue
-            SET status = 'pending', retry_count = ?, next_retry_at = ?, claimed_at = NULL,
-                last_error = ?
-            WHERE id = ? AND status IN ('sending', 'pending')
-            """,
-            (int(retry_count), int(next_retry_at), last_error, int(notification_id)),
+    timeout: float = 5.0,
+    expected_version: int | None = None,
+    expected_claimed_at: int | None = None,
+) -> bool:
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        sql = (
+            "UPDATE notify_queue "
+            "SET status = 'pending', retry_count = ?, next_retry_at = ?, claimed_at = NULL, "
+            "last_error = ? WHERE id = ? AND status IN ('sending', 'pending')"
         )
+        params: list[Any] = [int(retry_count), int(next_retry_at), last_error, int(notification_id)]
+        if expected_version is not None:
+            sql += " AND COALESCE(version, 1) = ?"
+            params.append(int(expected_version))
+        if expected_claimed_at is not None:
+            sql += " AND claimed_at = ?"
+            params.append(int(expected_claimed_at))
+        cur = conn.execute(sql, params)
+        return bool(cur.rowcount)
 
 
 def mark_notification_failed(
-    db_path: str | Path, notification_id: int, status: str, reason: str = ""
+    db_path: str | Path, notification_id: int, status: str, reason: str = "",
+    *, timeout: float = 5.0,
 ) -> bool:
     """Terminal state for permanent/migrated/cancelled notifications; preserves reason."""
     if status not in {"failed_permanent", "migrated", "cancelled"}:
         status = "failed_permanent"
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
@@ -2824,9 +2920,10 @@ def mark_notification_failed(
 
 
 def mark_notification_expired(
-    db_path: str | Path, notification_id: int, reason: str | None = None
+    db_path: str | Path, notification_id: int, reason: str | None = None,
+    *, timeout: float = 5.0,
 ) -> None:
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             if reason is None:
@@ -2850,9 +2947,11 @@ def mark_notification_expired(
             raise
 
 
-def mark_notification_invalid(db_path: str | Path, notification_id: int) -> None:
+def mark_notification_invalid(
+    db_path: str | Path, notification_id: int, *, timeout: float = 5.0
+) -> None:
     """Community consensus says expired/sold out: drop silently, release placeholder, never resend."""
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
@@ -3314,6 +3413,7 @@ def reserve_wecom_cover_quota(
         return {
             "reserved": True,
             "reason": "ok",
+            "corp_fingerprint": corp_fingerprint,
             "daily_used": day_used + 1,
             "monthly_used": month_used + 1,
             "day": day,
@@ -3322,6 +3422,8 @@ def reserve_wecom_cover_quota(
     except Exception as exc:
         if conn is not None:
             _rollback_quietly(conn)
+        if is_sqlite_lock_error(exc):
+            raise
         return {
             "reserved": False,
             "reason": "db_error",
@@ -3447,6 +3549,8 @@ def finalize_wecom_cover_decision(
     except Exception as exc:
         if conn is not None:
             _rollback_quietly(conn)
+        if is_sqlite_lock_error(exc):
+            raise
         return {
             "status": "error",
             "rowcount": 0,
@@ -3990,6 +4094,7 @@ def cancel_steal_tasks(
     *,
     reason: str = "steal_radar_disabled",
     channel: str = "all",
+    timeout: float = 5.0,
 ) -> int:
     """Cancel unsent radar tasks by channel (all/private/broadcast/wecom)."""
     text = str(channel or "all").strip().lower()
@@ -4003,7 +4108,14 @@ def cancel_steal_tasks(
     }
     kinds = kinds_by_channel.get(text, kinds_by_channel["all"])
     marks = ",".join("?" for _ in kinds)
-    with closing(connect(db_path)) as conn:
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        light = conn.execute(
+            f"SELECT 1 FROM notify_queue WHERE kind IN ({marks}) "
+            "AND status IN ('pending', 'sending') LIMIT 1",
+            kinds,
+        ).fetchone()
+        if light is None:
+            return 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
@@ -4028,22 +4140,25 @@ def cancel_steal_tasks(
 
 
 def cancel_below_lower_bound_public_tasks(
-    db_path: str | Path, *, reason: str = "below_lower_bound_public_disabled"
+    db_path: str | Path, *, reason: str = "below_lower_bound_public_disabled",
+    timeout: float = 5.0,
 ) -> int:
     """Cancel only unsent public tasks whose snapshot is below_lower_bound (not normal spec)."""
-    with closing(connect(db_path)) as conn:
+    query = """
+        SELECT q.id FROM notify_queue q
+        JOIN card_snapshots c ON c.card_id = q.card_id
+        WHERE q.status IN ('pending', 'sending')
+          AND q.kind IN ('broadcast:spec_warning', 'wecom:spec_warning')
+          AND (LOWER(COALESCE(c.card_kind, '')) = 'below_lower_bound'
+               OR LOWER(COALESCE(c.tier, '')) = 'below_lower_bound')
+    """
+    with closing(connect(db_path, timeout=timeout)) as conn:
+        light = conn.execute(query + " LIMIT 1").fetchone()
+        if light is None:
+            return 0
         try:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                """
-                SELECT q.id FROM notify_queue q
-                JOIN card_snapshots c ON c.card_id = q.card_id
-                WHERE q.status IN ('pending', 'sending')
-                  AND q.kind IN ('broadcast:spec_warning', 'wecom:spec_warning')
-                  AND (LOWER(COALESCE(c.card_kind, '')) = 'below_lower_bound'
-                       OR LOWER(COALESCE(c.tier, '')) = 'below_lower_bound')
-                """
-            ).fetchall()
+            rows = conn.execute(query).fetchall()
             ids = [int(r["id"]) for r in rows]
             for qid in ids:
                 conn.execute(
@@ -4064,8 +4179,10 @@ def cancel_below_lower_bound_public_tasks(
 # Phase 3.1: card snapshots / media cache / purchases / feedback / sessions /
 # item mutes / category state / read-only query helpers
 # ===========================================================================
-def get_card_snapshot(db_path: str | Path, card_id: str) -> dict[str, Any] | None:
-    with closing(connect(db_path)) as conn:
+def get_card_snapshot(
+    db_path: str | Path, card_id: str, *, timeout: float = 5.0
+) -> dict[str, Any] | None:
+    with closing(connect(db_path, timeout=timeout)) as conn:
         row = conn.execute("SELECT * FROM card_snapshots WHERE card_id = ?", (str(card_id),)).fetchone()
     return dict(row) if row is not None else None
 

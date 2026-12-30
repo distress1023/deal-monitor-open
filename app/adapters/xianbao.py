@@ -26,8 +26,10 @@ never used to guess a source: when nothing stable matches we return
 """
 from __future__ import annotations
 
+import html
 import json
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Mapping
 from typing import Any
@@ -228,19 +230,124 @@ def resolve_source(data: Mapping[str, Any], url: str = "") -> str:
 
 _SENSITIVE_IMAGE_TOKEN_RE = re.compile(
     r"(?:^|[/_.\-])(?:order|orders|screenshot|screenshots|screen[_-]?shot|"
-    r"invoice|receipt|qrcode|qr[_-]?code|qr|private|payment|dingdan|erweima|ewm)"
+    r"invoice|receipt|qrcode|qr[_-]?code|qr|private|payment|pay|proof|transfer|"
+    r"transaction|alipay|wxpay|refund|tutorial|tutorials|dingdan|erweima|ewm)"
     r"(?:[/_.\-]|$)",
     re.IGNORECASE,
 )
+_SENSITIVE_CN_TERMS = (
+    "订单", "截图", "截屏", "付款", "支付凭证", "支付截图", "凭证", "收据", "发票",
+    "二维码", "收款码", "私人", "私密", "隐私", "教程", "聊天记录", "转账", "账单",
+    "验证码", "余额截图",
+)
+_SENSITIVE_EN_TOKENS = frozenset({
+    "order", "orders", "screenshot", "screenshots", "screen", "shot", "invoice",
+    "receipt", "receipts", "qrcode", "qr", "private", "payment", "pay", "proof",
+    "transfer", "transaction", "alipay", "wxpay", "refund", "tutorial", "tutorials",
+    "dingdan", "erweima", "ewm",
+})
+_SENSITIVE_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_CONTEXT_KEYS = (
+    "role", "type", "kind", "usage", "purpose", "name", "filename", "file_name",
+    "caption", "alt", "label", "tag", "tags", "category", "description",
+)
 
 
-def _image_url_has_sensitive_hint(url: str) -> bool:
+def _normalize_probe_text(text: str) -> str:
     try:
-        parts = urllib.parse.urlsplit(str(url or ""))
-    except ValueError:
+        return unicodedata.normalize("NFKC", html.unescape(str(text or ""))).lower()
+    except Exception:
+        return str(text or "").lower()
+
+
+def _probe_has_sensitive_tokens(text: str) -> bool:
+    low = _normalize_probe_text(text)
+    if not low:
+        return False
+    if any(term in low for term in _SENSITIVE_CN_TERMS):
         return True
-    probe = f"{parts.path}?{parts.query}".lower()
-    return bool(_SENSITIVE_IMAGE_TOKEN_RE.search(probe))
+    for token in _SENSITIVE_TOKEN_SPLIT_RE.split(low):
+        if not token:
+            continue
+        if token in _SENSITIVE_EN_TOKENS:
+            return True
+        # order123 / receipt_2026 etc.  Keep ordinary words such as "border" safe.
+        if re.fullmatch(r"(?:order|orders|receipt|receipts|invoice|screenshot|screenshots|qrcode|qr|payment|private|tutorial)s?\d*", token):
+            return True
+    return False
+
+
+def _sensitive_probe_variants(url: str) -> list[str]:
+    """Finite decoded/normalized views of a URL, query params and proxy inner URLs."""
+    out: list[str] = []
+    seen: set[str] = set()
+    queue: list[tuple[str, int]] = [(str(url or ""), 0)]
+    while queue and len(out) < 48:
+        raw, depth = queue.pop(0)
+        if not raw or len(raw) > 4096:
+            continue
+        current = raw
+        for _ in range(3):
+            normalized = _normalize_probe_text(current)
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                out.append(normalized)
+            if "%" not in current:
+                break
+            try:
+                decoded = urllib.parse.unquote(current)
+            except Exception:
+                break
+            if decoded == current:
+                break
+            current = decoded
+        try:
+            parts = urllib.parse.urlsplit(current)
+        except ValueError:
+            continue
+        for segment in (parts.path, parts.query, parts.fragment):
+            if not segment:
+                continue
+            for value in (segment, urllib.parse.unquote(segment)):
+                normalized = _normalize_probe_text(value)
+                if normalized and normalized not in seen:
+                    seen.add(normalized)
+                    out.append(normalized)
+        if depth < 2 and parts.query:
+            try:
+                pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            except Exception:
+                pairs = []
+            for key, value in pairs[:24]:
+                for item in (key, value):
+                    if not isinstance(item, str) or not item:
+                        continue
+                    norm = _normalize_probe_text(item)
+                    if norm and norm not in seen:
+                        seen.add(norm)
+                        out.append(norm)
+                    # Nested proxy URL/query payloads (e.g. ?url=https%3A... or ?img=...)
+                    if depth < 2 and (
+                        "http" in item.lower() or "%3a" in item.lower() or "/" in item
+                    ):
+                        queue.append((item, depth + 1))
+    return out
+
+
+def _image_url_has_sensitive_hint(url: str, contexts: Any = None) -> bool:
+    for probe in _sensitive_probe_variants(str(url or "")):
+        if _probe_has_sensitive_tokens(probe):
+            return True
+    if isinstance(contexts, str):
+        contexts = (contexts,)
+    if contexts:
+        try:
+            for ctx in contexts:
+                if isinstance(ctx, str) and _probe_has_sensitive_tokens(ctx):
+                    return True
+        except TypeError:
+            pass
+    return False
 
 
 def resolve_image_access(provenance: Any, url: Any) -> str | None:
@@ -248,7 +355,7 @@ def resolve_image_access(provenance: Any, url: Any) -> str | None:
 
     Return values: ``upload`` (direct + permanent poster eligible), ``direct``
     (legacy direct news only), ``blocked``, or ``None`` when the URL is not part
-    of a non-empty webhook provenance map.
+    of a non-empty webhook provenance policy map.
     """
     if not isinstance(provenance, dict) or not provenance:
         return "upload"
@@ -280,11 +387,12 @@ def _extract_image_urls_with_evidence(
     max_nodes = 512
     max_text_len = 2048
     raw_candidates: list[str] = []
+    raw_contexts: dict[str, list[str]] = {}
     scanned_urls = 0
     nodes = 0
     truncated = False
 
-    def _visit(value: Any, depth: int) -> None:
+    def _visit(value: Any, depth: int, contexts: tuple[str, ...] = ()) -> None:
         nonlocal nodes, scanned_urls, truncated
         if depth > max_depth:
             if value not in (None, "", [], (), {}):
@@ -311,15 +419,32 @@ def _extract_image_urls_with_evidence(
                 truncated = True
                 return
             raw_candidates.append(text)
+            if contexts:
+                bucket = raw_contexts.setdefault(text, [])
+                for ctx in contexts:
+                    if ctx and ctx not in bucket:
+                        bucket.append(ctx)
             return
         if isinstance(value, Mapping):
+            local_contexts = list(contexts)
+            for ctx_key in _CONTEXT_KEYS:
+                if ctx_key not in value:
+                    continue
+                ctx_val = value.get(ctx_key)
+                if isinstance(ctx_val, str) and ctx_val.strip():
+                    local_contexts.append(ctx_val.strip()[:120])
+                elif isinstance(ctx_val, (list, tuple)):
+                    for sub in ctx_val[:8]:
+                        if isinstance(sub, str) and sub.strip():
+                            local_contexts.append(sub.strip()[:120])
+            ctx_tuple = tuple(local_contexts)
             for key in ("url", "src", "image", "link"):
                 if key in value:
                     if len(raw_candidates) >= max_raw_candidates:
                         if value.get(key) not in (None, "", [], (), {}):
                             truncated = True
                         break
-                    _visit(value.get(key), depth + 1)
+                    _visit(value.get(key), depth + 1, ctx_tuple)
             return
         if isinstance(value, (list, tuple)):
             for item in value:
@@ -327,7 +452,7 @@ def _extract_image_urls_with_evidence(
                     if item not in (None, "", [], (), {}):
                         truncated = True
                     continue
-                _visit(item, depth + 1)
+                _visit(item, depth + 1, contexts)
 
     for key in _KEY_ALIASES["images"]:
         if key not in data:
@@ -374,7 +499,7 @@ def _extract_image_urls_with_evidence(
             host = (parts.hostname or "").rstrip(".").lower()
         except ValueError:
             host = ""
-        sensitive = _image_url_has_sensitive_hint(url)
+        sensitive = _image_url_has_sensitive_hint(url, raw_contexts.get(url))
         if host == "l.guangdiu.com":
             host_ok, pairs, ambiguous = _guangdiu_dimension_scan(url)
             is_tutorial = host_ok and (500, 1500) in pairs
@@ -419,14 +544,28 @@ def _extract_image_urls_with_evidence(
                 classifications[url] = "official"
             continue
         # Generic public Webhook images are TG-only; they are never trusted as a
-        # WeCom direct/upload source and count as ambiguous role for the post.
+        # WeCom direct/upload source and do not veto an independent trusted candidate.
         if sensitive:
             sensitive_count += 1
         ambiguous_count += 1
         classifications[url] = "generic"
 
+    # Global blocking is reserved for explicit safety doubts/truncation and for a
+    # post with no upload-capable main but a tutorial/ambiguous mix.  A generic
+    # unrelated TG image is blocked per candidate and cannot poison a qualified main.
+    has_uploadable_main = any(
+        classifications.get(url) in {"official", "guangdiu_standard"}
+        for url in distinct_valid
+    )
     suspicious = bool(
-        truncated or conflict_count or sensitive_count or ambiguous_count
+        truncated
+        or conflict_count
+        or sensitive_count
+        or (
+            not has_uploadable_main
+            and tutorial_count > 0
+            and ambiguous_count > 0
+        )
     )
     policies: dict[str, str] = {}
     for url in distinct_valid:

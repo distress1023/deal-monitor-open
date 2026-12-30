@@ -1371,12 +1371,23 @@ class MediaFetcher:
                     host = (urlsplit(str(image.url or url)).hostname or "").rstrip(".").lower()
                 except ValueError:
                     host = ""
-                if (
-                    host == GUANGDIU_IMAGE_HOST
-                    and int(getattr(image, "height", 0) or 0)
-                    > int(getattr(image, "width", 0) or 0) * 2
-                ):
-                    continue
+                if host == GUANGDIU_IMAGE_HOST:
+                    try:
+                        width = int(getattr(image, "width", 0) or 0)
+                        height = int(getattr(image, "height", 0) or 0)
+                    except (TypeError, ValueError):
+                        width = height = 0
+                    ratio = (width / height) if height > 0 else 0.0
+                    if (
+                        width < 200
+                        or height < 200
+                        or ratio < 0.75
+                        or ratio > 2.4
+                    ):
+                        # URL square hints are not pixel proof; a mislabeled
+                        # Guangdiu candidate outside the usable ratio is skipped
+                        # and counts against the same two-candidate budget.
+                        continue
                 return image
         return None
 

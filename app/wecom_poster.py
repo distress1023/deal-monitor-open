@@ -35,7 +35,7 @@ except Exception:  # pragma: no cover - exercised only when dependency is absent
 POSTER_TEMPLATE_VERSION = "v2"
 # Internal cache-key revision: changes rendering semantics without changing the
 # public template name (`v2`) or queue format.
-POSTER_RENDER_REVISION = "v2-render-20261230-r1"
+POSTER_RENDER_REVISION = "v2-render-20261230-r2"
 POSTER_WIDTH = 1068
 POSTER_HEIGHT = 455
 POSTER_LEFT_BOX = (44, 32, 396, 396)
@@ -219,36 +219,55 @@ def _read_positive_number(value: Any) -> float | None:
     return number
 
 
+_UNIT_TOKEN_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?)?(?:"
+    r"kg|g|mg|ml|l|m|cm|mm|oz|lb|"
+    r"斤|两|克|千克|公斤|毫升|升|米|厘米|毫米|"
+    r"抽|卷|片|粒|颗|包|袋|盒|瓶|罐|听|桶|箱|件|支|只|条|张|个|枚|组|套|提|板|排|杯|碗|份|对|双|副|台|部|本|册|壶|坛|筒|把|串|盖|层"
+    r")$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_UNITS = frozenset({
+    "元", "块", "块元", "未知", "待定", "无", "暂无", "不详", "待确认", "待核对",
+    "默认", "其他", "其它", "单位", "unit", "none", "null", "na", "n/a",
+    "unknown", "tbd", "placeholder", "?", "-", "--", "—", "货币",
+})
+
+
+def _clean_unit_suffix(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    try:
+        suffix = unicodedata.normalize("NFKC", raw).strip()
+    except Exception:
+        suffix = raw.strip()
+    if suffix.startswith("元/"):
+        suffix = suffix[2:]
+    suffix = suffix.lstrip("/").strip()
+    suffix = _plain_snapshot_text(suffix, limit=10_000)
+    if not suffix:
+        return ""
+    low = suffix.casefold()
+    if low in _PLACEHOLDER_UNITS:
+        return ""
+    compact = re.sub(r"\s+", "", suffix)
+    if not compact or compact.casefold() in _PLACEHOLDER_UNITS:
+        return ""
+    # Only recognized measurement/count units (optionally prefixed by a quantity)
+    # count as trustworthy.  Arbitrary letter/CJK strings such as "未知" are rejected.
+    if not _UNIT_TOKEN_RE.fullmatch(compact):
+        return ""
+    return suffix
+
+
 def _unit_suffix(snapshot: Any) -> str:
     label = _get(snapshot, "standard_unit_label")
     if not isinstance(label, str) or not label:
         label = _get(snapshot, "partial_unit_suffix")
     if not isinstance(label, str):
         label = ""
-    label = label.strip()
-    if label.startswith("元/"):
-        label = label[2:]
-    label = label.lstrip("/")
-    cleaned = _plain_snapshot_text(label, limit=32)
-    return cleaned if _clean_unit_suffix(cleaned) else ""
-
-
-def _clean_unit_suffix(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    suffix = raw.strip()
-    if suffix.startswith("元/"):
-        suffix = suffix[2:]
-    suffix = suffix.lstrip("/")
-    suffix = _plain_snapshot_text(suffix, limit=10_000)
-    if not suffix:
-        return ""
-    # A bare currency amount is only meaningful with a trustworthy unit.  Require
-    # at least one letter/CJK unit token after sanitisation (e.g. 斤/kg/抽/ml),
-    # and reject a bare currency word left after stripping "元/".
-    if suffix == "元" or not any(ch.isalpha() for ch in suffix):
-        return ""
-    return suffix
+    cleaned = _clean_unit_suffix(label)
+    return cleaned[:32] if cleaned else ""
 
 
 def _read_unit_price_text(snapshot: Any) -> tuple[str, str]:
@@ -529,23 +548,52 @@ def build_wecom_poster_spec(
         return None
 
 
-_BARE_CURRENCY_RE = re.compile(r"^[¥￥]\s*\d+(?:\.\d+)?$")
+_BARE_CURRENCY_RE = re.compile(r"^[¥￥]?\s*\d+(?:\.\d+)?$")
 _CURRENCY_WITH_UNIT_RE = re.compile(r"^[¥￥]\s*\d+(?:\.\d+)?\s*[/／]\s*(.*)$")
+_CURRENCY_UNIT_SCAN_RE = re.compile(r"[¥￥]\s*\d+(?:\.\d+)?\s*[/／]\s*([^\s·,，;；]+)")
 
 
 def _price_big_display_safe(value: Any) -> bool:
-    """Reject ambiguous bare currency amounts that lost their semantic unit."""
+    """Reject ambiguous bare currency or unknown-unit amounts."""
     if not isinstance(value, str):
         return False
     text = value.strip()
     if not text:
         return False
+    if text == "规格待核对":
+        return True
     if _BARE_CURRENCY_RE.fullmatch(text):
         return False
-    match = _CURRENCY_WITH_UNIT_RE.fullmatch(text)
-    if match:
-        unit = match.group(1).strip()
-        if not unit or not any(ch.isalpha() for ch in unit):
+    for match in _CURRENCY_UNIT_SCAN_RE.finditer(text):
+        if not _clean_unit_suffix(match.group(1)):
+            return False
+    return True
+
+
+def _unit_price_display_safe(value: Any) -> str:
+    """Return validated unit-price text, or empty when unit/amount is untrusted."""
+    if not isinstance(value, str):
+        return ""
+    text = sanitize_poster_text(value)
+    if not text:
+        return ""
+    match = re.fullmatch(r"[¥￥]\s*\d+(?:\.\d+)?\s*[/／]\s*(.+)", text)
+    if not match:
+        return ""
+    unit = match.group(1).strip()
+    if not _clean_unit_suffix(unit):
+        return ""
+    return text
+
+
+def _reference_line_display_safe(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    text = value.strip()
+    if not text:
+        return True
+    for match in _CURRENCY_UNIT_SCAN_RE.finditer(text):
+        if not _clean_unit_suffix(match.group(1)):
             return False
     return True
 
@@ -824,6 +872,20 @@ def sanitize_poster_text(value: Any) -> str:
     _ALLOWED_SYMBOLS = frozenset("¥￥×<>+~≤≥=-")
     out: list[str] = []
     chars = list(text)
+
+    def _needs_digit_separator(idx: int) -> bool:
+        if not out or out[-1] == " " or not out[-1].isdigit():
+            return False
+        for c in chars[idx + 1:]:
+            if c.isspace():
+                continue
+            return c.isdigit()
+        return False
+
+    def _drop(part_idx: int) -> None:
+        if _needs_digit_separator(part_idx):
+            out.append(" ")
+
     for idx, ch in enumerate(chars):
         if ch in replacements:
             out.append(replacements[ch])
@@ -833,25 +895,19 @@ def sanitize_poster_text(value: Any) -> str:
             if part in "\r\n\t":
                 out.append(" ")
                 continue
-            if code < 32 or code == 127:
-                continue
             cat = unicodedata.category(part)
-            if part in _ALLOWED_SYMBOLS or cat[0] in {"L", "N", "P"}:
+            supported = part in _ALLOWED_SYMBOLS or cat[0] in {"L", "N", "P"}
+            if code < 32 or code == 127:
+                _drop(idx)
+                continue
+            if supported:
                 out.append(part)
             elif cat == "Zs":
                 out.append(" ")
             else:
                 # Drop emoji / unsupported symbols / format chars.  Never let a
                 # dropped symbol fuse neighbouring digits into a new number.
-                prev_char = out[-1] if out else ""
-                nxt_char = next(
-                    (c for c in chars[idx + 1:] if not c.isspace()), ""
-                )
-                if (
-                    prev_char.isdigit() and nxt_char.isdigit()
-                    and out and out[-1] != " "
-                ):
-                    out.append(" ")
+                _drop(idx)
                 continue
     sanitized = re.sub(r"\s+", " ", "".join(out)).strip()
     return sanitized
@@ -949,6 +1005,8 @@ def render_wecom_poster(
     if Image is None or ImageDraw is None:
         return None
     if spec_validated:
+        if not isinstance(spec, dict):
+            return None
         clean_spec = spec
     else:
         # Structural validation stays strict (exact keys/types/lengths), while
@@ -966,9 +1024,14 @@ def render_wecom_poster(
         clean_spec = validate_wecom_poster_spec(prepared)
         if clean_spec is None:
             return None
-    if not _price_big_display_safe(clean_spec.get("price_big")):
+    price_big = sanitize_poster_text(clean_spec.get("price_big"))
+    if not _price_big_display_safe(price_big):
         # Legacy specs that lost their unit/currency meaning are not re-rendered.
         return None
+    unit_price = _unit_price_display_safe(clean_spec.get("unit_price"))
+    ref_line = sanitize_poster_text(clean_spec.get("ref_line"))
+    if not _reference_line_display_safe(ref_line):
+        ref_line = ""
     source = decode_poster_source(image_bytes)
     if source is None:
         return None
@@ -977,12 +1040,9 @@ def render_wecom_poster(
         badge, accent = POSTER_KIND_META[tier_kind]
         text_badge = sanitize_poster_text(clean_spec["badge"]) or badge
         platform = sanitize_poster_text(clean_spec["platform"])
-        price_big = sanitize_poster_text(clean_spec["price_big"])
-        unit_price = sanitize_poster_text(clean_spec["unit_price"])
         spec_left = sanitize_poster_text(clean_spec["spec_left"])
         spec_right = sanitize_poster_text(clean_spec["spec_right"])
         brand_title = sanitize_poster_text(clean_spec["brand_title"])
-        ref_line = sanitize_poster_text(clean_spec["ref_line"])
         if not price_big:
             return None
 
