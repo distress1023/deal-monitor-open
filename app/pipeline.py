@@ -18,6 +18,8 @@ from app.benchmark import (
     AlertClassification,
     BenchmarkSnapshot,
     LocalStats,
+    COLD_START_MIN_DAYS,
+    quote_baseline,
     XianbaoPriceClient,
     append_price_history_quote,
     build_benchmark_snapshot,
@@ -166,6 +168,26 @@ class AnalysisOutcome:
     brand_cooldown_precheck: bool = False
     brand_cooldown_minutes: int = 0
     steps_reprice_candidate: bool = False
+
+
+def cold_public_blocked(outcome: AnalysisOutcome, *, db_path, now, baselines, custom_categories) -> bool:
+    """Gate only the final public copies, never the private candidate or its ledger."""
+    calc = outcome.calc
+    kind = getattr(outcome.notification, "kind", None)
+    if not kind or not calc or not calc.ok or calc.effective_unit_price is None:
+        return False
+    if kind != "price_drop" and "cold_history_low" not in (getattr(outcome.classification, "reasons", None) or ()):
+        return False
+    baseline = quote_baseline(calc, baselines, custom_categories)
+    if baseline is None or calc.effective_unit_price < baseline:
+        return False
+    bench = outcome.benchmark
+    if bench is not None:
+        return max(bench.local_days or 0, bench.cohort_days or 0) < COLD_START_MIN_DAYS
+    # Partial quotes may have a usable unit price but bypass normal classification.
+    if query_local_stats(db_path, calc=calc, now=now).days >= COLD_START_MIN_DAYS:
+        return False
+    return query_cohort_local_stats(db_path, calc=calc, now=now).days < COLD_START_MIN_DAYS
 
 
 def _strong_signal(deal: RawDeal) -> bool:

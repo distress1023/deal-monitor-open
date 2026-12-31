@@ -1612,7 +1612,6 @@ def check_brand_deal_cooldown(
     current_key = str(
         same_item_key or dedup_key or current_dedup_key or ""
     ).strip()
-    current_item_key = str(item_match_key or "").strip()
     current_ts = int(time.time() if now is None else now)
 
     def _run(cx: sqlite3.Connection) -> bool:
@@ -1622,62 +1621,8 @@ def check_brand_deal_cooldown(
             exclude_sql = " AND (q.event_id IS NULL OR q.event_id != ?)"
             exclude_params.append(int(exclude_event_id))
 
-        # 1) Already-proven same-item price drop protects against the brand layer.
-        same_window = max(12 * 3600, cooldown_minutes * 60)
-        same_cutoff = current_ts - same_window
-        if current_key or current_item_key:
-            same_sql = f"""
-                SELECT q.id AS queue_id, q.dedup_key, q.sent_at, q.created_at AS q_created_at,
-                       c.card_id, c.category, c.brand, c.standard_unit_label,
-                       c.effective_unit_price, c.order_total_known, c.tissue_size,
-                       c.item_match_key, COALESCE(q.sent_at, q.created_at) AS delivered_at
-                FROM notify_queue q
-                JOIN card_snapshots c ON c.card_id = q.card_id
-                WHERE q.parent_queue_id IS NULL
-                  AND q.chat_id = ?
-                  AND q.kind IN ('hot', 'normal', 'price_drop')
-                  AND q.status = 'sent'
-                  AND c.card_kind = 'deal'
-                  AND c.order_total_known = 1
-                  AND c.effective_unit_price > 0
-                  AND c.category = ?
-                  AND c.standard_unit_label = ?
-                  AND NOT (c.standard_unit_label = '元/卷')
-                  AND NOT EXISTS (
-                    SELECT 1 FROM deal_feedback f
-                    WHERE f.card_id = q.card_id AND f.feedback_type = 'wrong_calc'
-                  )
-                  AND COALESCE(q.sent_at, q.created_at) > ?
-                  {exclude_sql}
-                  AND (
-                    (? <> '' AND q.dedup_key = ?)
-                    OR (? <> '' AND c.item_match_key = ?)
-                  )
-                ORDER BY COALESCE(q.sent_at, q.created_at) DESC, q.id DESC
-            """
-            same_params = (
-                owner_id,
-                current_category,
-                current_unit,
-                same_cutoff,
-                *exclude_params,
-                current_key,
-                current_key,
-                current_item_key,
-                current_item_key,
-            )
-            for row in cx.execute(same_sql, same_params).fetchall():
-                prev = _cooldown_positive_price(row["effective_unit_price"])
-                if prev is None:
-                    continue
-                hist_tissue = _cooldown_tissue_size(row["tissue_size"])
-                if current_tissue and hist_tissue and current_tissue != hist_tissue:
-                    continue
-                if current_price <= prev * 0.95 + 1e-9:
-                    return True
-                break
-
-        # 2) Same-category/brand/unit near-price window across valid primary rows.
+        # A drop against one item's last high cannot override a lower brand quote.
+        # Keep live in-flight reservations in the same comparison for racing commits.
         brand_cutoff = current_ts - cooldown_minutes * 60
         brand_sql = f"""
             SELECT q.id AS queue_id, q.event_id, q.kind, q.status, q.dedup_key,
@@ -1723,7 +1668,8 @@ def check_brand_deal_cooldown(
             brand_cutoff,
             *exclude_params,
         )
-        for row in cx.execute(brand_sql, brand_params).fetchall():
+        lowest = None
+        for row in cx.execute(brand_sql, brand_params):
             if (
                 current_key
                 and str(row["status"] or "") == "pending"
@@ -1741,9 +1687,8 @@ def check_brand_deal_cooldown(
             prev = _cooldown_positive_price(row["effective_unit_price"])
             if prev is None:
                 continue
-            if prev * 0.95 + 1e-9 < current_price < prev * 1.05 - 1e-9:
-                return False
-        return True
+            lowest = prev if lowest is None else min(lowest, prev)
+        return lowest is None or current_price <= lowest * 0.95 + 1e-9
 
     if conn is not None:
         return _run(conn)

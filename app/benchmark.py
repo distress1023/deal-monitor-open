@@ -1156,6 +1156,23 @@ def has_explicit_history_low(history_low: Any) -> bool:
     return bool(_EXPLICIT_LOW_RE.search(str(history_low or "")))
 
 
+def quote_baseline(calc: CalcResult, cold_start_baselines, custom_map) -> float | None:
+    """Resolve the same unit and processing rules for scoring and public delivery."""
+    calc_flags = list(getattr(calc, "risk_flags", []) or [])
+    processed_quote = (
+        PROCESSED_MEAT_RISK_FLAG in calc_flags
+        or PROCESSED_MEAT_MARKER in str(getattr(calc, "product_key", "") or "")
+    )
+    return (
+        cold_start_baseline_for(
+            calc.category, calc.standard_unit_label, cold_start_baselines,
+            processed=processed_quote, custom_categories=custom_map,
+        )
+        if cold_start_baselines is not None
+        else None
+    )
+
+
 def classify_alert(
     *,
     calc: CalcResult,
@@ -1205,11 +1222,6 @@ def classify_alert(
         )
         == "head"
     )
-    calc_flags = list(getattr(calc, "risk_flags", []) or [])
-    processed_quote = (
-        PROCESSED_MEAT_RISK_FLAG in calc_flags
-        or PROCESSED_MEAT_MARKER in str(getattr(calc, "product_key", "") or "")
-    )
     days = int(benchmark.local_days or 0)
     prior_min = benchmark.local_min_unit
     median = benchmark.median_unit
@@ -1222,14 +1234,7 @@ def classify_alert(
             cohort_median = None
     if cohort_median is not None and (not math.isfinite(cohort_median) or cohort_median <= 0):
         cohort_median = None
-    baseline_unit = (
-        cold_start_baseline_for(
-            calc.category, calc.standard_unit_label, cold_start_baselines,
-            processed=processed_quote, custom_categories=custom_map,
-        )
-        if cold_start_baselines is not None
-        else None
-    )
+    baseline_unit = quote_baseline(calc, cold_start_baselines, custom_map)
     exact_ready = days >= COLD_START_MIN_DAYS
     layer3_allowed = (not exact_ready) and cohort_days < COLD_START_MIN_DAYS
     baseline_triggers = bool(

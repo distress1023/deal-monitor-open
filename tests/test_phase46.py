@@ -904,6 +904,8 @@ class WeComCoverValidTests(unittest.IsolatedAsyncioTestCase):
                 return self.current
 
         rules = load_rules(DEFAULT_RULES_EXAMPLE)
+        # Use qualifying synthetic quotes so these tests reach the public image path.
+        rules.cold_start_baselines[f"{CAT}|{UNIT}"] = 100.0
         snap_rules = _snapshot(rules)
         settings = _settings(tmp, db_path=db, enable_photo_cards=True)
         deepseek = FakeDeepSeek()
@@ -1057,6 +1059,8 @@ class WeComCoverValidTests(unittest.IsolatedAsyncioTestCase):
                 return self.current
 
         rules = load_rules(DEFAULT_RULES_EXAMPLE)
+        # Use qualifying synthetic quotes so these tests reach the public image path.
+        rules.cold_start_baselines[f"{CAT}|{UNIT}"] = 100.0
         snap_rules = _snapshot(rules)
         settings = _settings(tmp, db_path=db, enable_photo_cards=True)
         deepseek = FakeDeepSeek()
@@ -1224,6 +1228,8 @@ class WeComCoverValidTests(unittest.IsolatedAsyncioTestCase):
                 return self.current
 
         rules = load_rules(DEFAULT_RULES_EXAMPLE)
+        # Use qualifying synthetic quotes so these tests reach the public image path.
+        rules.cold_start_baselines[f"{CAT}|{UNIT}"] = 100.0
         snap_rules = _snapshot(rules)
         settings = _settings(tmp, db_path=db, enable_photo_cards=True)
         settings_off = _settings(tmp, db_path=db, enable_photo_cards=False)
@@ -1643,6 +1649,8 @@ class WeComCoverInvalidTests(unittest.IsolatedAsyncioTestCase):
                 return _analysis()
 
         rules = load_rules(DEFAULT_RULES_EXAMPLE)
+        # Use qualifying synthetic quotes so these tests reach the public image path.
+        rules.cold_start_baselines[f"{CAT}|{UNIT}"] = 100.0
         snap_rules = _snapshot(rules)
         settings = _settings(tmp, db_path=db, enable_photo_cards=True)
         app = SimpleNamespace(state=SimpleNamespace(
@@ -1782,7 +1790,7 @@ class BrandNearPriceTests(unittest.TestCase):
         self.assertTrue(check_brand_deal_cooldown(db, **_brand_kw(
             category="米-五常稻花香", effective_unit_price=11.67,
         )))
-        # Exact ±5% boundaries allow; just inside blocks.
+        # Only a drop of at least 5% passes.
         _insert_history(
             db, "h2", brand="十元牌", category=CAT, unit=UNIT, price=10.0,
             sent_at=T0 - 30, dedup_key="deal:ten", item_match_key="ten-item",
@@ -1790,7 +1798,7 @@ class BrandNearPriceTests(unittest.TestCase):
         self.assertTrue(check_brand_deal_cooldown(db, **_brand_kw(
             brand="十元牌", effective_unit_price=9.5,
         )))
-        self.assertTrue(check_brand_deal_cooldown(db, **_brand_kw(
+        self.assertFalse(check_brand_deal_cooldown(db, **_brand_kw(
             brand="十元牌", effective_unit_price=10.5,
         )))
         self.assertFalse(check_brand_deal_cooldown(db, **_brand_kw(
@@ -2025,8 +2033,8 @@ class BrandNearPriceTests(unittest.TestCase):
             db, "yi", price=9.2, sent_at=T0 - 100,
             dedup_key="deal:yi", item_match_key="item-yi", event_id=2,
         )
-        # 甲 drops to 9.50 vs own last 10 -> protected even though 乙 is closer.
-        self.assertTrue(check_brand_deal_cooldown(db, **_brand_kw(
+        # 甲 drops to 9.50 vs own last 10 but remains above 乙 at 9.2.
+        self.assertFalse(check_brand_deal_cooldown(db, **_brand_kw(
             effective_unit_price=9.5, same_item_key="deal:jia",
             item_match_key="item-jia",
         )))
@@ -2668,6 +2676,6 @@ class ConfigReloadTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(__import__("logging").NullHandler())
-        self.assertEqual(data["version"], "1.1.25")
+        self.assertEqual(data["version"], "1.1.26")
         self.assertEqual(data["rules_info"]["brand_deal_cooldown_minutes"], 120)
         self.assertIn("同品牌近价冷却=120分钟", data["rules_info"]["summary"])

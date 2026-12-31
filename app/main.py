@@ -106,7 +106,7 @@ from app.media_fetcher import (
 )
 from app.models import RawDeal, WebhookResponse
 from app.notifications import NotificationDispatcher, extract_taokouling
-from app.pipeline import evaluate_analysis, persist_analysis_side_effects
+from app.pipeline import cold_public_blocked, evaluate_analysis, persist_analysis_side_effects
 from app.deal_validation import (
     GLOBAL_EXCLUDED_REASON,
     PRICE_CONFLICT_REASONS,
@@ -1919,9 +1919,16 @@ async def _process_pending_event(
 
     # Optional pure read-only group/channel broadcasts: ONLY product cards (hot/normal/
     # price_drop/spec_warning), sanitized (no personal compare, row-1 URL buttons only).
+    public_blocked = notification is not None and cold_public_blocked(
+        outcome, db_path=db_path, now=finished_at, baselines=cold_start_baselines,
+        custom_categories=custom_categories,
+    )
+    if public_blocked:
+        reason += ";public_blocked=cold_baseline"
     broadcast_notifications: list[dict[str, Any]] = []
     if (
-        card_snapshot is not None
+        not public_blocked
+        and card_snapshot is not None
         and notification is not None
         and runtime.tg_broadcast_chat_ids
         and str(notification.get("kind") or "") in BROADCAST_PRODUCT_KINDS
@@ -1948,7 +1955,9 @@ async def _process_pending_event(
     wecom_notification: dict[str, Any] | None = None
     wecom_cancel_reason: str | None = None
     wecom_client = getattr(app.state, "wecom_client", None)
-    if notification is not None:
+    if public_blocked:
+        wecom_cancel_reason = "cold_baseline"
+    elif notification is not None:
         notification_kind = str(notification.get("kind") or "")
         if card_snapshot is not None and (
             notification_kind in WECOM_PRODUCT_KINDS or notification_kind == "spec"
@@ -2371,7 +2380,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.25 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.26 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2729,7 +2738,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.25: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.26: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

@@ -952,96 +952,100 @@ class Phase21WebhookTests(TempDirMixin, unittest.TestCase):
     def _post(self, client: TestClient, payload: dict):
         return client.post("/webhook/xianbao", json=payload, headers={"X-Webhook-Token": TOKEN})
 
-    async def test_deepseek_config_error_no_retry_and_retryable_policy(self) -> None:
-        attempts = {"n": 0}
-        quota = {"n": 0}
+    def test_deepseek_config_error_no_retry_and_retryable_policy(self) -> None:
+        async def _run() -> None:
+            attempts = {"n": 0}
+            quota = {"n": 0}
 
-        def handler_400(request: httpx.Request) -> httpx.Response:
-            attempts["n"] += 1
-            return httpx.Response(400, text="bad request")
+            def handler_400(request: httpx.Request) -> httpx.Response:
+                attempts["n"] += 1
+                return httpx.Response(400, text="bad request")
 
-        def quota_check():
-            quota["n"] += 1
-            return True, quota["n"], 100, False
+            def quota_check():
+                quota["n"] += 1
+                return True, quota["n"], 100, False
 
-        client = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_400))
-        try:
-            with self.assertRaises(LLMConfigError) as ctx:
-                await client.analyze(make_deal(), quota_check=quota_check)
-            self.assertEqual(ctx.exception.status_code, 400)
-            self.assertEqual(attempts["n"], 1)  # no retry
-            self.assertEqual(quota["n"], 1)  # only one quota unit
-        finally:
-            await client.aclose()
+            client = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_400))
+            try:
+                with self.assertRaises(LLMConfigError) as ctx:
+                    await client.analyze(make_deal(), quota_check=quota_check)
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertEqual(attempts["n"], 1)  # no retry
+                self.assertEqual(quota["n"], 1)  # only one quota unit
+            finally:
+                await client.aclose()
 
-        # 429 then success IS retried, quota charged per HTTP attempt
-        seq = {"n": 0}
+            # 429 then success IS retried, quota charged per HTTP attempt
+            seq = {"n": 0}
 
-        def handler_429_then_ok(request: httpx.Request) -> httpx.Response:
-            seq["n"] += 1
-            if seq["n"] == 1:
-                return httpx.Response(429, text="rate limited")
-            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(analysis_data(), ensure_ascii=False)}}]})
+            def handler_429_then_ok(request: httpx.Request) -> httpx.Response:
+                seq["n"] += 1
+                if seq["n"] == 1:
+                    return httpx.Response(429, text="rate limited")
+                return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(analysis_data(), ensure_ascii=False)}}]})
 
-        quota2 = {"n": 0}
+            quota2 = {"n": 0}
 
-        def quota_check2():
-            quota2["n"] += 1
-            return True, quota2["n"], 100, False
+            def quota_check2():
+                quota2["n"] += 1
+                return True, quota2["n"], 100, False
 
-        client2 = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_429_then_ok))
-        try:
-            res = await client2.analyze(make_deal(), quota_check=quota_check2)
-            self.assertTrue(res.is_target_deal)
-            self.assertEqual(seq["n"], 2)
-            self.assertEqual(quota2["n"], 2)
-        finally:
-            await client2.aclose()
+            client2 = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_429_then_ok))
+            try:
+                res = await client2.analyze(make_deal(), quota_check=quota_check2)
+                self.assertTrue(res.is_target_deal)
+                self.assertEqual(seq["n"], 2)
+                self.assertEqual(quota2["n"], 2)
+            finally:
+                await client2.aclose()
 
-        # 500 twice -> retried once then raises (no config error)
-        seq3 = {"n": 0}
+            # 500 twice -> retried once then raises (no config error)
+            seq3 = {"n": 0}
 
-        def handler_500(request: httpx.Request) -> httpx.Response:
-            seq3["n"] += 1
-            return httpx.Response(500, text="err")
+            def handler_500(request: httpx.Request) -> httpx.Response:
+                seq3["n"] += 1
+                return httpx.Response(500, text="err")
 
-        quota3 = {"n": 0}
+            quota3 = {"n": 0}
 
-        def quota_check3():
-            quota3["n"] += 1
-            return True, quota3["n"], 100, False
+            def quota_check3():
+                quota3["n"] += 1
+                return True, quota3["n"], 100, False
 
-        client3 = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_500))
-        try:
-            with self.assertRaises(LLMParseError) as ctx3:
-                await client3.analyze(make_deal(), quota_check=quota_check3)
-            self.assertNotIsInstance(ctx3.exception, LLMConfigError)
-            self.assertEqual(seq3["n"], 2)
-            self.assertEqual(quota3["n"], 2)
-        finally:
-            await client3.aclose()
+            client3 = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_500))
+            try:
+                with self.assertRaises(LLMParseError) as ctx3:
+                    await client3.analyze(make_deal(), quota_check=quota_check3)
+                self.assertNotIsInstance(ctx3.exception, LLMConfigError)
+                self.assertEqual(seq3["n"], 2)
+                self.assertEqual(quota3["n"], 2)
+            finally:
+                await client3.aclose()
 
-        # HTTP 200 with malformed JSON is not retried (only timeout/network/429/5xx retry)
-        seq4 = {"n": 0}
+            # HTTP 200 with malformed JSON is not retried (only timeout/network/429/5xx retry)
+            seq4 = {"n": 0}
 
-        def handler_bad_json(request: httpx.Request) -> httpx.Response:
-            seq4["n"] += 1
-            return httpx.Response(200, json={"choices": [{"message": {"content": "{not json"}}]})
+            def handler_bad_json(request: httpx.Request) -> httpx.Response:
+                seq4["n"] += 1
+                return httpx.Response(200, json={"choices": [{"message": {"content": "{not json"}}]})
 
-        quota4 = {"n": 0}
+            quota4 = {"n": 0}
 
-        def quota_check4():
-            quota4["n"] += 1
-            return True, quota4["n"], 100, False
+            def quota_check4():
+                quota4["n"] += 1
+                return True, quota4["n"], 100, False
 
-        client4 = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_bad_json))
-        try:
-            with self.assertRaises(LLMParseError):
-                await client4.analyze(make_deal(), quota_check=quota_check4)
-            self.assertEqual(seq4["n"], 1)
-            self.assertEqual(quota4["n"], 1)
-        finally:
-            await client4.aclose()
+            client4 = DeepSeekClient(api_key="k", retry_delay=0, transport=httpx.MockTransport(handler_bad_json))
+            try:
+                with self.assertRaises(LLMParseError):
+                    await client4.analyze(make_deal(), quota_check=quota_check4)
+                self.assertEqual(seq4["n"], 1)
+                self.assertEqual(quota4["n"], 1)
+            finally:
+                await client4.aclose()
+
+        asyncio.run(_run())
+
 
     def test_gate_scoping_complete_words_and_multiprice(self) -> None:
         rules = load_rules(RULES_EXAMPLE)
