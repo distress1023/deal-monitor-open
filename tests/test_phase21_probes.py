@@ -153,7 +153,7 @@ class Probe01Baseline(ProbeBase):
             hz = client.get("/healthz").json()
             self.assertEqual(hz["status"], "ok")
             self.assertEqual(hz["phase"], "phase3.2")
-            self.assertEqual(hz["version"], "1.1.24")
+            self.assertEqual(hz["version"], "1.1.25")
             self.assertIn("parse_ok_1h", hz)
 
 
@@ -362,28 +362,14 @@ class Probe10Crosstalk(ProbeBase):
 
 
 class Probe11SpecCooldown(ProbeBase):
-    def test_probe_11_spec_warning_cooldown(self):
+    def test_probe_11_spec_warning_disabled(self):
         db = self.db()
         unclear = self.analysis(price_scope="conditional_unclear", brand_tier="head")
         deal = self.deal(history_low="🏷️历史新低", summary="历史低价 史低")
         out = asyncio.run(evaluate_analysis(db_path=db, deal=deal, analysis=unclear, now=T0, dry_run=False, chat_id=42))
         self.assertEqual(out.decision, DECISION_DROPPED_UNPRICEABLE)
-        self.assertIsNotNone(out.notification)
-        key = out.notification.dedup_key
-        payload = {"chat_id": 42, "html_text": out.notification.html_text, "reply_markup_json": None,
-                   "kind": "spec_warning", "dedup_key": key, "unit_price": None}
-        res = commit_event_outcome(db, event_id=1, decision=out.decision, reason=out.reason, now=T0, notification=payload)
-        nid = res["notification_id"]
-
-        class Sender:
-            async def send_message(self, text, **kwargs):
-                return True
-
-        dispatcher = NotificationDispatcher(db, Sender())
-        self.assertIn(f"sent:{nid}", asyncio.run(dispatcher.process_due(now=T0 + 5)))
-        out2 = asyncio.run(evaluate_analysis(db_path=db, deal=deal, analysis=unclear, now=T0 + 1500, dry_run=False, chat_id=42))
-        self.assertIsNone(out2.notification)  # 25 minutes later: no duplicate spec warning
-        self.assertIn("spec_warning_cooldown", out2.reason)
+        self.assertIsNone(out.notification)
+        self.assertIn("price_meaning_conditional", out.reason)
         # fallback key: source + article id / title fingerprint when brand/model unclear
         bad = self.analysis(price_scope="conditional_unclear", brand="")
         c_bad = compute_price(bad, title="无名 500g", summary="")

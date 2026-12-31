@@ -1626,7 +1626,7 @@ async def _process_pending_event(
         outcome.notification = None
 
     # On-demand public SMZDM fetch + compliant 线报酷 native Webhook images fallback
-    # ONLY for confirmed live pushes (existing policy). Network work stays outside DB txns.
+    # Also retain original-post steps for a possible reprice of a silent candidate.
     media = None
     webhook_image = None
     final_product_image = None
@@ -1636,8 +1636,10 @@ async def _process_pending_event(
     if (
         runtime.enable_photo_cards
         and not runtime.dry_run
-        and outcome.notification is not None
-        and outcome.notification.snapshot_data
+        and (
+            (outcome.notification is not None and outcome.notification.snapshot_data)
+            or getattr(outcome, "steps_reprice_candidate", False)
+        )
         and media_fetcher is not None
         and not bool(getattr(outcome, "brand_cooldown_suppressed", False))
     ):
@@ -1673,7 +1675,8 @@ async def _process_pending_event(
         deal_images = [str(x) for x in (getattr(deal, "images", None) or []) if str(x or "").strip()]
         remaining = _remaining_media_budget()
         if (
-            not has_media_image
+            outcome.notification is not None
+            and not has_media_image
             and deal_images
             and remaining > 0
             and callable(getattr(media_fetcher, "fetch_webhook_image", None))
@@ -2368,7 +2371,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.24 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.25 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2726,7 +2729,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.24: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.25: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

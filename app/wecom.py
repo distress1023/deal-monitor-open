@@ -1454,6 +1454,9 @@ def build_wecom_product_notification(
     if bool(getattr(settings, "dry_run", True)):
         return None
     normalized_kind = _normalize_product_kind(snapshot, kind)
+    # Below-floor alerts use the same legacy wire kind as spec warnings.
+    if normalized_kind == "spec_warning" and not _is_below_lower_bound(snapshot):
+        return None
     if normalized_kind not in WECOM_PRODUCT_KINDS:
         return None
     access = str(image_access or "").strip().lower() if image_access is not None else None

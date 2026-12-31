@@ -75,7 +75,6 @@ from app.price_memory import (
 from app.notifications import (
     build_deal_card,
     build_partial_price_card,
-    build_spec_warning_card,
     is_region_excluded,
 )
 from app.prefilter import (
@@ -166,6 +165,7 @@ class AnalysisOutcome:
     brand_cooldown_suppressed: bool = False
     brand_cooldown_precheck: bool = False
     brand_cooldown_minutes: int = 0
+    steps_reprice_candidate: bool = False
 
 
 def _strong_signal(deal: RawDeal) -> bool:
@@ -910,46 +910,22 @@ async def evaluate_analysis(
                 notification=blb_notification,
                 **meta,
             )
-        # Low-noise "⚠️ 规格不全" hint: ONLY head brand + strong signal, never claims new low,
-        # never enters ledger, and now goes through the same delivery-cooldown mechanism.
-        if (
+        # Keep the existing original-post reprice opportunity without making a
+        # warning payload, snapshot, cooldown reservation or broadcast child.
+        reprice_candidate = bool(
             calc.invalid_reason in SPEC_WARNING_REASONS
             and str(analysis.brand_tier or "").lower() == "head"
             and _strong_signal(deal)
             and not region_blocked
-        ):
-            if not dry_run and chat_id is not None and calc.brand and calc.series_or_product:
-                warn_key = spec_warning_key(calc, deal)
-                if check_deal_cooldown(db_path, warn_key, 0.0, now):
-                    html_text, markup_json = build_spec_warning_card(
-                        analysis=analysis, deal=deal, detail=calc.detail,
-                        region_province=region_province, region_city=region_city,
-                        region_hard_filter=region_hard_filter,
-                    )
-                    warn_snapshot = build_card_snapshot_data(
-                        card_id="", event_id=None, chat_id=int(chat_id), deal=deal,
-                        analysis=analysis, calc=calc, tier="spec", card_kind="spec_warning",
-                        price_history_id=None, personal_compare=None, now=now,
-                        region_province=region_province, region_city=region_city,
-                        region_hard_filter=region_hard_filter,
-                    )
-                    notification = NotificationPayload(
-                        chat_id=int(chat_id),
-                        html_text=html_text,
-                        reply_markup_json=markup_json,
-                        kind="spec_warning",
-                        dedup_key=warn_key,
-                        unit_price=None,
-                        snapshot_data=warn_snapshot,
-                    )
-                    reason += ";low_noise_warning_queued"
-                else:
-                    reason += ";spec_warning_cooldown"
+            and not dry_run and chat_id is not None
+            and calc.brand and calc.series_or_product
+            and check_deal_cooldown(db_path, spec_warning_key(calc, deal), 0.0, now)
+        )
         return AnalysisOutcome(
             decision=DECISION_DROPPED_UNPRICEABLE,
             reason=reason,
             calc=calc,
-            notification=notification,
+            steps_reprice_candidate=reprice_candidate,
             **meta,
         )
 

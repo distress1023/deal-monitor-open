@@ -1273,7 +1273,7 @@ class PipelineBehaviorTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(rows[1]["effective_unit_price"], 4.096)
         self.assertAlmostEqual(rows[2]["effective_unit_price"], 3.866)
 
-    async def test_non_import_dropped_and_spec_warning_low_noise(self) -> None:
+    async def test_non_import_dropped_and_spec_warning_disabled(self) -> None:
         db = str(self.make_tempdir() / "ni.db")
         init_db(db)
         t0 = 1_800_000_000
@@ -1290,7 +1290,7 @@ class PipelineBehaviorTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
         with connect(db) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_history").fetchone()[0], 0)
 
-        # conditional_unclear + head brand + 历史新低 -> no ledger, low-noise spec warning in live mode
+        # conditional_unclear + head brand + 历史新低 -> no ledger or warning, even in live mode
         unclear = make_analysis(price_meaning="conditional_unclear", brand_tier="head")
         strong_deal = make_deal({"history_low": "🏷️历史新低"})
         out2 = await evaluate_analysis(
@@ -1298,11 +1298,7 @@ class PipelineBehaviorTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(out2.decision, DECISION_DROPPED_UNPRICEABLE)
         self.assertIn("price_meaning_conditional", out2.reason)
-        self.assertIsNotNone(out2.notification)
-        self.assertEqual(out2.notification.kind, "spec_warning")
-        self.assertIn("规格不全｜柴火大院 五常大米", out2.notification.html_text)
-        self.assertIn("不宣称新低", out2.notification.html_text)
-        self.assertNotIn("历史新低", out2.notification.html_text)
+        self.assertIsNone(out2.notification)
         with connect(db) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_history").fetchone()[0], 0)
 

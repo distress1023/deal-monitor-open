@@ -448,8 +448,8 @@ class SmzdmStepsRepriceTests(unittest.IsolatedAsyncioTestCase):
         with closing(connect(db)) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM price_history").fetchone()[0], 0)
             nq = conn.execute("SELECT * FROM notify_queue").fetchall()
-        self.assertEqual(len(nq), 1)
-        self.assertEqual(nq[0]["kind"], "spec_warning")
+        self.assertEqual(len(nq), 0)
+        self.assertIn("missing_spec", ev["reason"])
 
 
 if __name__ == "__main__":

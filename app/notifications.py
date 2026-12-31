@@ -1046,11 +1046,15 @@ class NotificationDispatcher:
         rules: Any,
         timeout: float = 5.0,
     ) -> str | None:
-        """Pre-send latest-rules global exclusion check; None when identity/rules unavailable."""
+        """Pre-send exclusions, including legacy rows created before v1.1.25."""
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind in {"spec_warning", "broadcast:spec_warning", "wecom:spec_warning"}:
+            # BLB uses the same kind. Check the persisted card before cancelling.
+            if not self._is_blb_card_id(item.get("card_id"), timeout=timeout):
+                return "wecom_spec_warning_disabled" if kind.startswith("wecom:") else "spec_warning_disabled"
         rules_obj = self._unwrap_rules(rules)
         if rules_obj is None:
             return None
-        kind = str(item.get("kind") or "").strip().lower()
         if kind and any(
             marker in kind
             for marker in ("monthly", "heartbeat", "report", "admin", "ops", "maintenance")

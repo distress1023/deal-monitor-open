@@ -1341,36 +1341,24 @@ class Phase21WebhookTests(TempDirMixin, unittest.TestCase):
             hz = client.get("/healthz").json()
             self.assertGreaterEqual(hz["budget_skips_today"], 1)
 
-    async def test_spec_warning_flow_cooldown_and_no_touch_for_non_import(self) -> None:
+    def test_spec_warning_disabled_and_no_touch_for_non_import(self) -> None:
         db = str(self.make_tempdir() / "specflow.db")
         init_db(db)
         t0 = 1_800_000_000
         unclear = make_analysis(price_scope="conditional_unclear", brand_tier="head", category="米-五常稻花香", brand="柴火大院", series_or_product="五常大米", unit_spec_value=5, unit_spec_unit="kg")
         deal = make_deal(title="柴火大院 五常大米 5kg", summary="历史低价 史低", history_low="🏷️历史新低")
-        out = await evaluate_analysis(db_path=db, deal=deal, analysis=unclear, now=t0, dry_run=False, chat_id=42)
+        out = asyncio.run(evaluate_analysis(db_path=db, deal=deal, analysis=unclear, now=t0, dry_run=False, chat_id=42))
         self.assertEqual(out.decision, DECISION_DROPPED_UNPRICEABLE)
-        self.assertIsNotNone(out.notification)
-        self.assertEqual(out.notification.kind, "spec_warning")
-        key = out.notification.dedup_key
-        self.assertTrue(key.startswith("spec:"))
-        payload = {
-            "chat_id": 42, "html_text": out.notification.html_text,
-            "reply_markup_json": out.notification.reply_markup_json,
-            "kind": "spec_warning", "dedup_key": key, "unit_price": None,
-        }
+        self.assertIsNone(out.notification)
         res = commit_event_outcome(db, event_id=1, decision=out.decision, reason=out.reason, now=t0,
-                                   notification=payload, llm_json=out.llm_json)
-        self.assertEqual(res["queue_status"], "enqueued")
-        # 25 minutes later: pipeline sees pending placeholder? pipeline check only alert_dedup;
-        # simulate a confirmed delivery first, then re-run pipeline 25 min later.
-        nid = res["notification_id"]
-        sender = self._Sender(True)
-        d = NotificationDispatcher(db, sender)
-        actions = await d.process_due(now=t0 + 5)
-        self.assertIn(f"sent:{nid}", actions)
-        out2 = await evaluate_analysis(db_path=db, deal=deal, analysis=unclear, now=t0 + 1500, dry_run=False, chat_id=42)
+                                   notification=None, llm_json=out.llm_json)
+        self.assertIsNone(res.get("notification_id"))
+        with connect(db) as conn:
+            for table in ("notify_queue", "alert_pending", "card_snapshots"):
+                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+        out2 = asyncio.run(evaluate_analysis(db_path=db, deal=deal, analysis=unclear, now=t0 + 1500, dry_run=False, chat_id=42))
         self.assertIsNone(out2.notification)
-        self.assertIn("spec_warning_cooldown", out2.reason)
+        self.assertEqual(out2.reason, out.reason)
         # Non-import toothpaste with missing price and strong history signal must NOT produce spec warning
         non_import = make_analysis(
             category="进口-牙膏", brand="狮王", series_or_product="牙膏", brand_tier="head",
@@ -1378,7 +1366,7 @@ class Phase21WebhookTests(TempDirMixin, unittest.TestCase):
             import_origin_evidence="日本技术", final_cash_price=None,
         )
         d2 = make_deal(title="狮王 牙膏 120g", summary="历史低价", history_low="🏷️历史新低")
-        out3 = await evaluate_analysis(db_path=db, deal=d2, analysis=non_import, now=t0, dry_run=False, chat_id=42)
+        out3 = asyncio.run(evaluate_analysis(db_path=db, deal=d2, analysis=non_import, now=t0, dry_run=False, chat_id=42))
         self.assertEqual(out3.decision, DECISION_DROPPED_NON_IMPORT)
         self.assertIsNone(out3.notification)
 
