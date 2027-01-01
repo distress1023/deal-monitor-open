@@ -19,6 +19,7 @@ from typing import Any
 
 from app.calculator import (
     CONTROLLED_CATEGORIES,
+    PAPER_ZHANG_REJECT_REASONS,
     PROCESSED_MEAT_RISK_FLAG,
     _dec,
     _normalize_price_scope,
@@ -28,6 +29,7 @@ from app.calculator import (
     normalize_unit_for_category,
     pricing_uncertainties,
     validate_import_evidence,
+    validate_paper_zhang_chou,
 )
 from app.categories import custom_category_config, valid_custom_categories
 from app.db import connect
@@ -175,6 +177,26 @@ def build_price_memory_observation(
         rules=rules,
     ):
         return None
+    title_text = str(getattr(deal, "title", "") or "")
+    summary_text = str(getattr(deal, "summary", "") or "")
+    if calc is None:
+        # Direct calc=None callers must still use the same paper 张/抽 validation
+        # before any raw model fields can be read into memory.
+        computed = compute_price(
+            analysis,
+            title=title_text,
+            summary=summary_text,
+            custom_categories=custom_categories,
+        )
+        if (
+            computed.invalid_reason in PAPER_ZHANG_REJECT_REASONS
+            or validate_paper_zhang_chou(
+                category=category, title=title_text, summary=summary_text, analysis=analysis
+            )[0]
+        ):
+            return None
+    elif str(getattr(calc, "invalid_reason", "") or "") in PAPER_ZHANG_REJECT_REASONS:
+        return None
     if validate_price_fields(
         analysis,
         title=str(getattr(deal, "title", "") or ""),
@@ -201,7 +223,14 @@ def build_price_memory_observation(
             custom_categories=custom_categories,
         )
     invalid_reason = str(getattr(calc, "invalid_reason", "") or "") if calc is not None else ""
-    if invalid_reason in {"non_import", "out_of_range", "quantity_conflict", *PRICE_CONFLICT_REASONS}:
+    if invalid_reason in {
+        "non_import", "out_of_range", "quantity_conflict",
+        *PRICE_CONFLICT_REASONS, *PAPER_ZHANG_REJECT_REASONS,
+    }:
+        return None
+    if calc is not None and validate_paper_zhang_chou(
+        category=category, title=title_text, summary=summary_text, analysis=analysis
+    )[0]:
         return None
     if invalid_reason == "missing_spec" and str(getattr(calc, "detail", "") or "").startswith(
         "roll_paper_"

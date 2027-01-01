@@ -32,9 +32,10 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-5"
+CALC_VERSION = "p2.1-calc-6"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
+PAPER_ZHANG_REJECT_REASONS = frozenset({"zhang_needs_verify", "zhang_vs_chou_conflict"})
 
 _GROUP_BY_PREFIX: tuple[tuple[str, str], ...] = (
     ("面点-", "面点"),
@@ -572,6 +573,308 @@ def is_tissue_size_sensitive(category: Any, standard_unit_label: Any) -> bool:
         and _category_group(cat) == "抽纸"
         and label == "元/100抽"
     )
+
+
+_PAPER_ZHANG_TOKEN_RE = re.compile(r"(?<![\d.])(\d+)\s*张")
+_PAPER_DRAW_TOKEN_RE = re.compile(r"(?<![\d.])(\d+)\s*抽")
+_PAPER_LAYER_TOKEN_RE = re.compile(r"(?<![\d.])(\d+)\s*层")
+_PAPER_PACK_COUNT_RE = re.compile(
+    r"(?<![\d.])(?:[xX]\s*)?(\d+)\s*(包|盒|提|箱)(?!\s*(?:邮|运费))"
+)
+_PAPER_MULTIPLIER_AFTER_RE = re.compile(r"^\s*[xX]\s*(\d+)\s*(包|盒|提|箱)")
+_PAPER_ZHANG_AFTER_DRAW_RE = re.compile(r"^\s*(\d+)\s*张")
+_PAPER_COUPON_SUFFIX_RE = re.compile(r"^\s*(?:券|卡|红包|抵扣|代金)")
+_PAPER_DRAW_BAD_SUFFIX_RE = re.compile(r"^\s*(?:奖|取|查|检|样|签|烟|屉|纸)")
+_PAPER_GIFT_PREFIX_RE = re.compile(
+    r"(?:^|[，,。;；:：!！?？\s])(?:领|送|赠送|赠|赠品|附赠|加赠|礼品|免费送|下单送|买送)\s*[:：]?\s*$"
+)
+_PAPER_TOTAL_PREFIX_RE = re.compile(
+    r"(?:整箱|整提|整袋|整包|合计|总计|一共|总共|总抽数|总数量|共)\s*[:：]?\s*$"
+)
+_PAPER_PER_UNIT_PREFIX_RE = re.compile(r"每(?:小)?(包|盒|提)\s*(?:约|共)?\s*$")
+_PAPER_SUFFIX_UNIT_RE = re.compile(r"^\s*(?:/\s*|每\s*)(包|盒|提|箱|件)")
+_PAPER_TOTAL_SUFFIX_RE = re.compile(r"^\s*(?:/\s*箱|每箱|一箱|整箱)")
+
+_PAPER_ZHANG_SUFFIX_IGNORE_RE = re.compile(r"^\s*(?:装|包装|左右)")
+
+
+def _paper_norm_field(value: Any) -> str:
+    """Normalize one original field independently (never concatenate across fields)."""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    for ch in ("×", "✕", "✖", "╳", "＊", "*"):
+        text = text.replace(ch, "x")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _paper_token_ignored(field: str, start: int, end: int, unit: str) -> bool:
+    prefix = field[:start]
+    suffix = field[end:]
+    before_trim = prefix.rstrip()
+    after_trim = suffix.lstrip()
+    if unit == "张":
+        if _PAPER_COUPON_SUFFIX_RE.match(suffix) or _PAPER_ZHANG_SUFFIX_IGNORE_RE.match(suffix):
+            return True
+        if before_trim.endswith(("券", "卡")):
+            return True
+        if _PAPER_GIFT_PREFIX_RE.search(prefix[-24:]):
+            return True
+        return False
+    # Draw unit.
+    if _PAPER_DRAW_BAD_SUFFIX_RE.match(suffix):
+        return True
+    if _PAPER_GIFT_PREFIX_RE.search(prefix[-24:]):
+        return True
+    # Unit-price references such as 0.3112元/100抽 or 每100抽均价, not package spec.
+    if before_trim.endswith(("/", "／", "÷", "每")):
+        return True
+    return False
+
+
+def _paper_draw_entry(field: str, start: int, end: int, value: int) -> dict[str, Any]:
+    prefix = field[:start]
+    suffix = field[end:]
+    before_trim = prefix.rstrip()
+    after_trim = suffix.lstrip()
+    # Total markers win over per-unit contexts.
+    if (
+        _PAPER_TOTAL_PREFIX_RE.search(prefix[-20:])
+        or _PAPER_TOTAL_SUFFIX_RE.match(suffix)
+    ):
+        return {"value": value, "kind": "total", "container": ""}
+    m_prefix = _PAPER_PER_UNIT_PREFIX_RE.search(prefix[-12:])
+    if m_prefix:
+        return {"value": value, "kind": "unit", "container": m_prefix.group(1)}
+    m_suffix = _PAPER_SUFFIX_UNIT_RE.match(suffix)
+    if m_suffix:
+        unit = m_suffix.group(1)
+        if unit == "箱":
+            return {"value": value, "kind": "total", "container": "箱"}
+        if unit == "件":
+            return {"value": value, "kind": "total", "container": "件"}
+        return {"value": value, "kind": "unit", "container": unit}
+    m_mult = _PAPER_MULTIPLIER_AFTER_RE.match(suffix)
+    if m_mult:
+        return {"value": value, "kind": "unit", "container": ""}
+    if _PAPER_ZHANG_AFTER_DRAW_RE.match(suffix):
+        return {"value": value, "kind": "unit", "container": ""}
+    # Standalone N抽 in a paper title/summary is treated as per-package draw count.
+    return {"value": value, "kind": "unit", "container": ""}
+
+
+def _paper_field_facts(field: str) -> dict[str, Any]:
+    text = _paper_norm_field(field)
+    zhang: list[int] = []
+    draws: list[dict[str, Any]] = []
+    layers: list[int] = []
+    packs: list[tuple[int, str]] = []
+    for m in _PAPER_ZHANG_TOKEN_RE.finditer(text):
+        if _paper_token_ignored(text, m.start(), m.end(), "张"):
+            continue
+        try:
+            value = int(m.group(1))
+        except ValueError:
+            continue
+        if value > 0:
+            zhang.append(value)
+    for m in _PAPER_DRAW_TOKEN_RE.finditer(text):
+        if _paper_token_ignored(text, m.start(), m.end(), "抽"):
+            continue
+        try:
+            value = int(m.group(1))
+        except ValueError:
+            continue
+        if value > 0:
+            draws.append(_paper_draw_entry(text, m.start(), m.end(), value))
+    for m in _PAPER_LAYER_TOKEN_RE.finditer(text):
+        try:
+            value = int(m.group(1))
+        except ValueError:
+            continue
+        if value > 0:
+            # Ignore "100层" style impossible layers only when no digits? Keep any
+            # explicit reasonable layer count; model/text conflicts are rejected later.
+            if value <= 100:
+                layers.append(value)
+    for m in _PAPER_PACK_COUNT_RE.finditer(text):
+        # Do not treat a coupon/gift pack quantity as main product package count.
+        if _PAPER_GIFT_PREFIX_RE.search(text[max(0, m.start() - 24):m.start()]):
+            continue
+        try:
+            value = int(m.group(1))
+        except ValueError:
+            continue
+        if value > 0:
+            packs.append((value, m.group(2)))
+    return {"text": text, "zhang": zhang, "draws": draws, "layers": layers, "packs": packs}
+
+
+def _paper_model_layers(analysis: Any) -> int | None:
+    raw = _get(analysis, "tissue_layers")
+    dec = _dec(raw)
+    if dec is None or dec <= 0 or dec != dec.to_integral_value():
+        return None
+    try:
+        value = int(dec)
+    except (OverflowError, ValueError):
+        return None
+    return value if value <= 100 else None
+
+
+def _paper_model_pack_consistency(
+    *,
+    pack_entries: list[tuple[int, str]],
+    k_container: str,
+    model_packs: int | None,
+    model_buy: int | None,
+) -> tuple[bool, str]:
+    if not pack_entries:
+        return True, ""
+    values = {n for n, _ in pack_entries}
+    if len(values) != 1:
+        return False, "pack_count_conflict"
+    units = {u for _, u in pack_entries}
+    if len(units) != 1:
+        return False, "pack_unit_conflict"
+    m = next(iter(values))
+    u = next(iter(units))
+    if k_container and parent_container_mismatch(k_container, u):
+        return False, "pack_unit_conflict"
+    if model_packs is None or model_packs <= 0:
+        return False, "model_pack_missing"
+    if model_packs == m:
+        return True, ""
+    if model_buy is not None and model_buy > 0 and model_packs * model_buy == m:
+        return True, ""
+    return False, "pack_count_mismatch"
+
+
+def parent_container_mismatch(k_container: str, pack_unit: str) -> bool:
+    if not k_container or not pack_unit:
+        return False
+    if k_container == pack_unit:
+        return False
+    # 包/盒 are both minimal-pack containers; 提 is a bundle container and cannot
+    # be multiplied by an independent 包/盒 count without double-counting.
+    if k_container in {"包", "盒"} and pack_unit in {"包", "盒"}:
+        return False
+    return True
+
+
+def validate_paper_zhang_chou(
+    *,
+    category: Any,
+    title: Any,
+    summary: Any,
+    analysis: Any,
+) -> tuple[str, str]:
+    """Conservative shared validator for built-in tissue-paper 张/抽 specs.
+
+    Returns ("", "") when there is no explicit main-product 张 count or when the
+    evidence is consistent; otherwise returns a dedicated rejection reason/detail.
+    """
+    cat = str(category or "").strip()
+    if cat not in CONTROLLED_CATEGORIES or _category_group(cat) != "抽纸":
+        return "", ""
+    title_facts = _paper_field_facts(str(title or ""))
+    summary_facts = _paper_field_facts(str(summary or ""))
+    zhang_all: list[int] = title_facts["zhang"] + summary_facts["zhang"]
+    if not zhang_all:
+        return "", ""
+    zhang_values = sorted(set(zhang_all))
+    if len(zhang_values) != 1:
+        return "zhang_needs_verify", f"zhang_values={zhang_values[:4]}"
+    n_zhang = zhang_values[0]
+
+    draw_entries: list[dict[str, Any]] = title_facts["draws"] + summary_facts["draws"]
+    unit_draws = [e for e in draw_entries if e["kind"] == "unit"]
+    total_draws = [e for e in draw_entries if e["kind"] == "total"]
+    unit_values = sorted({int(e["value"]) for e in unit_draws})
+    total_values = sorted({int(e["value"]) for e in total_draws})
+    pack_entries: list[tuple[int, str]] = title_facts["packs"] + summary_facts["packs"]
+    layer_all: list[int] = title_facts["layers"] + summary_facts["layers"]
+    layer_values = sorted(set(layer_all))
+
+    model_value = _dec(_get(analysis, "unit_spec_value"))
+    model_unit = _unit_key(_get(analysis, "unit_spec_unit"))
+    model_packs = _positive_int(_get(analysis, "packs_per_item"))
+    model_buy = _positive_int(_get(analysis, "buy_quantity")) if _get(analysis, "buy_quantity") not in (None, "") else None
+    model_layers = _paper_model_layers(analysis)
+
+    # No reliable per-package draw count: never derive K from N/layers or model guess.
+    if not unit_values:
+        detail = f"zhang={n_zhang},draw=none"
+        if total_values:
+            detail += f",total_only={total_values[:3]}"
+        return "zhang_needs_verify", detail
+    if len(unit_values) != 1 or total_values and len(total_values) > 1:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw_values={unit_values[:4]},total_values={total_values[:4]}"
+    k_draws = unit_values[0]
+    if k_draws <= 0:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws}"
+
+    # Explicit model-conflict signal: model wrote N 张 as N 抽 while N != K.
+    if (
+        model_unit == "抽"
+        and model_value is not None
+        and model_value == Decimal(n_zhang)
+        and n_zhang != k_draws
+    ):
+        return "zhang_vs_chou_conflict", f"zhang={n_zhang},draw={k_draws},model={int(model_value)}抽"
+
+    # Model must actually fill the clear K draw count with unit 抽.
+    if model_unit != "抽" or model_value is None:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},model=missing_or_not_draw"
+    if model_value != Decimal(k_draws):
+        return "zhang_vs_chou_conflict", f"zhang={n_zhang},draw={k_draws},model={model_value}抽"
+
+    # Package quantity must match the explicit ×N包/盒 text (per item or total order).
+    unit_containers = sorted({e.get("container") or "" for e in unit_draws})
+    k_container = next((c for c in unit_containers if c), "")
+    pack_ok, pack_detail = _paper_model_pack_consistency(
+        pack_entries=pack_entries,
+        k_container=k_container,
+        model_packs=model_packs,
+        model_buy=model_buy,
+    )
+    if not pack_ok:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},{pack_detail}"
+
+    # Layer / arithmetic consistency (only reject; never derive K from layers).
+    if len(layer_values) > 1:
+        return "zhang_needs_verify", f"zhang={n_zhang},layers_conflict={layer_values[:4]}"
+    text_layers = layer_values[0] if layer_values else None
+    if text_layers is not None and model_layers is not None and text_layers != model_layers:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},text_layers={text_layers},model_layers={model_layers}"
+    if n_zhang % k_draws != 0:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},divisibility=invalid"
+    implied_layers = n_zhang // k_draws
+    effective_layers = text_layers if text_layers is not None else model_layers
+    if effective_layers is not None and effective_layers != implied_layers:
+        return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},layers={effective_layers},implied={implied_layers}"
+
+    # Equivalent total draws are accepted only when arithmetic and pack count verify.
+    if total_values:
+        total = total_values[0]
+        if len(total_values) > 1:
+            return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},total_conflict={total_values[:3]}"
+        explicit_counts = {n for n, _ in pack_entries}
+        if explicit_counts:
+            if len(explicit_counts) != 1:
+                return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},pack_count_conflict"
+            expected_packs = next(iter(explicit_counts))
+            if total != k_draws * expected_packs:
+                return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},total={total},packs={expected_packs}"
+        else:
+            if model_packs is None or total % k_draws != 0:
+                return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},total={total},packs=missing"
+            inferred = total // k_draws
+            allowed = {model_packs}
+            if model_buy is not None:
+                allowed.add(model_packs * model_buy)
+            if inferred not in allowed:
+                return "zhang_needs_verify", f"zhang={n_zhang},draw={k_draws},total={total},packs_mismatch"
+    return "", ""
 
 
 def _unit_key(raw: Any) -> str | None:
@@ -1116,6 +1419,24 @@ def compute_price(
         if not ok_import:
             return CalcResult(False, "non_import", detail=why, category=category, group=group)
         import_verified = True
+
+    paper_reason, paper_detail = validate_paper_zhang_chou(
+        category=category, title=title, summary=summary, analysis=analysis
+    )
+    if paper_reason:
+        brand_e = str(_get(analysis, "brand", "") or "").strip()
+        series_e = str(_get(analysis, "series_or_product", "") or "").strip()
+        return CalcResult(
+            False,
+            paper_reason,
+            detail=paper_detail,
+            category=category,
+            group=group,
+            price_scope=_normalize_price_scope(analysis),
+            brand=brand_e,
+            series_or_product=series_e,
+            product_key=normalize_product_key(series_e),
+        )
 
     brand = str(_get(analysis, "brand", "") or "").strip()
     series = str(_get(analysis, "series_or_product", "") or "").strip()

@@ -35,9 +35,11 @@ from app.benchmark import (
 from app.calculator import (
     CALC_VERSION,
     CONTROLLED_CATEGORIES,
+    PAPER_ZHANG_REJECT_REASONS,
     SPEC_WARNING_REASONS,
     CalcResult,
     compute_price,
+    validate_paper_zhang_chou,
 )
 from app.categories import valid_custom_categories
 from app.config import RuleSet
@@ -287,6 +289,15 @@ def persist_analysis_side_effects(
         content=getattr(deal, "content", "") or "",
         rules=rules,
     ):
+        return outcome
+    paper_reason, _paper_detail = validate_paper_zhang_chou(
+        category=getattr(calc, "category", "") or "",
+        title=getattr(deal, "title", "") or "",
+        summary=getattr(deal, "summary", "") or "",
+        analysis=analysis,
+    )
+    if calc.invalid_reason in PAPER_ZHANG_REJECT_REASONS or paper_reason:
+        outcome.calc = None
         return outcome
     if validate_price_fields(
         analysis,
@@ -835,6 +846,16 @@ async def evaluate_analysis(
             calc=calc,
             **meta,
         )
+    if calc.invalid_reason in PAPER_ZHANG_REJECT_REASONS:
+        paper_reason = f"unpriceable:{calc.invalid_reason}"
+        if calc.detail:
+            paper_reason += f":{calc.detail}"
+        return AnalysisOutcome(
+            decision=DECISION_DROPPED_UNPRICEABLE,
+            reason=paper_reason,
+            calc=calc,
+            **meta,
+        )
     price_conflict = validate_price_fields(
         analysis,
         title=deal.title,
@@ -859,7 +880,10 @@ async def evaluate_analysis(
     # price memory or trigger a stale-memory price-drop push.
     _calc_detail = str(getattr(calc, "detail", "") or "")
     _memory_blocked = (
-        calc.invalid_reason in {"non_import", "out_of_range", "quantity_conflict", *PRICE_CONFLICT_REASONS}
+        calc.invalid_reason in {
+            "non_import", "out_of_range", "quantity_conflict",
+            *PRICE_CONFLICT_REASONS, *PAPER_ZHANG_REJECT_REASONS,
+        }
         or (calc.invalid_reason == "missing_spec" and _calc_detail.startswith("roll_paper_"))
     )
     if _memory_blocked:
