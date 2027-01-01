@@ -32,7 +32,7 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-9"
+CALC_VERSION = "p2.1-calc-10"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
 PAPER_ZHANG_REJECT_REASONS = frozenset({"zhang_needs_verify", "zhang_vs_chou_conflict"})
@@ -701,13 +701,19 @@ def _paper_split_clauses(text: str) -> list[tuple[str, str]]:
     return clauses
 
 
-def _paper_main_resume_start(text: str) -> int | None:
-    """Return the earliest explicit main marker or independently verifiable main description."""
+def _paper_main_resume_start(text: str, *, allow_product_desc: bool = True) -> int | None:
+    """Return the earliest explicit main marker or independently verifiable main description.
+
+    A bare paper product name immediately after a gift trigger can be the gift's own
+    name (e.g. 赠抽纸80抽×24包), so callers parsing the same gift phrase must only
+    resume on an explicit main marker. Cross-clause/field main descriptions remain
+    eligible when the caller has a clear separator.
+    """
     starts: list[int] = []
     marker = _PAPER_MAIN_RESUME_RE.search(text)
     if marker is not None:
         starts.append(marker.start())
-    if _PAPER_MAIN_PRODUCT_RE.search(text):
+    if allow_product_desc and _PAPER_MAIN_PRODUCT_RE.search(text):
         desc = _PAPER_MAIN_DESC_RE.search(text)
         if desc is not None:
             starts.append(desc.start())
@@ -783,7 +789,9 @@ def _paper_strip_gift_segment(segment: str) -> tuple[str, list[str], bool]:
         if pre is not None and (post is None or pre.start() < post.start()):
             out.append(segment[pos:pre.start()])
             rest = segment[pre.end():]
-            resume_pos = _paper_main_resume_start(rest)
+            # Inside one gift phrase, a paper product name belongs to the gift
+            # (e.g. 赠抽纸80抽×24包); only an explicit main marker resumes here.
+            resume_pos = _paper_main_resume_start(rest, allow_product_desc=False)
             if resume_pos is None:
                 # Gift owns the rest of this clause (including its colon/parentheses).
                 # Its tail is kept only to detect ambiguous main-like 张 evidence.
@@ -1651,6 +1659,23 @@ def _outer_detail(inner: Any, outer: Any) -> str:
     return f"outer_pack_double_count:inner={inner_s or '?'},outer={outer_s or '?'}"
 
 
+def _outer_pb_detail(per_boxes: list[dict[str, Any]]) -> str:
+    """Build a stable detail string from homogeneous, separately sorted fields."""
+    qtys = sorted({int(p["qty"]) for p in per_boxes})
+    boxes = sorted({str(p["box"]) for p in per_boxes})
+    units = sorted({str(p["unit"]) for p in per_boxes})
+    factors = sorted({
+        int(p["factor"]) for p in per_boxes if p.get("factor") is not None
+    })
+    parts = ["box=" + "/".join(boxes)] if boxes else []
+    if units:
+        parts.append("unit=" + "/".join(units))
+    parts.append(
+        "factor=" + ",".join(str(v) for v in factors) if factors else "factor=missing"
+    )
+    return _outer_detail(qtys or "?", parts)
+
+
 def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) -> str:
     """Reject a second multiplication of a stated total by its outer carton count."""
     fields = tuple(_paper_norm_field(v) for v in (title, summary))
@@ -1685,14 +1710,28 @@ def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) 
         return _outer_detail(inner_vals or "?", outer_vals or "?")
     if len(outer_vals) > 1 or len(outer_units) > 1:
         return _outer_detail(inner_vals or "?", outer_vals or "?")
-    pb_specs = sorted({
-        (p["qty"], p["unit"], p["box"], p["factor"]) for p in per_boxes
-    })
-    if len(pb_specs) > 1:
-        return _outer_detail(
-            sorted({p["qty"] for p in per_boxes}) or "?",
-            sorted({p["factor"] or p["box"] for p in per_boxes}) or "?",
-        )
+    # Group repeated/complementary per-box evidence by (box, inner unit, qty).
+    # A missing multiplier means "not provided", never 0/1 or a conflicting value.
+    pb_groups: dict[tuple[str, str, int], set[int]] = {}
+    for p in per_boxes:
+        key = (str(p["box"]), str(p["unit"]), int(p["qty"]))
+        group = pb_groups.setdefault(key, set())
+        if p.get("factor") is not None:
+            group.add(int(p["factor"]))
+    if len(pb_groups) > 1:
+        return _outer_pb_detail(per_boxes)
+    pb: dict[str, Any] | None = None
+    if pb_groups:
+        (pb_box, pb_unit, pb_qty), factor_set = next(iter(pb_groups.items()))
+        factors = sorted(factor_set)
+        if len(factors) > 1:
+            return _outer_pb_detail(per_boxes)
+        pb = {
+            "qty": pb_qty,
+            "unit": pb_unit,
+            "box": pb_box,
+            "factor": factors[0] if factors else None,
+        }
     pi_specs = sorted({(p["qty"], p["unit"]) for p in per_items})
     if len(pi_specs) > 1:
         return _outer_detail(sorted({p["qty"] for p in per_items}), order_vals or "?")
@@ -1711,15 +1750,17 @@ def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) 
             return ""
 
     # Per-container declaration (每箱/每提/每组 X包) with a stated outer count.
-    if per_boxes:
-        pb = per_boxes[0]
+    if pb is not None:
         q, inner_unit, box_unit = pb["qty"], pb["unit"], pb["box"]
         if inner_units and set(inner_units) != {inner_unit}:
             return _outer_detail(inner_vals or "?", outer_vals or box_unit)
         if outer_units and set(outer_units) != {box_unit}:
             return _outer_detail(X if X is not None else q, outer_vals or "?")
+        # A box-container order must use the same declared box unit.
+        if box_orders and any(o["unit"] != box_unit for o in box_orders):
+            return _outer_detail(q, box_unit)
         counts: list[int] = []
-        if pb.get("factor"):
+        if pb.get("factor") is not None:
             counts.append(int(pb["factor"]))
         for t in outer_tokens:
             if t["box"] == box_unit:
@@ -1733,8 +1774,6 @@ def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) 
         if not count_set:
             return ""
         N = count_set[0]
-        if N <= 1:
-            return ""
         physical = q * N
         if X is not None:
             if X == physical:
@@ -1743,7 +1782,7 @@ def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) 
                 # A bare 每箱/每提 statement cannot by itself exempt X×N;
                 # require an explicit same-unit multiplier/affirmative order.
                 if not (
-                    pb.get("factor")
+                    pb.get("factor") is not None
                     or (
                         orders
                         and E is not None
@@ -1755,12 +1794,27 @@ def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) 
             else:
                 return _outer_detail(X, N)
         if orders:
-            if E is None or (buy or 1) != E or packs != q:
+            if E is None or (buy or 1) != E:
                 return _outer_detail(q, N)
-            # Explicit order quantity must match the stated outer count when tied to that unit.
-            if any(o["unit"] == box_unit for o in orders) and E != N:
-                return _outer_detail(q, N)
-            return ""
+            if box_orders:
+                # Ordering by box/提/组: packs is per box and buy is boxes ordered.
+                if E != N or packs != q:
+                    return _outer_detail(q, N)
+                return ""
+            if item_orders:
+                # 下单1件 means one whole item. When one item contains N boxes,
+                # packs_per_item must be q*N (not q) and buy_quantity must be E.
+                if per_items:
+                    per_item_q, per_item_u = per_items[0]["qty"], per_items[0]["unit"]
+                    if per_item_u != inner_unit or per_item_q != physical:
+                        return _outer_detail(q, N)
+                    expected_packs = per_item_q
+                else:
+                    expected_packs = physical
+                if packs != expected_packs:
+                    return _outer_detail(q, N)
+                return ""
+            return _outer_detail(q, N)
         if (packs == q and (buy or 1) == N) or (packs == physical and (buy or 1) == 1):
             return ""
         return _outer_detail(q, N)
