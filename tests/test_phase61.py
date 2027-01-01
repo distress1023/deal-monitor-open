@@ -261,7 +261,7 @@ class GiftAndPaperFocusedTests(unittest.TestCase):
                 self.assertEqual(c.total_standard_units, 0.0)
 
     def test_calc_version_cache_key_manual_message_and_normal_paths(self):
-        self.assertEqual(CALC_VERSION, "p2.1-calc-10")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-11")
         self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-7")
         self.assertEqual(WECOM_FORMAT_VERSION, "1")
         deal = _paper_deal(TITLE72, SUM72, price_raw="69.90")

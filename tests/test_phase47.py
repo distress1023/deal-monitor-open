@@ -430,7 +430,7 @@ custom_categories:
         self.assertIn(CUSTOM_CAT, valid_custom_categories(rules.custom_categories))
         self.assertEqual(rules.custom_categories[CUSTOM_CAT]["unit_mode"], "jin_or_liter")
         self.assertIn("jin_or_liter", CUSTOM_UNIT_MODE_INFO)
-        self.assertEqual(CALC_VERSION, "p2.1-calc-10")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-11")
         self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-7")
 
 

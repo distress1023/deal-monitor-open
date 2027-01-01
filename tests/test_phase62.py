@@ -304,7 +304,7 @@ class R1R2R3MatrixTests(unittest.TestCase):
                 self.assertTrue(c.ok, c.invalid_reason)
 
     def test_calc_version_cache_key_and_earlier_gates(self):
-        self.assertEqual(CALC_VERSION, "p2.1-calc-10")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-11")
         self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-7")
         self.assertEqual(WECOM_FORMAT_VERSION, "1")
         deal = _paper_deal(TITLE_R1, SUM_R1, price_raw="69.90")
