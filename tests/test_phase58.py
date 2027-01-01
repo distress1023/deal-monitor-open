@@ -419,8 +419,8 @@ class PaperSideEffectTransactionTests(unittest.IsolatedAsyncioTestCase):
         )
         new_key = build_parse_cache_key_for_deal(deal)
         self.assertNotEqual(old_key, new_key)
-        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-6")
-        self.assertEqual(CALC_VERSION, "p2.1-calc-7")
+        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-7")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-8")
 
     async def test_full_event_rejection_has_no_queue_watch_ledger_card_or_memory(self):
         tmp = _tempdir(self)
@@ -587,7 +587,7 @@ class PaperSideEffectTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("每包明确抽数", msg)
 
     def test_prompt_contains_paper_zhang_chou_rules(self):
-        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-6")
+        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-7")
         self.assertIn("张/抽/层/包数", SYSTEM_PROMPT)
         self.assertIn("unit_spec_value 与 unit_spec_unit 必须留空", SYSTEM_PROMPT)
         self.assertIn("不得把整箱总抽数当每包抽数再乘包数", SYSTEM_PROMPT)

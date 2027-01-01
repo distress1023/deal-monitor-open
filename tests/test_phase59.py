@@ -243,15 +243,15 @@ class PaperSuffixAndGiftMatrixTests(unittest.TestCase):
         self.assertTrue(c_milk.ok, c_milk.invalid_reason)
 
     def test_calc_version_and_cache_key_changed_prompt_and_wecom_unchanged(self):
-        self.assertEqual(CALC_VERSION, "p2.1-calc-7")
-        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-6")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-8")
+        self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-7")
         self.assertEqual(WECOM_FORMAT_VERSION, "1")
         deal = _paper_deal()
         old_key = build_parse_cache_key_for_deal(
             deal, prompt_version=PROMPT_VERSION, calc_version="p2.1-calc-6",
         )
         new_key = build_parse_cache_key_for_deal(
-            deal, prompt_version=PROMPT_VERSION, calc_version="p2.1-calc-7",
+            deal, prompt_version=PROMPT_VERSION, calc_version="p2.1-calc-8",
         )
         self.assertNotEqual(old_key, new_key)
         self.assertEqual(new_key, build_parse_cache_key_for_deal(deal))

@@ -32,7 +32,7 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-7"
+CALC_VERSION = "p2.1-calc-8"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
 PAPER_ZHANG_REJECT_REASONS = frozenset({"zhang_needs_verify", "zhang_vs_chou_conflict"})
@@ -593,7 +593,7 @@ _PAPER_GIFT_PREFIX_RE = re.compile(
 _PAPER_GIFT_TRIGGER_RE = re.compile(
     r"(?:赠品|赠送|另送|加赠|附赠|下单送|随单送|赠|(?<![配派递运传发输迎欢])送(?![达货出往到上门配递]))"
 )
-_PAPER_MAIN_RESUME_RE = re.compile(r"(?:主商品规格|主商品|主品|正装|本品|主规格|商品主体)")
+_PAPER_MAIN_RESUME_RE = re.compile(r"(?:主商品规格|主商品|主品|本品|主规格|商品主体)")
 _PAPER_TOTAL_PREFIX_RE = re.compile(
     r"(?:整箱|整提|整袋|整包|合计|总计|一共|总共|总抽数|总数量|共)\s*[:：]?\s*$"
 )
@@ -1419,6 +1419,40 @@ _QTY_MULT_RE = re.compile(
 )
 
 
+# Inner count followed by a description of the outer packaging, not a multiplier.
+_OUTER_PACK_RE = re.compile(
+    r"(?<![\d.])(?P<count>\d{1,7})\s*(?P<unit>[包袋盒瓶罐卷支])"
+    r"(?P<link>[^\dxX×*。;!?！？\n]{0,4})(?P<outer>\d{1,7})\s*(?P<box>[箱提组])"
+    r"(?P<suffix>\s*装)?"
+)
+_ORDER_ITEMS_RE = re.compile(r"(?:拍下?|下单)\s*(\d{1,7})\s*件")
+
+
+def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) -> str:
+    """Reject a second multiplication of a stated total by its outer carton count."""
+    fields = tuple(_paper_norm_field(v) for v in (title, summary))
+    matches = [m for field in fields for m in _OUTER_PACK_RE.finditer(field)]
+    if not matches:
+        return ""
+    evidence = tuple(_paper_main_text_only(field) for field in fields)
+    orders = {int(n) for field in evidence for n in _ORDER_ITEMS_RE.findall(field)}
+    for m in matches:
+        count, outer = int(m["count"]), int(m["outer"])
+        if not m["suffix"] and "共" not in m["link"]:
+            continue
+        if not count or outer <= 1 or packs * (buy or 1) != count * outer:
+            continue
+        # Require the SAME outer unit, inner count and inner unit. "每箱24包"
+        # cannot make "72包 3箱装" into 216 packs. Never join digits across fields.
+        per_box = rf"每\s*{m['box']}\s*(?:装|含|有|:)?\s*0*{count}\s*{m['unit']}"
+        if any(re.search(per_box, field) for field in evidence):
+            continue
+        if orders == {outer} and packs == count and buy == outer and "共" not in m["link"]:
+            continue
+        return f"outer_pack_double_count:inner={count},outer={outer}"
+    return ""
+
+
 def _quantity_multiplier_conflict(
     title: str, summary: str, packs: int, buy: int | None, *, category: str = ""
 ) -> str:
@@ -1653,6 +1687,17 @@ def compute_price(
         risk_flags=risk_flags,
         is_import_verified=import_verified,
     )
+
+    # Reject inflated quantities before a partial quote can reach price memory.
+    model_packs = _positive_int(_get(analysis, "packs_per_item"))
+    if model_packs:
+        conflict = _outer_pack_conflict(
+            title, summary, model_packs, _positive_int(_get(analysis, "buy_quantity"))
+        )
+        if conflict:
+            base.invalid_reason = "quantity_conflict"
+            base.detail = conflict
+            return base
 
     # (2) Evidence / confidence gates (ledger + display both require trustworthy parse).
     confidence = str(_get(analysis, "parse_confidence", "") or "").strip().lower()

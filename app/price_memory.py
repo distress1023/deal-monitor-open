@@ -189,7 +189,8 @@ def build_price_memory_observation(
             custom_categories=custom_categories,
         )
         if (
-            computed.invalid_reason in PAPER_ZHANG_REJECT_REASONS
+            computed.invalid_reason == "quantity_conflict"
+            or computed.invalid_reason in PAPER_ZHANG_REJECT_REASONS
             or validate_paper_zhang_chou(
                 category=category, title=title_text, summary=summary_text, analysis=analysis
             )[0]
