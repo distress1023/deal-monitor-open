@@ -420,7 +420,7 @@ class PaperSideEffectTransactionTests(unittest.IsolatedAsyncioTestCase):
         new_key = build_parse_cache_key_for_deal(deal)
         self.assertNotEqual(old_key, new_key)
         self.assertEqual(PROMPT_VERSION, "p2.1-llm-20270101-6")
-        self.assertEqual(CALC_VERSION, "p2.1-calc-6")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-7")
 
     async def test_full_event_rejection_has_no_queue_watch_ledger_card_or_memory(self):
         tmp = _tempdir(self)

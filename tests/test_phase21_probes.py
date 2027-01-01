@@ -153,7 +153,7 @@ class Probe01Baseline(ProbeBase):
             hz = client.get("/healthz").json()
             self.assertEqual(hz["status"], "ok")
             self.assertEqual(hz["phase"], "phase3.2")
-            self.assertEqual(hz["version"], "1.1.27")
+            self.assertEqual(hz["version"], "1.1.28")
             self.assertIn("parse_ok_1h", hz)
 
 

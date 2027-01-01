@@ -32,7 +32,7 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-6"
+CALC_VERSION = "p2.1-calc-7"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
 PAPER_ZHANG_REJECT_REASONS = frozenset({"zhang_needs_verify", "zhang_vs_chou_conflict"})
@@ -588,15 +588,18 @@ _PAPER_DRAW_BAD_SUFFIX_RE = re.compile(r"^\s*(?:奖|取|查|检|样|签|烟|屉|
 _PAPER_GIFT_PREFIX_RE = re.compile(
     r"(?:^|[，,。;；:：!！?？\s])(?:领|送|赠送|赠|赠品|附赠|加赠|礼品|免费送|下单送|买送)\s*[:：]?\s*$"
 )
+# Explicit gift phrases in paper fields. Clause punctuation and explicit main-product
+# markers bound the gift span; colons and parentheses inside a gift do not release it.
+_PAPER_GIFT_TRIGGER_RE = re.compile(
+    r"(?:赠品|赠送|另送|加赠|附赠|下单送|随单送|赠|(?<![配派递运传发输迎欢])送(?![达货出往到上门配递]))"
+)
+_PAPER_MAIN_RESUME_RE = re.compile(r"(?:主商品规格|主商品|主品|正装|本品|主规格|商品主体)")
 _PAPER_TOTAL_PREFIX_RE = re.compile(
     r"(?:整箱|整提|整袋|整包|合计|总计|一共|总共|总抽数|总数量|共)\s*[:：]?\s*$"
 )
 _PAPER_PER_UNIT_PREFIX_RE = re.compile(r"每(?:小)?(包|盒|提)\s*(?:约|共)?\s*$")
 _PAPER_SUFFIX_UNIT_RE = re.compile(r"^\s*(?:/\s*|每\s*)(包|盒|提|箱|件)")
 _PAPER_TOTAL_SUFFIX_RE = re.compile(r"^\s*(?:/\s*箱|每箱|一箱|整箱)")
-
-_PAPER_ZHANG_SUFFIX_IGNORE_RE = re.compile(r"^\s*(?:装|包装|左右)")
-
 
 def _paper_norm_field(value: Any) -> str:
     """Normalize one original field independently (never concatenate across fields)."""
@@ -613,7 +616,7 @@ def _paper_token_ignored(field: str, start: int, end: int, unit: str) -> bool:
     before_trim = prefix.rstrip()
     after_trim = suffix.lstrip()
     if unit == "张":
-        if _PAPER_COUPON_SUFFIX_RE.match(suffix) or _PAPER_ZHANG_SUFFIX_IGNORE_RE.match(suffix):
+        if _PAPER_COUPON_SUFFIX_RE.match(suffix):
             return True
         if before_trim.endswith(("券", "卡")):
             return True
@@ -662,8 +665,118 @@ def _paper_draw_entry(field: str, start: int, end: int, value: int) -> dict[str,
     return {"value": value, "kind": "unit", "container": ""}
 
 
+def _paper_split_clauses(text: str) -> list[tuple[str, str]]:
+    """Split on top-level punctuation, returning (clause, delimiter)."""
+    clauses: list[tuple[str, str]] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "([（【":
+            depth += 1
+        elif ch in ")]）】":
+            depth = max(0, depth - 1)
+        if depth == 0 and ch in "；;。\n，,":
+            clauses.append(("".join(buf), ch))
+            buf = []
+        else:
+            buf.append(ch)
+    clauses.append(("".join(buf), ""))
+    return clauses
+
+
+def _paper_strip_gift_segment(segment: str) -> tuple[str, list[str], bool]:
+    """Strip gift spans in one clause; return (main, unresolved_tails, open_gift)."""
+    if not segment:
+        return segment, [], False
+    pos = 0
+    out: list[str] = []
+    while pos < len(segment):
+        match = _PAPER_GIFT_TRIGGER_RE.search(segment, pos)
+        if match is None:
+            out.append(segment[pos:])
+            return "".join(out), [], False
+        out.append(segment[pos:match.start()])
+        rest = segment[match.end():]
+        resume = _PAPER_MAIN_RESUME_RE.search(rest)
+        if resume is None:
+            # Gift owns the rest of this clause (including its colon/parentheses).
+            # Its tail is kept only to detect ambiguous main-like 张 evidence.
+            return "".join(out), [rest], True
+        # Explicit main product resumes after the gift; keep scanning after it.
+        pos = match.end() + resume.start()
+    return "".join(out), [], False
+
+
+def _paper_main_text_and_gift_tails(text: str) -> tuple[str, list[str]]:
+    kept: list[str] = []
+    ambiguous_tails: list[str] = []
+    gift_carry = False
+    for clause, delimiter in _paper_split_clauses(text):
+        if not clause.strip():
+            gift_carry = bool(gift_carry and delimiter in "，,")
+            continue
+        if gift_carry:
+            resume = _PAPER_MAIN_RESUME_RE.search(clause)
+            if resume is None:
+                ambiguous_tails.append(clause)
+                gift_carry = delimiter in "，,"
+                continue
+            clause = clause[resume.start():]
+            gift_carry = False
+        main, tails, open_gift = _paper_strip_gift_segment(clause)
+        if main.strip():
+            kept.append(main.strip())
+        ambiguous_tails.extend(tails)
+        gift_carry = bool(open_gift and delimiter in "，,")
+    return " ".join(kept), ambiguous_tails
+
+
+def _paper_main_text_only(text: str) -> str:
+    return _paper_main_text_and_gift_tails(text)[0]
+
+
+def _paper_ambiguous_gift_zhang(tails: list[str]) -> list[dict[str, Any]]:
+    """Summarize 张 tokens inside unresolved gift tails for conservative checks."""
+    signals: list[dict[str, Any]] = []
+    for tail in tails:
+        if not tail:
+            continue
+        packs: list[int] = []
+        for m in _PAPER_PACK_COUNT_RE.finditer(tail):
+            try:
+                value = int(m.group(1))
+            except ValueError:
+                continue
+            if value > 0:
+                packs.append(value)
+        has_layer = bool(_PAPER_LAYER_TOKEN_RE.search(tail))
+        has_per_pack_draw = bool(
+            re.search(r"\d+\s*抽\s*(?:/\s*(?:包|盒|提|箱)|每\s*(?:包|盒|提))", tail)
+            or re.search(r"每(?:小)?(?:包|盒|提)\s*(?:约|共)?\s*\d+\s*抽", tail)
+        )
+        for m in _PAPER_ZHANG_TOKEN_RE.finditer(tail):
+            try:
+                value = int(m.group(1))
+            except ValueError:
+                continue
+            if value <= 0:
+                continue
+            before = tail[:m.start()].rstrip()
+            suffix = tail[m.end():]
+            if _PAPER_COUPON_SUFFIX_RE.match(suffix) or before.endswith(("券", "卡")):
+                continue
+            signals.append({
+                "value": value,
+                "packs": tuple(packs),
+                "suffix_main": bool(re.match(r"^\s*(?:装|包装|左右)", suffix)),
+                "hint": has_layer or has_per_pack_draw,
+            })
+    return signals
+
+
 def _paper_field_facts(field: str) -> dict[str, Any]:
-    text = _paper_norm_field(field)
+    original_text = _paper_norm_field(field)
+    text, ambiguous_tails = _paper_main_text_and_gift_tails(original_text)
     zhang: list[int] = []
     draws: list[dict[str, Any]] = []
     layers: list[int] = []
@@ -706,7 +819,15 @@ def _paper_field_facts(field: str) -> dict[str, Any]:
             continue
         if value > 0:
             packs.append((value, m.group(2)))
-    return {"text": text, "zhang": zhang, "draws": draws, "layers": layers, "packs": packs}
+    return {
+        "text": text,
+        "original_text": original_text,
+        "zhang": zhang,
+        "draws": draws,
+        "layers": layers,
+        "packs": packs,
+        "ambiguous_gift_zhang": _paper_ambiguous_gift_zhang(ambiguous_tails),
+    }
 
 
 def _paper_model_layers(analysis: Any) -> int | None:
@@ -778,8 +899,35 @@ def validate_paper_zhang_chou(
         return "", ""
     title_facts = _paper_field_facts(str(title or ""))
     summary_facts = _paper_field_facts(str(summary or ""))
+
+    model_value = _dec(_get(analysis, "unit_spec_value"))
+    model_unit = _unit_key(_get(analysis, "unit_spec_unit"))
+    model_packs = _positive_int(_get(analysis, "packs_per_item"))
+    model_buy = _positive_int(_get(analysis, "buy_quantity")) if _get(analysis, "buy_quantity") not in (None, "") else None
+    model_layers = _paper_model_layers(analysis)
+
     zhang_all: list[int] = title_facts["zhang"] + summary_facts["zhang"]
     if not zhang_all:
+        # Do not pass by deleting an ambiguous post-gift segment that still looks
+        # like main-product 张 evidence (e.g. 赠... 320张装×24包（80抽/包）).
+        allowed_packs: set[int] = set()
+        if model_packs and model_packs > 0:
+            allowed_packs.add(model_packs)
+            if model_buy and model_buy > 0:
+                allowed_packs.add(model_packs * model_buy)
+        for sig in (
+            title_facts.get("ambiguous_gift_zhang", [])
+            + summary_facts.get("ambiguous_gift_zhang", [])
+        ):
+            sig_packs = set(sig.get("packs") or ())
+            if sig_packs:
+                if allowed_packs and sig_packs & allowed_packs:
+                    return "zhang_needs_verify", f"zhang_boundary_ambiguous={sig['value']}"
+                if not allowed_packs and (sig.get("suffix_main") or sig.get("hint")):
+                    return "zhang_needs_verify", f"zhang_boundary_ambiguous={sig['value']}"
+                continue
+            if sig.get("hint"):
+                return "zhang_needs_verify", f"zhang_boundary_ambiguous={sig['value']}"
         return "", ""
     zhang_values = sorted(set(zhang_all))
     if len(zhang_values) != 1:
@@ -794,12 +942,6 @@ def validate_paper_zhang_chou(
     pack_entries: list[tuple[int, str]] = title_facts["packs"] + summary_facts["packs"]
     layer_all: list[int] = title_facts["layers"] + summary_facts["layers"]
     layer_values = sorted(set(layer_all))
-
-    model_value = _dec(_get(analysis, "unit_spec_value"))
-    model_unit = _unit_key(_get(analysis, "unit_spec_unit"))
-    model_packs = _positive_int(_get(analysis, "packs_per_item"))
-    model_buy = _positive_int(_get(analysis, "buy_quantity")) if _get(analysis, "buy_quantity") not in (None, "") else None
-    model_layers = _paper_model_layers(analysis)
 
     # No reliable per-package draw count: never derive K from N/layers or model guess.
     if not unit_values:
@@ -1278,10 +1420,18 @@ _QTY_MULT_RE = re.compile(
 
 
 def _quantity_multiplier_conflict(
-    title: str, summary: str, packs: int, buy: int | None
+    title: str, summary: str, packs: int, buy: int | None, *, category: str = ""
 ) -> str:
     """Detect explicit `spec×N` title conflicts with model packs/buy quantities."""
-    combined = f"{title or ''}\n{summary or ''}"
+    cat = str(category or "").strip()
+    if cat in CONTROLLED_CATEGORIES and _category_group(cat) == "抽纸":
+        # Gift package counts never participate in main-product quantity validation.
+        combined = (
+            f"{_paper_main_text_only(_paper_norm_field(title))}\n"
+            f"{_paper_main_text_only(_paper_norm_field(summary))}"
+        )
+    else:
+        combined = f"{title or ''}\n{summary or ''}"
     for match in _QTY_MULT_RE.finditer(combined):
         raw_n = match.group(2)
         try:
@@ -1592,7 +1742,7 @@ def compute_price(
 
     # v1.1.13: explicit title spec×N vs model quantity conflict (e.g. 250ml×24盒
     # mistakenly extracted as 96 boxes) must go to manual-review branch, never ledger/memory.
-    qty_conflict = _quantity_multiplier_conflict(title, summary, packs, buy)
+    qty_conflict = _quantity_multiplier_conflict(title, summary, packs, buy, category=category)
     if qty_conflict:
         base.invalid_reason = "quantity_conflict"
         base.detail = qty_conflict
