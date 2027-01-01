@@ -357,7 +357,7 @@ class CalculatorRollPaperAndMemoryTests(unittest.TestCase):
         self.assertAlmostEqual(calc.computed_unit_price, 0.3, places=4)
         self.assertEqual(calc.detail, "0.3000 元/斤 not in [0.5, 50.0]")
         self.assertEqual(calc.standard_unit_label, "元/斤")
-        self.assertEqual(CALC_VERSION, "p2.1-calc-8")
+        self.assertEqual(CALC_VERSION, "p2.1-calc-9")
         high = _analysis_data(
             category="冻肉-鸡翅中鸡爪", brand="圣农", series_or_product="鸡翅中",
             final_cash_price=200.0, unit_spec_value=1, unit_spec_unit="kg",
@@ -1509,7 +1509,7 @@ class IntegrationTests(unittest.TestCase):
             # returning valid; hand off verified through direct helper for dropped_non_target.
             # Healthz exposes sanitized radar/BLB/gate status.
             hz = client.get("/healthz").json()
-            self.assertEqual(hz["version"], "1.1.29")
+            self.assertEqual(hz["version"], "1.1.30")
             self.assertIn("radar", hz)
             self.assertTrue(hz["require_spec_unit_in_gate"])
             self.assertEqual(hz["below_lower_bound"],

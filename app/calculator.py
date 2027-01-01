@@ -32,7 +32,7 @@ from app.categories import (
 )
 from app.prefilter import normalize_field_text
 
-CALC_VERSION = "p2.1-calc-8"
+CALC_VERSION = "p2.1-calc-9"
 IMPORT_CATEGORY_PREFIX = "进口-"
 MAX_PLAUSIBLE_QTY = 1_000_000
 PAPER_ZHANG_REJECT_REASONS = frozenset({"zhang_needs_verify", "zhang_vs_chou_conflict"})
@@ -594,6 +594,23 @@ _PAPER_GIFT_TRIGGER_RE = re.compile(
     r"(?:赠品|赠送|另送|加赠|附赠|下单送|随单送|赠|(?<![配派递运传发输迎欢])送(?![达货出往到上门配递]))"
 )
 _PAPER_MAIN_RESUME_RE = re.compile(r"(?:主商品规格|主商品|主品|本品|主规格|商品主体)")
+_PAPER_MAIN_PRODUCT_RE = re.compile(r"(?:抽纸|纸巾|湿厕纸|棉柔巾|洗脸巾|厨房用纸|卷纸|纸品)")
+_PAPER_POST_GIFT_RE = re.compile(r"[\(\[【]\s*(?:赠品|赠)\s*[\)\]】]")
+_PAPER_MAIN_DESC_RE = re.compile(
+    r"(?:(?:每\s*(?:箱|提|组|件)\s*)?(?:\d+\s*层\s*)?)"
+    r"(?<![\d.])\d+(?:\.\d+)?\s*(?:ml|g|kg|L|毫升|升|克|千克|斤|抽|张|包|盒|袋|瓶|罐|卷|支|提|箱|组|件)?\s*装?\s*"
+    r"[xX]\s*\d+(?:\.\d+)?\s*(?:包|盒|袋|瓶|罐|卷|支|提|箱|组|件)",
+    re.IGNORECASE,
+)
+_PAPER_POST_ANCHOR_RE = re.compile(
+    r"(?:(?:每\s*(?:箱|提|组|件)\s*)?(?:\d+\s*层\s*)?)"
+    r"(?<![\d.])\d+(?:\.\d+)?\s*(?:ml|g|kg|L|毫升|升|克|千克|斤|抽|张|包|盒|袋|瓶|罐|卷|支|提|箱|组|件)?\s*装?\s*"
+    r"[xX]\s*\d+(?:\.\d+)?\s*(?:包|盒|袋|瓶|罐|卷|支|提|箱|组|件)"
+    r"(?:\s*\([^()]{0,40}\))?"
+    r"|(?<![\d.])(?:[一二两三四五六七八九十]+|\d+)\s*(?:包|袋|盒|瓶|罐|卷|支)\s*(?:共)?\s*"
+    r"(?:[一二两三四五六七八九十]+|\d+)\s*(?:箱|提|组)\s*装?",
+    re.IGNORECASE,
+)
 _PAPER_TOTAL_PREFIX_RE = re.compile(
     r"(?:整箱|整提|整袋|整包|合计|总计|一共|总共|总抽数|总数量|共)\s*[:：]?\s*$"
 )
@@ -684,27 +701,103 @@ def _paper_split_clauses(text: str) -> list[tuple[str, str]]:
     return clauses
 
 
+def _paper_main_resume_start(text: str) -> int | None:
+    """Return the earliest explicit main marker or independently verifiable main description."""
+    starts: list[int] = []
+    marker = _PAPER_MAIN_RESUME_RE.search(text)
+    if marker is not None:
+        starts.append(marker.start())
+    if _PAPER_MAIN_PRODUCT_RE.search(text):
+        desc = _PAPER_MAIN_DESC_RE.search(text)
+        if desc is not None:
+            starts.append(desc.start())
+    return min(starts) if starts else None
+
+
+def _paper_post_gift_cut(prefix: str) -> int:
+    """Find where a trailing ``(赠品)``/``【赠品】`` phrase starts in the clause prefix."""
+    text = prefix
+    if not text.strip():
+        return 0
+    anchors = list(_PAPER_POST_ANCHOR_RE.finditer(text))
+    chosen = None
+    for anchor in anchors:
+        if text[anchor.end():].strip():
+            chosen = anchor
+            break
+    if chosen is not None:
+        cut = chosen.end()
+        # Keep immediately following pure main-packaging descriptors, e.g. 3箱装 / (80抽/包).
+        while True:
+            rest = text[cut:]
+            lead = re.match(r"\s*", rest)
+            nxt = cut + (lead.end() if lead else 0)
+            if nxt >= len(text):
+                break
+            tail = text[nxt:]
+            pure = None
+            m = re.match(r"\((?:[^()]{0,40})\)", tail)
+            if m and re.search(r"\d", m.group(0)):
+                pure = m
+            if pure is None:
+                m = re.match(r"(?:共\s*)?(?:[一二两三四五六七八九十]+|\d+)\s*(?:箱|提|组)\s*装?", tail)
+                if m:
+                    pure = m
+            if pure is None:
+                m = re.match(
+                    r"每\s*(?:箱|提|组|件)\s*(?:装|含|有|:)?\s*"
+                    r"(?:[一二两三四五六七八九十]+|\d+)\s*(?:包|盒|袋|瓶|罐|卷|支)",
+                    tail,
+                )
+                if m:
+                    pure = m
+            if pure is None:
+                break
+            cut = nxt + pure.end()
+        return cut
+    marker = _PAPER_MAIN_RESUME_RE.search(text)
+    if marker is not None:
+        spec = list(re.finditer(
+            r"(?<![\d.])\d+(?:\.\d+)?\s*(?:ml|g|kg|L|毫升|升|克|千克|斤|抽|张|包|盒|袋|瓶|罐|卷|支|提|箱|组|件)",
+            text[marker.start():], re.IGNORECASE,
+        ))
+        if spec:
+            return marker.start() + spec[-1].end()
+        return marker.start()
+    return 0
+
+
 def _paper_strip_gift_segment(segment: str) -> tuple[str, list[str], bool]:
     """Strip gift spans in one clause; return (main, unresolved_tails, open_gift)."""
     if not segment:
         return segment, [], False
     pos = 0
     out: list[str] = []
+    ambiguous_tails: list[str] = []
     while pos < len(segment):
-        match = _PAPER_GIFT_TRIGGER_RE.search(segment, pos)
-        if match is None:
+        pre = _PAPER_GIFT_TRIGGER_RE.search(segment, pos)
+        post = _PAPER_POST_GIFT_RE.search(segment, pos)
+        if pre is None and post is None:
             out.append(segment[pos:])
-            return "".join(out), [], False
-        out.append(segment[pos:match.start()])
-        rest = segment[match.end():]
-        resume = _PAPER_MAIN_RESUME_RE.search(rest)
-        if resume is None:
-            # Gift owns the rest of this clause (including its colon/parentheses).
-            # Its tail is kept only to detect ambiguous main-like 张 evidence.
-            return "".join(out), [rest], True
-        # Explicit main product resumes after the gift; keep scanning after it.
-        pos = match.end() + resume.start()
-    return "".join(out), [], False
+            return "".join(out), ambiguous_tails, False
+        if pre is not None and (post is None or pre.start() < post.start()):
+            out.append(segment[pos:pre.start()])
+            rest = segment[pre.end():]
+            resume_pos = _paper_main_resume_start(rest)
+            if resume_pos is None:
+                # Gift owns the rest of this clause (including its colon/parentheses).
+                # Its tail is kept only to detect ambiguous main-like 张 evidence.
+                ambiguous_tails.append(rest)
+                return "".join(out), ambiguous_tails, True
+            # Explicit main marker or independently verifiable main description resumes.
+            pos = pre.end() + resume_pos
+            continue
+        # Post-positive gift mark (e.g. 正装湿巾80抽（赠品）): strip only its phrase.
+        prefix = segment[pos:post.start()]
+        cut = _paper_post_gift_cut(prefix)
+        out.append(prefix[:cut])
+        pos = post.end()
+    return "".join(out), ambiguous_tails, False
 
 
 def _paper_main_text_and_gift_tails(text: str) -> tuple[str, list[str]]:
@@ -713,21 +806,19 @@ def _paper_main_text_and_gift_tails(text: str) -> tuple[str, list[str]]:
     gift_carry = False
     for clause, delimiter in _paper_split_clauses(text):
         if not clause.strip():
-            gift_carry = bool(gift_carry and delimiter in "，,")
             continue
         if gift_carry:
-            resume = _PAPER_MAIN_RESUME_RE.search(clause)
-            if resume is None:
+            resume_pos = _paper_main_resume_start(clause)
+            if resume_pos is None:
                 ambiguous_tails.append(clause)
-                gift_carry = delimiter in "，,"
                 continue
-            clause = clause[resume.start():]
+            clause = clause[resume_pos:]
             gift_carry = False
         main, tails, open_gift = _paper_strip_gift_segment(clause)
         if main.strip():
             kept.append(main.strip())
         ambiguous_tails.extend(tails)
-        gift_carry = bool(open_gift and delimiter in "，,")
+        gift_carry = bool(open_gift)
     return " ".join(kept), ambiguous_tails
 
 
@@ -1420,36 +1511,291 @@ _QTY_MULT_RE = re.compile(
 
 
 # Inner count followed by a description of the outer packaging, not a multiplier.
-_OUTER_PACK_RE = re.compile(
-    r"(?<![\d.])(?P<count>\d{1,7})\s*(?P<unit>[包袋盒瓶罐卷支])"
-    r"(?P<link>[^\dxX×*。;!?！？\n]{0,4})(?P<outer>\d{1,7})\s*(?P<box>[箱提组])"
-    r"(?P<suffix>\s*装)?"
+# Quantities accept Arabic/full-width (normalized to ASCII by _paper_norm_field)
+# and common Chinese numerals adjacent to the packaging unit.
+_OUTER_NUM = r"(?:\d{1,7}|[一二两三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])"
+_OUTER_INNER_TOKEN_RE = re.compile(
+    rf"(?<![\d.一二两三四五六七八九十百千万])(?P<qty>{_OUTER_NUM})\s*(?P<unit>[包袋盒瓶罐卷支])(?!\s*(?:券|卡|邮|运费))"
 )
-_ORDER_ITEMS_RE = re.compile(r"(?:拍下?|下单)\s*(\d{1,7})\s*件")
+_OUTER_OUTER_SUFFIX_RE = re.compile(
+    rf"(?<![\d.一二两三四五六七八九十百千万])(?P<qty>{_OUTER_NUM})\s*(?P<box>[箱提组])\s*装"
+)
+_OUTER_OUTER_PREFIX_RE = re.compile(
+    rf"(?:共|总共|一共|合计|总计)\s*(?P<qty>{_OUTER_NUM})\s*(?P<box>[箱提组])(?:\s*装)?"
+)
+_OUTER_PER_BOX_RE = re.compile(
+    rf"每\s*(?P<box>[箱提组])\s*(?:装|含|有|:|：)?\s*"
+    rf"(?P<qty>{_OUTER_NUM})\s*(?P<unit>[包袋盒瓶罐卷支])"
+    rf"(?:\s*[xX*]\s*(?P<factor>{_OUTER_NUM})\s*(?P=box))?"
+)
+_OUTER_PER_ITEM_RE = re.compile(
+    rf"每\s*件\s*(?:装|含|有|:|：)?\s*(?P<qty>{_OUTER_NUM})\s*(?P<unit>[包袋盒瓶罐卷支])"
+)
+_OUTER_ORDER_RE = re.compile(
+    rf"(?P<verb>拍下?|下单)\s*(?P<qty>{_OUTER_NUM})\s*(?P<unit>件|箱|提|组)"
+)
+_OUTER_ORDER_NEG_RE = re.compile(r"(?:无需|不需要|不用|不要|不是|并非|不可|不能|勿|莫|别|非|不)\s*$")
+_OUTER_TOTAL_INNER_PREFIX_RE = re.compile(r"(?:共|总共|一共|合计|总计)\s*$")
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_OUTER_PACK_RE = _OUTER_OUTER_SUFFIX_RE
+_ORDER_ITEMS_RE = _OUTER_ORDER_RE
+
+
+def _outer_qty(raw: str) -> int | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        value = int(text)
+        return value if value > 0 else None
+    text = text.replace("两", "二")
+    if "十" in text:
+        parts = text.split("十")
+        if len(parts) != 2:
+            return None
+        tens_s, ones_s = parts
+        if not tens_s:
+            tens = 1
+        elif tens_s in _CN_DIGITS and _CN_DIGITS[tens_s] > 0:
+            tens = _CN_DIGITS[tens_s]
+        else:
+            return None
+        if not ones_s:
+            ones = 0
+        elif ones_s in _CN_DIGITS and _CN_DIGITS[ones_s] > 0:
+            ones = _CN_DIGITS[ones_s]
+        else:
+            return None
+        value = tens * 10 + ones
+        return value if value > 0 else None
+    if len(text) == 1 and text in _CN_DIGITS:
+        return _CN_DIGITS[text]
+    return None
+
+
+def _outer_parse_field(text: str) -> dict[str, list[dict[str, Any]]]:
+    parsed: dict[str, list[dict[str, Any]]] = {
+        "inner": [], "outer": [], "per_box": [], "per_item": [], "orders": [],
+    }
+    skip_spans: list[tuple[int, int]] = []
+    for m in _OUTER_PER_BOX_RE.finditer(text):
+        qty = _outer_qty(m["qty"])
+        if qty is None:
+            continue
+        factor = _outer_qty(m["factor"]) if m["factor"] else None
+        skip_spans.append((m.start(), m.end()))
+        parsed["per_box"].append({
+            "qty": qty, "unit": m["unit"], "box": m["box"], "factor": factor,
+            "pos": m.start(),
+        })
+    for m in _OUTER_PER_ITEM_RE.finditer(text):
+        qty = _outer_qty(m["qty"])
+        if qty is None:
+            continue
+        skip_spans.append((m.start(), m.end()))
+        parsed["per_item"].append({
+            "qty": qty, "unit": m["unit"], "pos": m.start(),
+        })
+
+    def _in_skip(pos: int) -> bool:
+        return any(a <= pos < b for a, b in skip_spans)
+
+    for m in _OUTER_INNER_TOKEN_RE.finditer(text):
+        if _in_skip(m.start()):
+            continue
+        qty = _outer_qty(m["qty"])
+        if qty is None:
+            continue
+        prefix = text[max(0, m.start() - 10):m.start()]
+        parsed["inner"].append({
+            "qty": qty, "unit": m["unit"], "pos": m.start(),
+            "total_mark": bool(_OUTER_TOTAL_INNER_PREFIX_RE.search(prefix)),
+        })
+
+    prefix_spans: list[tuple[int, int]] = []
+    for m in _OUTER_OUTER_PREFIX_RE.finditer(text):
+        qty = _outer_qty(m["qty"])
+        if qty is None:
+            continue
+        prefix_spans.append((m.start(), m.end()))
+        parsed["outer"].append({
+            "qty": qty, "box": m["box"], "pos": m.start(),
+            "total_mark": True, "suffix": False,
+        })
+    for m in _OUTER_OUTER_SUFFIX_RE.finditer(text):
+        if any(a <= m.start() < b for a, b in prefix_spans):
+            continue
+        qty = _outer_qty(m["qty"])
+        if qty is None:
+            continue
+        parsed["outer"].append({
+            "qty": qty, "box": m["box"], "pos": m.start(),
+            "total_mark": False, "suffix": True,
+        })
+
+    for m in _OUTER_ORDER_RE.finditer(text):
+        qty = _outer_qty(m["qty"])
+        if qty is None:
+            continue
+        before = text[max(0, m.start() - 10):m.start()].rstrip()
+        positive = not bool(_OUTER_ORDER_NEG_RE.search(before))
+        parsed["orders"].append({
+            "qty": qty, "unit": m["unit"], "pos": m.start(), "positive": positive,
+        })
+    return parsed
+
+
+def _outer_detail(inner: Any, outer: Any) -> str:
+    inner_s = ",".join(str(x) for x in inner) if isinstance(inner, (list, tuple, set)) else str(inner)
+    outer_s = ",".join(str(x) for x in outer) if isinstance(outer, (list, tuple, set)) else str(outer)
+    return f"outer_pack_double_count:inner={inner_s or '?'},outer={outer_s or '?'}"
 
 
 def _outer_pack_conflict(title: str, summary: str, packs: int, buy: int | None) -> str:
     """Reject a second multiplication of a stated total by its outer carton count."""
     fields = tuple(_paper_norm_field(v) for v in (title, summary))
-    matches = [m for field in fields for m in _OUTER_PACK_RE.finditer(field)]
-    if not matches:
+    main_fields = tuple(_paper_main_text_only(field) for field in fields)
+    parsed_fields = [_outer_parse_field(field) for field in main_fields]
+    inner_tokens = [t for p in parsed_fields for t in p["inner"]]
+    outer_tokens = [t for p in parsed_fields for t in p["outer"]]
+    per_boxes = [t for p in parsed_fields for t in p["per_box"]]
+    per_items = [t for p in parsed_fields for t in p["per_item"]]
+    orders = [o for p in parsed_fields for o in p["orders"] if o["positive"]]
+    order_vals = sorted({o["qty"] for o in orders})
+    box_orders = [o for o in orders if o["unit"] in ("箱", "提", "组")]
+    item_orders = [o for o in orders if o["unit"] == "件"]
+
+    if not (inner_tokens or outer_tokens or per_boxes or per_items):
         return ""
-    evidence = tuple(_paper_main_text_only(field) for field in fields)
-    orders = {int(n) for field in evidence for n in _ORDER_ITEMS_RE.findall(field)}
-    for m in matches:
-        count, outer = int(m["count"]), int(m["outer"])
-        if not m["suffix"] and "共" not in m["link"]:
-            continue
-        if not count or outer <= 1 or packs * (buy or 1) != count * outer:
-            continue
-        # Require the SAME outer unit, inner count and inner unit. "每箱24包"
-        # cannot make "72包 3箱装" into 216 packs. Never join digits across fields.
-        per_box = rf"每\s*{m['box']}\s*(?:装|含|有|:)?\s*0*{count}\s*{m['unit']}"
-        if any(re.search(per_box, field) for field in evidence):
-            continue
-        if orders == {outer} and packs == count and buy == outer and "共" not in m["link"]:
-            continue
-        return f"outer_pack_double_count:inner={count},outer={outer}"
+    has_outer_context = bool(
+        outer_tokens or per_boxes or box_orders or (per_items and item_orders)
+    )
+    if not has_outer_context:
+        return ""
+
+    inner_vals = sorted({t["qty"] for t in inner_tokens})
+    inner_units = sorted({t["unit"] for t in inner_tokens})
+    outer_vals = sorted({t["qty"] for t in outer_tokens})
+    outer_units = sorted({t["box"] for t in outer_tokens})
+
+    # Conflicting main-product evidence must not pick the first convenient match.
+    if len(order_vals) > 1 or len({o["unit"] for o in orders}) > 1:
+        return _outer_detail(inner_vals or "?", outer_vals or "?")
+    if len(inner_vals) > 1 or len(inner_units) > 1:
+        return _outer_detail(inner_vals or "?", outer_vals or "?")
+    if len(outer_vals) > 1 or len(outer_units) > 1:
+        return _outer_detail(inner_vals or "?", outer_vals or "?")
+    pb_specs = sorted({
+        (p["qty"], p["unit"], p["box"], p["factor"]) for p in per_boxes
+    })
+    if len(pb_specs) > 1:
+        return _outer_detail(
+            sorted({p["qty"] for p in per_boxes}) or "?",
+            sorted({p["factor"] or p["box"] for p in per_boxes}) or "?",
+        )
+    pi_specs = sorted({(p["qty"], p["unit"]) for p in per_items})
+    if len(pi_specs) > 1:
+        return _outer_detail(sorted({p["qty"] for p in per_items}), order_vals or "?")
+    if len(order_vals) == 1 and order_vals[0] <= 0:
+        return _outer_detail(inner_vals or "?", outer_vals or "?")
+
+    X = inner_vals[0] if len(inner_vals) == 1 else None
+    E = order_vals[0] if len(order_vals) == 1 else None
+
+    # Per-item declaration + affirmative items order: check item count and inner packs separately.
+    if per_items and item_orders:
+        q = per_items[0]["qty"]
+        if E is None or (buy or 1) != E or packs != q:
+            return _outer_detail(q, E or "?")
+        if not (per_boxes or outer_tokens or box_orders):
+            return ""
+
+    # Per-container declaration (每箱/每提/每组 X包) with a stated outer count.
+    if per_boxes:
+        pb = per_boxes[0]
+        q, inner_unit, box_unit = pb["qty"], pb["unit"], pb["box"]
+        if inner_units and set(inner_units) != {inner_unit}:
+            return _outer_detail(inner_vals or "?", outer_vals or box_unit)
+        if outer_units and set(outer_units) != {box_unit}:
+            return _outer_detail(X if X is not None else q, outer_vals or "?")
+        counts: list[int] = []
+        if pb.get("factor"):
+            counts.append(int(pb["factor"]))
+        for t in outer_tokens:
+            if t["box"] == box_unit:
+                counts.append(int(t["qty"]))
+        for o in box_orders:
+            if o["unit"] == box_unit:
+                counts.append(int(o["qty"]))
+        count_set = sorted(set(counts))
+        if len(count_set) > 1:
+            return _outer_detail(q, count_set)
+        if not count_set:
+            return ""
+        N = count_set[0]
+        if N <= 1:
+            return ""
+        physical = q * N
+        if X is not None:
+            if X == physical:
+                pass
+            elif X == q:
+                # A bare 每箱/每提 statement cannot by itself exempt X×N;
+                # require an explicit same-unit multiplier/affirmative order.
+                if not (
+                    pb.get("factor")
+                    or (
+                        orders
+                        and E is not None
+                        and E == N
+                        and any(o["unit"] == box_unit for o in orders)
+                    )
+                ):
+                    return _outer_detail(X, N)
+            else:
+                return _outer_detail(X, N)
+        if orders:
+            if E is None or (buy or 1) != E or packs != q:
+                return _outer_detail(q, N)
+            # Explicit order quantity must match the stated outer count when tied to that unit.
+            if any(o["unit"] == box_unit for o in orders) and E != N:
+                return _outer_detail(q, N)
+            return ""
+        if (packs == q and (buy or 1) == N) or (packs == physical and (buy or 1) == 1):
+            return ""
+        return _outer_detail(q, N)
+
+    if X is None:
+        return ""
+    if not outer_tokens and box_orders:
+        # e.g. affirmative outer-box order without a 每箱 declaration
+        N = box_orders[0]["qty"] if len(box_orders) == 1 else None
+        if N:
+            # handled by explicit order below when packs matches X
+            pass
+    if not outer_tokens:
+        if not orders:
+            return ""
+        if E is None or (buy or 1) != E or packs != X:
+            return _outer_detail(X, E or "?")
+        return ""
+
+    N = outer_vals[0]
+    if N <= 1:
+        return ""
+    strong_total = any(t.get("total_mark") for t in inner_tokens) or any(
+        t.get("total_mark") for t in outer_tokens
+    )
+    if strong_total:
+        if packs != X or (buy or 1) != 1:
+            return _outer_detail(X, N)
+        return ""
+    if orders:
+        if E is None or (buy or 1) != E or packs != X:
+            return _outer_detail(X, N)
+        return ""
+    if packs != X or (buy or 1) != 1:
+        return _outer_detail(X, N)
     return ""
 
 

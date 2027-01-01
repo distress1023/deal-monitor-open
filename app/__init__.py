@@ -1,3 +1,3 @@
-"""deal-monitor v1.1.29 application package."""
+"""deal-monitor v1.1.30 application package."""
 
-__version__ = "1.1.29"
+__version__ = "1.1.30"
