@@ -1,8 +1,14 @@
-# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.34）
+# deal-monitor · 家庭快消好价监控与个人实买账本（v1.1.35）
 
 用一个 Telegram 私聊机器人，查看快消日用品好价、记录个人实付、回看家庭月度花费。适合个人在 **Linux / VPS / NAS** 上用 **Docker Compose V2** 自托管，也支持先在空目录完成本机自检，再逐项接入 Telegram、DeepSeek 与线报酷。
 
 本仓库为脱敏后的通用版本，不包含任何个人地区偏好、真实订单截图、实盘统计或私有部署路径。模板默认采用保守配置：干跑（`DRY_RUN=true`）、关闭商品图片、关闭自动月报、关闭自动管理员日报（`ENABLE_ADMIN_DAILY_REPORT=false`）、关闭关注群广播（`WATCH_BROADCAST_ENABLED=false`，关注提醒默认仅私聊）、纯牛奶/酸奶进口门禁默认关闭（`dairy_import_only: false`，可用 `DAIRY_IMPORT_ONLY` 显式覆盖）、企业微信自建应用默认关闭（五项 `WECOM_*` 全部留空）、每日模型调用上限 10 次、地区留空，方便先跑通再按需开启。
+
+**v1.1.35 值得买免触发词评分、大漏标题品牌去重与空 `下单:` 占位清洗（零 Schema 变更，开源安全默认不变）：** 仍 20 张业务表、`notify_queue` 23 列、`alert_dedup` 3 列、23 个 `idx_*`；`WECOM_FORMAT_VERSION="1"`、`PROMPT_VERSION="p2.1-llm-20270101-7"`、`CALC_VERSION="p2.1-calc-11"`、Pillow 13.0.0、文泉驿字体、256 MiB/只读根/8 MiB 临时目录与全部开源安全默认不变；`config/rules.example.yaml` 字节不变，`mode="strict"` 行为 100% 不变。
+- **`bypass_trigger_sources` 支持 `xianbao_zdm`**：`app/steal_radar.py:_has_trigger_or_signal` 在 `mode="scored"` 下仅要求 `source in bypass_trigger_sources` 且存在明确价格信号 `has_price=True`，不再额外写死 `source in _TRIGGER_SOURCES`；`strict` 模式仍严格要求可信来源 + `trigger_keywords`；`hard_blacklist`（新客/首单/临期）、`global_product_exclusions`、`noise_blocklist`、`dead_text`、`dynamic_blocklist` 与 `pre_model_price_conflict` 全部照常先拦截。
+- **大漏卡片品牌名去重**：新增未转义原文辅助 `_dedupe_brand_prefix(brand, item)`（NFKC + casefold，保留 ASCII 字母数字边界：`A`/`Apple 耳机`、`Mi`/`Mini 音箱` 不去重），TG `build_steal_tg_html` 先在原始文本上去重再经 `_escape_alert_field(..., 120)` 输出；企微 `render_wecom_steal_card` 对 `_wecom_plain` 后的 brand/item 执行同规则去重，避免 `【大漏】 示例牌 示例牌牙刷` 一类重复。
+- **大漏「怎么买」空 `下单:` 占位清洗**：`app/deal_validation.py` 将 `下单` 加入空短链可删除标签，`下单:` 后紧跟分号/行尾/边界前瞻标签时才删除，带实际内容如 `下单:实付44.5元` 原样保留；TG `build_steal_tg_html` 先 `strip_empty_buy_step_stubs` 再转义、企微 `render_wecom_steal_card` 先清洗再 `_wecom_plain`，空行不再输出买法行。
+- **测试与验证**：新增 `tests/test_phase66.py` 5 项纯合成回归（`xianbao_zdm` scored 免触发词/无价格/strict/其他 bypass/黑名单/全局排除/死车；TG/WeCom 品牌去重含大小写/全角/ASCII 边界；空 `下单:` 与有内容 `下单:实付` 清洗；版本号）；本仓库全量 **690 项**（151.614s / OK）、clean-env **690 项**（148.049s / OK），无跳过/无 RuntimeWarning/DeprecationWarning；外部 `release_checks` 8/8（1.330s）、`v112_checks` 25/25（3.488s）、`v116_checks` 49/50（13.928s，1 项为与 v1.1.34 相同的历史旧断言 `test_recovery_replay`）、独立边界 `v1126_checks` 2/2（0.200s）、`verify_categories.py` 38/45/1080/675；默认值/selfcheck `1.1.35` 通过；隐私扫描 `hits=[]`、`ok=true`。
 
 **v1.1.34 企微封面降级日志脱敏、空买法占位清洗与可选大漏评分模式（零 Schema 变更，开源安全默认不变）：** 仍 20 张业务表、`notify_queue` 23 列、`alert_dedup` 3 列、23 个 `idx_*`；`WECOM_FORMAT_VERSION="1"`、`PROMPT_VERSION="p2.1-llm-20270101-7"`、`CALC_VERSION="p2.1-calc-11"`、Pillow 13.0.0、文泉驿字体、256 MiB/只读根/8 MiB 临时目录与全部开源安全默认不变；`config/rules.example.yaml` 字节不变，`STEAL_SYSTEM_PROMPT` 原文一字节不改。
 - **企微海报封面降级 WARNING 脱敏**：`app/notifications.py` 在 `rate_limit` / `ambiguous` / `permanent` / `retry` 降级分支及 `ok` 但托管 URL 非法的降级分支记录 `qid/category/reason/code`；`code` 仅接受非 bool 的纯整数，否则打印 `None`，绝不打印 URL、token、CorpID、Secret、图片字节或响应体，原返回值/计数器/熔断/回退行为不变。
