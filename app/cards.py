@@ -49,6 +49,7 @@ from app.deal_validation import (
     filter_traffic_text,
     sanitize_purchase_fields,
     source_purchase_restrictions,
+    strip_empty_buy_step_stubs,
 )
 from app.prefilter import normalize_field_text
 
@@ -558,11 +559,16 @@ def _load_buy_steps(snapshot: Any) -> list[str]:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, list):
-                steps = [str(x).strip() for x in parsed if str(x).strip()]
+                for item in parsed:
+                    raw_step = str(item).strip()
+                    if raw_step:
+                        cleaned = strip_empty_buy_step_stubs(raw_step)
+                        if cleaned:
+                            steps.append(cleaned)
         except (TypeError, ValueError):
             steps = []
     if not steps:
-        how = str(_s(snapshot, "how_to_buy", "") or "").strip()
+        how = strip_empty_buy_step_stubs(str(_s(snapshot, "how_to_buy", "") or "").strip())
         if how:
             steps = [how]
     return steps

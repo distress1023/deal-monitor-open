@@ -35,6 +35,7 @@ from app.config import (
     WECOM_USER_RE,
     parse_wecom_to_users,
 )
+from app.deal_validation import strip_empty_buy_step_stubs
 from app.media_fetcher import (
     ALLOWED_IMAGE_TYPES as _WECOM_IMAGE_TYPES,
     _all_public_ips,
@@ -1141,11 +1142,11 @@ def _desc_line5(snapshot: Any) -> str | None:
         parsed_steps = steps_raw
     if isinstance(parsed_steps, (list, tuple)):
         for step in parsed_steps:
-            cleaned = _wecom_plain(step)
+            cleaned = strip_empty_buy_step_stubs(_wecom_plain(step))
             if cleaned:
                 steps.append(cleaned)
-    how = "；".join(steps) if steps else _wecom_plain(
-        _snapshot_get(snapshot, "how_to_buy") or ""
+    how = "；".join(steps) if steps else strip_empty_buy_step_stubs(
+        _wecom_plain(_snapshot_get(snapshot, "how_to_buy") or "")
     )
     restrictions = _wecom_plain(_snapshot_get(snapshot, "purchase_restrictions") or "")
     parts: list[str] = []
@@ -2527,11 +2528,15 @@ def render_wecom_steal_card(
     if not link:
         return None
     deal_type = str(alert.get("deal_type") or "brand_steal")
+    score = alert.get("score")
+    has_score = isinstance(score, int) and not isinstance(score, bool)
     badge = {
         "brand_steal": "🚨 全品类大漏",
         "bug_price": "⚠️ 疑似标错价",
         "big_coupon": "🎟 大额优惠券",
     }.get(deal_type, "🚨 全品类大漏")
+    if has_score:
+        badge = "【大漏】"
     name_parts = [
         _wecom_plain(alert.get("brand") or ""),
         _wecom_plain(alert.get("item_name") or alert.get("title") or ""),
@@ -2541,6 +2546,8 @@ def render_wecom_steal_card(
     title_plain = badge + "｜" + (f"{category_tag} · " if category_tag else "") + name
     title = truncate_utf8(title_plain, WECOM_TITLE_MAX_BYTES)
     lines: list[str] = []
+    if has_score:
+        lines.append(f"好价评分：{score} 分")
     price_text = _wecom_plain(alert.get("price_highlight") or "")
     if price_text:
         lines.append("价格亮点：" + price_text)

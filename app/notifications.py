@@ -4331,6 +4331,14 @@ class NotificationDispatcher:
             if category == "ok":
                 hosted_url = validate_hosted_wecom_cover_url(upload_res.get("url"))
                 if not hosted_url:
+                    qid = item.get("id")
+                    logger.warning(
+                        "WeCom 海报封面上传降级（qid=%s category=%s reason=%s code=%s）",
+                        qid,
+                        category,
+                        "invalid_hosted_url",
+                        None,
+                    )
                     runtime.record_upload_failure()
                     _resolve_owner(False)
                     return await _fallback_original("cover_upload_ambiguous")
@@ -4383,6 +4391,16 @@ class NotificationDispatcher:
                     return await _fallback_original(up_reason)
                 return await _business_result(up_reason)
             _resolve_owner(False)
+            qid = item.get("id")
+            raw_code = upload_res.get("code")
+            err_code = raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
+            logger.warning(
+                "WeCom 海报封面上传降级（qid=%s category=%s reason=%s code=%s）",
+                qid,
+                category,
+                up_reason or "unknown",
+                err_code,
+            )
             if category == "rate_limit":
                 runtime.record_upload_failure(rate_limited=True)
                 return await _fallback_original("cover_upload_rate_limited")

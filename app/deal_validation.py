@@ -37,6 +37,53 @@ _MONEY_RE = re.compile(
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _FULLWIDTH_YUAN = "￥"
 
+_EMPTY_BUY_STUB_LABELS: tuple[str, ...] = (
+    "加购", "去购买", "下单链接", "领券链接", "直达链接", "购买链接", "直达购买",
+)
+_EMPTY_BUY_STUB_BOUNDARY_LABELS: tuple[str, ...] = (
+    *_EMPTY_BUY_STUB_LABELS,
+    "订单截图", "领券", "下单", "券后", "凑单", "实付",
+)
+_BUY_STUB_SPACE = r"[ \t\u3000]*"
+
+
+def _buy_stub_label_pattern(labels: tuple[str, ...]) -> str:
+    parts = [re.escape(label) for label in labels if label != "订单截图"]
+    parts.append(
+        r"订单截图"
+        + _BUY_STUB_SPACE
+        + r"(?:[\(（]"
+        + _BUY_STUB_SPACE
+        + r"点击放大"
+        + _BUY_STUB_SPACE
+        + r"[\)）])?"
+    )
+    return "|".join(sorted(parts, key=len, reverse=True))
+
+
+_EMPTY_BUY_STUB_LABEL_PATTERN = _buy_stub_label_pattern(_EMPTY_BUY_STUB_LABELS)
+_EMPTY_BUY_STUB_BOUNDARY_PATTERN = _buy_stub_label_pattern(_EMPTY_BUY_STUB_BOUNDARY_LABELS)
+_EMPTY_BUY_STUB_RE = re.compile(
+    rf"(?:{_EMPTY_BUY_STUB_LABEL_PATTERN}){_BUY_STUB_SPACE}[:：]{_BUY_STUB_SPACE}"
+    rf"(?=(?:[;；]|\r?$|(?:{_EMPTY_BUY_STUB_BOUNDARY_PATTERN}){_BUY_STUB_SPACE}[:：]))",
+    re.MULTILINE,
+)
+_BUY_STUB_SEP_RUN_RE = re.compile(rf"{_BUY_STUB_SPACE}([;；])(?:{_BUY_STUB_SPACE}[;；])+{_BUY_STUB_SPACE}")
+_BUY_STUB_SEP_PAD_RE = re.compile(rf"{_BUY_STUB_SPACE}([;；]){_BUY_STUB_SPACE}")
+_BUY_STUB_EXTRA_SPACE_RE = re.compile(r"[ \t\u3000]{2,}")
+
+
+def strip_empty_buy_step_stubs(text: Any) -> str:
+    """Remove empty buy-step labels left after URLs/short links are stripped."""
+    if text is None:
+        return ""
+    value = text if isinstance(text, str) else str(text)
+    value = _EMPTY_BUY_STUB_RE.sub("", value)
+    value = _BUY_STUB_SEP_RUN_RE.sub(r"\1", value)
+    value = _BUY_STUB_SEP_PAD_RE.sub(r"\1", value)
+    value = _BUY_STUB_EXTRA_SPACE_RE.sub(" ", value)
+    return value.strip(" \t\r\n\u3000;；")
+
 _GIFT_MARKERS: tuple[str, ...] = (
     "赠送", "附赠", "满赠", "加赠", "买赠", "再送", "还送", "加送", "满送", "买送",
     "白送", "拍送", "赠",

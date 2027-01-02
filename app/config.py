@@ -527,24 +527,31 @@ DEFAULT_STEAL_NOISE_BLOCKLIST: tuple[str, ...] = (
 _STEAL_BOOL_KEYS = frozenset({
     "enabled", "webhook_enabled", "broadcast_tg", "broadcast_wecom",
 })
+STEAL_RADAR_MODES = frozenset({"strict", "scored"})
 _STEAL_INT_BOUNDS: dict[str, tuple[int, int, int]] = {
     "poll_interval_seconds": (60, 3600, 180),
     "rank_limit": (1, 30, 20),
     "daily_eval_cap": (0, 1000, 120),
     "daily_push_cap": (0, 100, 15),
+    "score_min": (7, 10, 8),
+    "score_hourly_cap": (0, 60, 10),
+    "score8_interval_minutes": (0, 120, 15),
+    "score8_category_hourly_cap": (0, 20, 2),
 }
 _STEAL_LIST_KEYS = frozenset({
     "exclude_keywords", "trigger_keywords", "noise_blocklist",
+    "bypass_trigger_sources",
 })
 _STEAL_WORD_LIST_MAX_ITEMS = 200
 _STEAL_WORD_LIST_MAX_LEN = 80
 KNOWN_STEAL_KEYS = frozenset(
-    _STEAL_BOOL_KEYS | set(_STEAL_INT_BOUNDS) | _STEAL_LIST_KEYS
+    _STEAL_BOOL_KEYS | set(_STEAL_INT_BOUNDS) | _STEAL_LIST_KEYS | {"mode"}
 )
 
 
 def _default_steal_radar() -> dict[str, Any]:
     return {
+        "mode": "strict",
         "enabled": False,
         "webhook_enabled": True,
         "poll_interval_seconds": 180,
@@ -556,6 +563,11 @@ def _default_steal_radar() -> dict[str, Any]:
         "exclude_keywords": [],
         "trigger_keywords": list(DEFAULT_STEAL_TRIGGER_KEYWORDS),
         "noise_blocklist": list(DEFAULT_STEAL_NOISE_BLOCKLIST),
+        "score_min": 8,
+        "score_hourly_cap": 10,
+        "score8_interval_minutes": 15,
+        "score8_category_hourly_cap": 2,
+        "bypass_trigger_sources": [],
     }
 
 
@@ -610,6 +622,12 @@ def _parse_steal_radar(raw: Any) -> tuple[dict[str, Any], list[str], dict[str, A
             meta["unknown_keys"].add(key)
             warnings.append(f"steal_radar.{key}: 未知字段，已忽略")
             continue
+        if key == "mode":
+            if isinstance(value, str) and value.strip().lower() in STEAL_RADAR_MODES:
+                radar["mode"] = value.strip().lower()
+            else:
+                warnings.append("steal_radar.mode: 需为 strict/scored，已保留默认")
+            continue
         if key in _STEAL_BOOL_KEYS:
             if isinstance(value, bool):
                 radar[key] = value
@@ -656,7 +674,10 @@ def _validate_steal_radar_types(value: Any) -> None:
         key = raw_key.strip()
         if key not in KNOWN_STEAL_KEYS:
             raise ValueError(f"关键字段错误：steal_radar.{key} 为未知字段")
-        if key in _STEAL_BOOL_KEYS:
+        if key == "mode":
+            if not isinstance(item, str) or item.strip().lower() not in STEAL_RADAR_MODES:
+                raise ValueError("关键字段类型错误：steal_radar.mode 需为 strict/scored")
+        elif key in _STEAL_BOOL_KEYS:
             if not isinstance(item, bool):
                 raise ValueError(f"关键字段类型错误：steal_radar.{key} 需为布尔值")
         elif key in _STEAL_INT_BOUNDS:
