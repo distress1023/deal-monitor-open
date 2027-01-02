@@ -61,9 +61,9 @@ class PublicPriceTests(unittest.IsolatedAsyncioTestCase):
                                                custom_categories=_rules().custom_categories)
                 self.assertTrue(blocked())
                 b.local_days = 3
-                self.assertFalse(blocked())
+                self.assertTrue(blocked())
                 b.local_days, b.cohort_days = 0, 3
-                self.assertFalse(blocked())
+                self.assertTrue(blocked())
                 b.cohort_days = 0
                 calc.ok = False
                 self.assertFalse(blocked())

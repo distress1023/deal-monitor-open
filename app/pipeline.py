@@ -19,6 +19,7 @@ from app.benchmark import (
     BenchmarkSnapshot,
     LocalStats,
     COLD_START_MIN_DAYS,
+    COHORT_DROP_RATIO,
     quote_baseline,
     XianbaoPriceClient,
     append_price_history_quote,
@@ -172,24 +173,69 @@ class AnalysisOutcome:
     steps_reprice_candidate: bool = False
 
 
+def _positive_finite_float(val: Any) -> float | None:
+    """Return a finite positive float, rejecting None/bool/NaN/Inf and invalid types."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or f <= 0:
+        return None
+    return f
+
+
 def cold_public_blocked(outcome: AnalysisOutcome, *, db_path, now, baselines, custom_categories) -> bool:
     """Gate only the final public copies, never the private candidate or its ledger."""
     calc = outcome.calc
     kind = getattr(outcome.notification, "kind", None)
-    if not kind or not calc or not calc.ok or calc.effective_unit_price is None:
+    if not kind or not calc or not calc.ok:
         return False
-    if kind != "price_drop" and "cold_history_low" not in (getattr(outcome.classification, "reasons", None) or ()):
+    eff = _positive_finite_float(calc.effective_unit_price)
+    if eff is None:
+        return False
+    reasons = getattr(outcome.classification, "reasons", None) or ()
+    if kind != "price_drop" and "cold_history_low" not in reasons:
         return False
     baseline = quote_baseline(calc, baselines, custom_categories)
-    if baseline is None or calc.effective_unit_price < baseline:
-        return False
     bench = outcome.benchmark
     if bench is not None:
-        return max(bench.local_days or 0, bench.cohort_days or 0) < COLD_START_MIN_DAYS
-    # Partial quotes may have a usable unit price but bypass normal classification.
-    if query_local_stats(db_path, calc=calc, now=now).days >= COLD_START_MIN_DAYS:
+        local_days = int(getattr(bench, "local_days", 0) or 0)
+        cohort_days = int(getattr(bench, "cohort_days", 0) or 0)
+        local_median = getattr(bench, "median_unit", None)
+        cohort_median = getattr(bench, "cohort_median_unit", None)
+    else:
+        local_stats = query_local_stats(db_path, calc=calc, now=now)
+        local_days = int(getattr(local_stats, "days", 0) or 0)
+        local_median = getattr(local_stats, "median_unit", None)
+        cohort_days = 0
+        cohort_median = None
+        if local_days < COLD_START_MIN_DAYS:
+            cohort_stats = query_cohort_local_stats(db_path, calc=calc, now=now)
+            cohort_days = int(getattr(cohort_stats, "days", 0) or 0)
+            cohort_median = getattr(cohort_stats, "median_unit", None)
+
+    # Cold-start (0-2 completed days): preserve v1.1.26 behavior.
+    if max(local_days, cohort_days) < COLD_START_MIN_DAYS:
+        return baseline is not None and eff >= float(baseline)
+
+    # Mature layers: only price_drop public copies are gated; pure cold_history_low
+    # keeps its historical v1.1.26 behavior.
+    if kind != "price_drop":
         return False
-    return query_cohort_local_stats(db_path, calc=calc, now=now).days < COLD_START_MIN_DAYS
+    # Strictly mirror classify_alert without Layer 1 -> Layer 2 fallback.
+    if local_days >= COLD_START_MIN_DAYS:
+        med = _positive_finite_float(local_median)
+        if med is not None:
+            return eff > med * 0.90 + 1e-9
+        return baseline is not None and eff >= float(baseline)
+    if cohort_days >= COLD_START_MIN_DAYS:
+        cmed = _positive_finite_float(cohort_median)
+        if cmed is not None:
+            return eff > cmed * COHORT_DROP_RATIO + 1e-9
+        return baseline is not None and eff >= float(baseline)
+    return False
 
 
 def _strong_signal(deal: RawDeal) -> bool:
