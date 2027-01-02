@@ -26,6 +26,7 @@ from app.config import RuleSet
 from app.deal_validation import (
     detect_pre_model_price_conflict,
     global_product_exclusion_reason,
+    strip_empty_buy_step_stubs,
     validate_steal_text_grounding,
 )
 from app.db import (
@@ -359,7 +360,7 @@ def _has_trigger_or_signal(candidate: dict[str, Any], radar: dict[str, Any]) -> 
             bypass = {str(item).strip().lower() for item in raw_bypass if str(item).strip()}
         else:
             bypass = set()
-        if source in _TRIGGER_SOURCES and source in bypass and has_price:
+        if source in bypass and has_price:
             return True
     if source in _TRIGGER_SOURCES:
         raw_keywords = radar.get("trigger_keywords")
@@ -747,6 +748,26 @@ def _escape_alert_field(value: Any, limit: int) -> str:
     return html.escape(text, quote=True)
 
 
+def _dedupe_brand_prefix(brand: str, item: str) -> str:
+    """Return raw brand/item text without a duplicated brand prefix in item."""
+    brand_text = str(brand or "").strip()
+    item_text = str(item or "").strip()
+    if brand_text and item_text:
+        brand_cf = unicodedata.normalize("NFKC", brand_text).casefold()
+        item_cf = unicodedata.normalize("NFKC", item_text).casefold()
+        if item_cf.startswith(brand_cf):
+            idx = len(brand_cf)
+            ascii_alnum = "abcdefghijklmnopqrstuvwxyz0123456789"
+            has_ascii_boundary_conflict = (
+                idx < len(item_cf)
+                and brand_cf[-1] in ascii_alnum
+                and item_cf[idx] in ascii_alnum
+            )
+            if not has_ascii_boundary_conflict:
+                return item_text
+    return " ".join(part for part in (brand_text, item_text) if part)
+
+
 def build_steal_tg_html(alert: dict[str, Any], candidate: dict[str, Any], *, source_url: str) -> str:
     """Public pure HTML steal alert (escaped fields, status disclaimer, no callbacks)."""
     _ = source_url
@@ -754,15 +775,16 @@ def build_steal_tg_html(alert: dict[str, Any], candidate: dict[str, Any], *, sou
     badge = STEAL_TYPE_LABELS.get(deal_type, "🚨 全品类大漏")
     score = alert.get("score")
     has_score = isinstance(score, int) and not isinstance(score, bool)
-    brand = _escape_alert_field(alert.get("brand"), 40)
-    item = _escape_alert_field(alert.get("item_name"), 80)
+    raw_brand = str(alert.get("brand") or "")
+    raw_item = str(alert.get("item_name") or "")
+    brand_item = _escape_alert_field(_dedupe_brand_prefix(raw_brand, raw_item), 120)
     cat = _escape_alert_field(alert.get("category_tag"), 30)
     price = _escape_alert_field(alert.get("price_highlight"), 90)
     why = _escape_alert_field(alert.get("why_worth"), 180)
-    how = _escape_alert_field(alert.get("how_to_buy"), 180)
+    how = _escape_alert_field(strip_empty_buy_step_stubs(alert.get("how_to_buy") or ""), 180)
     source_label = html.escape(_source_label(candidate.get("source")), quote=True)
     published = _escape_alert_field(candidate.get("published_text"), 30)
-    title = f"【大漏】 {brand} {item}".strip() if has_score else f"{badge}｜{cat} · {brand} {item}".strip("｜ ·")
+    title = f"【大漏】 {brand_item}".strip() if has_score else f"{badge}｜{cat} · {brand_item}".strip("｜ ·")
     lines = [f"<b>{title}</b>", ""]
     if has_score:
         lines.append(f"▸ <b>好价评分</b>：{score} 分")

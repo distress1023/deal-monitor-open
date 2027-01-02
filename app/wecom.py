@@ -2518,6 +2518,26 @@ class WeComClient:
 # ---------------------------------------------------------------------------
 # Synthetic sanitized previews (explicitly marked mock data; not sent)
 # ---------------------------------------------------------------------------
+def _steal_title_brand_item(brand_text: str, item_text: str) -> str:
+    """Deduplicate a brand prefix in WeCom steal titles using the same rules as TG."""
+    brand_value = str(brand_text or "").strip()
+    item_value = str(item_text or "").strip()
+    if brand_value and item_value:
+        brand_cf = unicodedata.normalize("NFKC", brand_value).casefold()
+        item_cf = unicodedata.normalize("NFKC", item_value).casefold()
+        if item_cf.startswith(brand_cf):
+            idx = len(brand_cf)
+            ascii_alnum = "abcdefghijklmnopqrstuvwxyz0123456789"
+            has_ascii_boundary_conflict = (
+                idx < len(item_cf)
+                and brand_cf[-1] in ascii_alnum
+                and item_cf[idx] in ascii_alnum
+            )
+            if not has_ascii_boundary_conflict:
+                return item_value
+    return " ".join(part for part in (brand_value, item_value) if part)
+
+
 def render_wecom_steal_card(
     alert: dict[str, Any], *, url: str | None = None
 ) -> dict[str, Any] | None:
@@ -2537,11 +2557,9 @@ def render_wecom_steal_card(
     }.get(deal_type, "🚨 全品类大漏")
     if has_score:
         badge = "【大漏】"
-    name_parts = [
-        _wecom_plain(alert.get("brand") or ""),
-        _wecom_plain(alert.get("item_name") or alert.get("title") or ""),
-    ]
-    name = " ".join(p for p in name_parts if p) or "好价线索"
+    brand_text = _wecom_plain(alert.get("brand") or "")
+    item_text = _wecom_plain(alert.get("item_name") or alert.get("title") or "")
+    name = _steal_title_brand_item(brand_text, item_text) or "好价线索"
     category_tag = _wecom_plain(alert.get("category_tag") or "")
     title_plain = badge + "｜" + (f"{category_tag} · " if category_tag else "") + name
     title = truncate_utf8(title_plain, WECOM_TITLE_MAX_BYTES)
@@ -2554,7 +2572,7 @@ def render_wecom_steal_card(
     why_text = _wecom_plain(alert.get("why_worth") or "")
     if why_text:
         lines.append("值得看：" + why_text)
-    buy_text = _wecom_plain(alert.get("how_to_buy") or "")
+    buy_text = _wecom_plain(strip_empty_buy_step_stubs(alert.get("how_to_buy") or ""))
     if buy_text:
         lines.append("买法：" + buy_text)
     source_parts = [

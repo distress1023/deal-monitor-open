@@ -38,11 +38,11 @@ _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _FULLWIDTH_YUAN = "￥"
 
 _EMPTY_BUY_STUB_LABELS: tuple[str, ...] = (
-    "加购", "去购买", "下单链接", "领券链接", "直达链接", "购买链接", "直达购买",
+    "加购", "去购买", "下单链接", "领券链接", "直达链接", "购买链接", "直达购买", "下单",
 )
 _EMPTY_BUY_STUB_BOUNDARY_LABELS: tuple[str, ...] = (
     *_EMPTY_BUY_STUB_LABELS,
-    "订单截图", "领券", "下单", "券后", "凑单", "实付",
+    "订单截图", "领券", "券后", "凑单", "实付",
 )
 _BUY_STUB_SPACE = r"[ \t\u3000]*"
 

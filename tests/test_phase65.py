@@ -664,7 +664,7 @@ class ScoredRollingWindowTests(unittest.IsolatedAsyncioTestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_and_unchanged_steal_prompt(self):
-        self.assertEqual(app.__version__, "1.1.34")
+        self.assertEqual(app.__version__, "1.1.35")
         self.assertIn("全品类大漏鉴宝器", STEAL_SYSTEM_PROMPT)
         self.assertNotIn('"score"', STEAL_SYSTEM_PROMPT)
 
