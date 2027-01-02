@@ -526,6 +526,7 @@ DEFAULT_STEAL_NOISE_BLOCKLIST: tuple[str, ...] = (
 )
 _STEAL_BOOL_KEYS = frozenset({
     "enabled", "webhook_enabled", "broadcast_tg", "broadcast_wecom",
+    "time_bucket_quota",
 })
 STEAL_RADAR_MODES = frozenset({"strict", "scored"})
 _STEAL_INT_BOUNDS: dict[str, tuple[int, int, int]] = {
@@ -560,6 +561,7 @@ def _default_steal_radar() -> dict[str, Any]:
         "daily_push_cap": 15,
         "broadcast_tg": False,
         "broadcast_wecom": False,
+        "time_bucket_quota": False,
         "exclude_keywords": [],
         "trigger_keywords": list(DEFAULT_STEAL_TRIGGER_KEYWORDS),
         "noise_blocklist": list(DEFAULT_STEAL_NOISE_BLOCKLIST),
@@ -1095,7 +1097,7 @@ KNOWN_RULE_KEYS: frozenset[str] = frozenset(
         "require_spec_unit_in_gate", "steal_radar", "below_lower_bound_broadcast",
         "below_lower_bound_daily_public_cap", "brand_deal_cooldown_minutes",
         "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap",
-        "global_product_exclusions",
+        "global_product_exclusions", "relative_anomaly_ratio",
     }
 )
 _LIST_RULE_FIELDS = frozenset(
@@ -1123,7 +1125,7 @@ _CRITICAL_KEYS = (
         "custom_categories", "steal_radar", "below_lower_bound_daily_public_cap",
         "brand_deal_cooldown_minutes",
         "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap",
-        "global_product_exclusions",
+        "global_product_exclusions", "relative_anomaly_ratio",
     }
 )
 
@@ -1282,6 +1284,17 @@ def _validate_critical_types(data: dict[str, Any]) -> None:
         elif field_name == "brand_deal_cooldown_minutes":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError("关键字段类型错误：brand_deal_cooldown_minutes 需为整数")
+        elif field_name == "relative_anomaly_ratio":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("关键字段类型错误：relative_anomaly_ratio 需为 [0.0, 0.8] 内有限数值")
+            try:
+                rel_num = float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(
+                    "关键字段类型错误：relative_anomaly_ratio 需为 [0.0, 0.8] 内有限数值"
+                ) from None
+            if not math.isfinite(rel_num) or rel_num < 0.0 or rel_num > 0.8:
+                raise ValueError("关键字段类型错误：relative_anomaly_ratio 需为 [0.0, 0.8] 内有限数值")
         elif field_name in {
             "wecom_cover_mode", "wecom_cover_daily_cap", "wecom_cover_monthly_cap"
         }:
@@ -1341,6 +1354,9 @@ class RuleSet:
     # v1.1.14: same-category/same-brand near-price cooldown (0 = disabled, max 1440)
     brand_deal_cooldown_minutes: int = 0
     brand_deal_cooldown_warnings: list[str] = field(default_factory=list)
+    # v1.1.36: dynamic relative anomaly breaker ratio (0.0 = disabled, max 0.8)
+    relative_anomaly_ratio: float = 0.0
+    relative_anomaly_warnings: list[str] = field(default_factory=list)
     # v1.1.17: WeCom news V2 poster cover mode + conservative local upload budgets
     wecom_cover_mode: str = "off"
     wecom_cover_daily_cap: int = 200
@@ -1631,6 +1647,34 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
     wecom_cover_mode, wecom_cover_daily_cap, wecom_cover_monthly_cap = (
         _parse_wecom_cover_config(data, wecom_cover_warnings)
     )
+    relative_anomaly_warnings: list[str] = []
+    relative_anomaly_ratio = 0.0
+    if "relative_anomaly_ratio" in data:
+        raw_rel = data.get("relative_anomaly_ratio")
+        rel_value: float | None = None
+        if not isinstance(raw_rel, bool) and isinstance(raw_rel, (int, float)):
+            try:
+                rel_value = float(raw_rel)
+            except (TypeError, ValueError, OverflowError):
+                rel_value = None
+        if rel_value is None or not math.isfinite(rel_value):
+            relative_anomaly_ratio = 0.0
+            relative_anomaly_warnings.append(
+                "relative_anomaly_ratio 非法，已收敛为默认值 0.0"
+            )
+        else:
+            if rel_value < 0.0:
+                relative_anomaly_ratio = 0.0
+                relative_anomaly_warnings.append(
+                    "relative_anomaly_ratio 低于范围 [0.0, 0.8]，已收敛为 0.0"
+                )
+            elif rel_value > 0.8:
+                relative_anomaly_ratio = 0.8
+                relative_anomaly_warnings.append(
+                    "relative_anomaly_ratio 超出范围 [0.0, 0.8]，已收敛为 0.8"
+                )
+            else:
+                relative_anomaly_ratio = rel_value
     rules = RuleSet(
         version=str(data.get("version", "2")),
         hard_blacklist=_clean_str_list(data.get("hard_blacklist")),
@@ -1667,6 +1711,8 @@ def _rules_from_dict_with_meta(data: dict[str, Any]) -> tuple[RuleSet, dict[str,
         below_lower_bound_daily_public_cap=blb_cap,
         brand_deal_cooldown_minutes=brand_cooldown_minutes,
         brand_deal_cooldown_warnings=brand_cooldown_warnings,
+        relative_anomaly_ratio=relative_anomaly_ratio,
+        relative_anomaly_warnings=relative_anomaly_warnings,
         wecom_cover_mode=wecom_cover_mode,
         wecom_cover_daily_cap=wecom_cover_daily_cap,
         wecom_cover_monthly_cap=wecom_cover_monthly_cap,
@@ -1776,7 +1822,10 @@ def summarize_rules(
     if not isinstance(radar, dict):
         radar = _default_steal_radar()
     warning_list = [str(w) for w in (warnings or []) if str(w).strip()]
-    for key in ("brand_deal_cooldown_warnings", "wecom_cover_warnings"):
+    for key in (
+        "brand_deal_cooldown_warnings", "wecom_cover_warnings",
+        "relative_anomaly_warnings",
+    ):
         for internal_warning in getattr(rules, key, []) or []:
             text = str(internal_warning or "").strip()
             if text and text not in warning_list:
@@ -1824,6 +1873,9 @@ def summarize_rules(
         ),
         "brand_deal_cooldown_minutes": int(
             getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
+        ),
+        "relative_anomaly_ratio": float(
+            getattr(rules, "relative_anomaly_ratio", 0.0) or 0.0
         ),
         "wecom_cover_mode": cover_mode,
         "wecom_cover_daily_cap": cover_daily,

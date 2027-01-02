@@ -36,6 +36,7 @@ from app.db import (
     get_steal_baseline,
     is_steal_seen,
     list_dynamic_blocklist,
+    list_recent_steal_scored_metas,
     release_steal_claim,
     reserve_steal_eval,
     steal_daily_counts,
@@ -332,6 +333,29 @@ def text_indicates_dead(value: Any) -> bool:
     # Strip negated phrases before checking whether any positive dead phrase remains.
     cleaned = _DEAD_NEGATION_RE.sub(" ", text)
     return bool(_DEAD_BODY_RE.search(cleaned))
+
+
+def _effective_eval_cap(radar: dict[str, Any], now: int) -> int:
+    """Scored-mode cumulative Beijing time-bucket cap (optional, default off)."""
+    try:
+        daily_cap = max(0, int(radar.get("daily_eval_cap", 120) or 0))
+    except (TypeError, ValueError, OverflowError):
+        daily_cap = 0
+    if (
+        str(radar.get("mode") or "strict") != "scored"
+        or not bool(radar.get("time_bucket_quota", False))
+        or daily_cap <= 0
+    ):
+        return daily_cap
+    try:
+        hour = datetime.fromtimestamp(int(now), BJ_TZ).hour
+    except (TypeError, ValueError, OverflowError, OSError):
+        return daily_cap
+    if hour < 9:
+        return max(1, int(math.ceil(daily_cap * 0.15)))
+    if hour < 17:
+        return max(1, int(math.ceil(daily_cap * 0.50)))
+    return daily_cap
 
 
 def _scored_item_key(alert: dict[str, Any]) -> str:
@@ -659,6 +683,8 @@ def validate_steal_model_output(
     }
     if scored and score is not None:
         alert["score"] = score
+        if score >= 9 and raw.get("is_mega_deal") is not True:
+            alert["score_contradiction"] = True
     return alert, "ok"
 
 
@@ -795,6 +821,8 @@ def build_steal_tg_html(alert: dict[str, Any], candidate: dict[str, Any], *, sou
     src_line = source_label + (f"｜{published}" if published else "")
     lines.append(f"▸ <b>来源</b>：{src_line}")
     lines.append("<i>状态以页面为准；请核对原文库存、规格与活动规则。</i>")
+    if bool(alert.get("score_contradiction", False)):
+        lines.append("⚠️ <i>模型评分与大漏标志矛盾，已降级仅私聊复核。</i>")
     return "\n".join(lines)
 
 
@@ -843,6 +871,7 @@ class StealRadarManager:
         self._llm_pause_until = 0
         self._last_liveness_cache: dict[str, tuple[int, str]] = {}
         self._scored_history: collections.deque[tuple[int, int, str, str]] = collections.deque()
+        self._scored_history_warmed: bool = False
 
     # ------------------------------------------------------------------ lifecycle
     def _now(self) -> int:
@@ -903,6 +932,8 @@ class StealRadarManager:
         self._pending_items.clear()
         self._queue = asyncio.Queue(maxsize=MAX_QUEUE_ITEMS)
         self._accepting = True
+        if not self._scored_history_warmed:
+            self._warm_scored_history()
         self._ensure_workers()
         if self._enable_patrol and (self._loop_task is None or self._loop_task.done()):
             self._loop_task = asyncio.create_task(self._run_patrol_loop(), name="steal-radar-loop")
@@ -953,6 +984,61 @@ class StealRadarManager:
         if not bool(new.get("enabled", False)):
             self._saw_disabled = True
         self.wake()
+
+    def _warm_scored_history(self, now: int | None = None) -> int:
+        """Restore recent scored 8-point history from pending/sending/sent queue metas."""
+        cur = int(self._now() if now is None else now)
+        since = cur - 7200
+        added = 0
+        try:
+            rows = list_recent_steal_scored_metas(self.db_path, since_ts=since)
+        except Exception:
+            logger.debug("大漏评分历史预热查询失败（已忽略）", exc_info=True)
+            self._scored_history_warmed = True
+            return 0
+        try:
+            merged: dict[tuple[int, int, str, str], None] = {}
+            for ts_raw, score_raw, cat_raw, item_raw in self._scored_history:
+                try:
+                    ts_i = int(ts_raw)
+                    score_i = int(score_raw)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if ts_i < since:
+                    continue
+                merged[(ts_i, score_i, str(cat_raw or ""), str(item_raw or ""))] = None
+            for row in rows:
+                try:
+                    ts_raw, source_raw = row
+                    ts_i = int(ts_raw)
+                    if ts_i < since:
+                        continue
+                    meta = json.loads(str(source_raw))
+                except Exception:
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                score_raw = meta.get("score")
+                if isinstance(score_raw, bool) or not isinstance(score_raw, int):
+                    continue
+                if not (1 <= score_raw <= 10):
+                    continue
+                item_key = str(meta.get("scored_item_key") or "").strip()
+                if not item_key:
+                    continue
+                cat_norm = str(meta.get("category_tag") or "").strip().casefold()
+                entry = (ts_i, score_raw, cat_norm, item_key)
+                if entry not in merged:
+                    merged[entry] = None
+                    added += 1
+            self._scored_history = collections.deque(
+                sorted(merged.keys(), key=lambda entry: (entry[0], entry[1]))
+            )
+        except Exception:
+            logger.debug("大漏评分历史预热处理失败（已忽略）", exc_info=True)
+        finally:
+            self._scored_history_warmed = True
+        return added
 
     def _operational_ready(self, snapshot: Any) -> tuple[bool, str, dict[str, Any]]:
         radar = self._radar_from_snapshot(snapshot)
@@ -1727,9 +1813,16 @@ class StealRadarManager:
             if int(latest_radar.get("daily_push_cap", 15) or 0) <= 0 or counts["push_count"] >= int(latest_radar.get("daily_push_cap", 15)):
                 self._skip("quota_push_cap")
                 return {"ok": False, "reason": "quota_push_cap"}
-            if int(latest_radar.get("daily_eval_cap", 120) or 0) <= 0 or counts["eval_count"] >= int(latest_radar.get("daily_eval_cap", 120)):
-                self._skip("quota_eval_cap")
-                return {"ok": False, "reason": "quota_eval_cap"}
+            daily_eval_cap_pre = int(latest_radar.get("daily_eval_cap", 120) or 0)
+            eff_eval_cap_pre = _effective_eval_cap(latest_radar, now)
+            if daily_eval_cap_pre <= 0 or counts["eval_count"] >= eff_eval_cap_pre:
+                eval_skip = (
+                    "quota_time_bucket_cap"
+                    if daily_eval_cap_pre > 0 and eff_eval_cap_pre < daily_eval_cap_pre
+                    else "quota_eval_cap"
+                )
+                self._skip(eval_skip)
+                return {"ok": False, "reason": eval_skip}
             llm_cap = int(getattr(self.settings, "daily_llm_cap", 600) or 0)
             if llm_cap <= 0 or llm_calls >= llm_cap:
                 self._skip("quota_llm_cap")
@@ -1796,19 +1889,28 @@ class StealRadarManager:
                 if not allowed:
                     quota_state["reason"] = reason_q or "disabled"
                     return False, 0, 0, False
+                daily_cap_q = int(radar_q.get("daily_eval_cap", 120) or 0)
+                eff_cap_q = _effective_eval_cap(radar_q, now_q)
                 result = reserve_steal_eval(
                     self.db_path,
                     identity=identity,
                     holder=holder,
                     day=beijing_day(now_q),
-                    eval_cap=int(radar_q.get("daily_eval_cap", 120) or 0),
+                    eval_cap=eff_cap_q,
                     push_cap=int(radar_q.get("daily_push_cap", 15) or 0),
                     llm_cap=int(getattr(self.settings, "daily_llm_cap", 600) or 0),
                     now=now_q,
                     allowed=True,
                 )
                 if not result.get("ok"):
-                    quota_state["reason"] = "quota_" + str(result.get("reason") or "denied")
+                    reason_name = str(result.get("reason") or "denied")
+                    if (
+                        reason_name == "eval_cap"
+                        and daily_cap_q > 0
+                        and eff_cap_q < daily_cap_q
+                    ):
+                        reason_name = "time_bucket_cap"
+                    quota_state["reason"] = "quota_" + reason_name
                     return False, int(result.get("llm_calls", 0) or 0), int(result.get("llm_cap", 0) or 0), False
                 return True, int(result.get("llm_calls", 0) or 0), int(result.get("llm_cap", 0) or 0), False
 
@@ -1886,6 +1988,8 @@ class StealRadarManager:
             cat_norm = str(alert.get("category_tag") or "").strip().casefold()
             item_key = _scored_item_key(alert)
             if scored_alert:
+                if not self._scored_history_warmed:
+                    self._warm_scored_history(now_confirm)
                 while self._scored_history and self._scored_history[0][0] < now_confirm - 7200:
                     self._scored_history.popleft()
                 if int(score) < 9:
@@ -1947,8 +2051,9 @@ class StealRadarManager:
                 self._skip("expired")
                 return {"ok": False, "reason": "expired"}
             # Optional public candidates: only constructed when enabled at confirm time.
+            score_contradiction = bool(alert.get("score_contradiction", False))
             broadcasts: list[dict[str, Any]] = []
-            if bool(radar2.get("broadcast_tg", False)):
+            if bool(radar2.get("broadcast_tg", False)) and not score_contradiction:
                 for chat_id in list(getattr(self.settings, "tg_broadcast_chat_ids", ()) or ()):
                     try:
                         b_chat = int(chat_id)
@@ -1961,7 +2066,7 @@ class StealRadarManager:
                         "expires_at": expires_at,
                     })
             wecom_notification: dict[str, Any] | None = None
-            if bool(radar2.get("broadcast_wecom", False)):
+            if bool(radar2.get("broadcast_wecom", False)) and not score_contradiction:
                 ctx = steal_wecom_context(
                     self.settings, self.wecom_client, enabled=True
                 )
@@ -2005,6 +2110,10 @@ class StealRadarManager:
                     1200,
                 ),
             }
+            if scored_alert:
+                meta_persist["score"] = int(score)
+                meta_persist["category_tag"] = str(alert.get("category_tag") or "")
+                meta_persist["scored_item_key"] = item_key
             # Final confirm gate uses latest switch/exclude/dynamic (DB-level checks also).
             final_snap = self._latest_snapshot(snapshot)
             final_rules = getattr(final_snap, "rules", None) if final_snap is not None else None
@@ -2093,6 +2202,8 @@ class StealRadarManager:
             "eval_today": int(counts.get("eval_count", 0)),
             "push_today": int(counts.get("push_count", 0)),
             "daily_eval_cap": int(radar.get("daily_eval_cap", 120) or 0),
+            "time_bucket_quota": bool(radar.get("time_bucket_quota", False)),
+            "effective_eval_cap": _effective_eval_cap(radar, current),
             "daily_push_cap": int(radar.get("daily_push_cap", 15) or 0),
             "skips": dict(sorted(self._skips.items())),
             "congestion_dropped": int(self._congestion_dropped),

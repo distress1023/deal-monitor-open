@@ -2309,6 +2309,10 @@ class WeComClient:
                 )
             except asyncio.CancelledError:
                 raise
+            except httpx.ConnectTimeout:
+                return _upload_result("ambiguous", "wecom_cover_connect_timeout")
+            except httpx.ReadTimeout:
+                return _upload_result("ambiguous", "wecom_cover_read_timeout")
             except httpx.TimeoutException:
                 return _upload_result("ambiguous", "wecom_cover_timeout")
             except httpx.HTTPError:

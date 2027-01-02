@@ -262,6 +262,7 @@ class RuntimeRulesSnapshot:
     steal_radar: dict[str, Any] = field(default_factory=dict)
     below_lower_bound_broadcast: bool = False
     below_lower_bound_daily_public_cap: int = 3
+    relative_anomaly_ratio: float = 0.0
     brand_deal_cooldown_minutes: int = 0
     disabled_categories: tuple[str, ...] = ()
     wecom_cover_mode: str = "off"
@@ -315,6 +316,7 @@ def _collect_rule_warnings(rules: RuleSet) -> list[str]:
         + list(getattr(rules, "brand_deal_cooldown_warnings", []) or [])
         + list(getattr(rules, "wecom_cover_warnings", []) or [])
         + list(getattr(rules, "global_product_exclusions_warnings", []) or [])
+        + list(getattr(rules, "relative_anomaly_warnings", []) or [])
     ):
         text = str(item or "").strip()
         if text and text not in seen:
@@ -424,6 +426,9 @@ def _make_rules_snapshot(
         below_lower_bound_daily_public_cap=int(
             getattr(rules, "below_lower_bound_daily_public_cap", 3) or 0
         ),
+        relative_anomaly_ratio=float(
+            getattr(rules, "relative_anomaly_ratio", 0.0) or 0.0
+        ),
         brand_deal_cooldown_minutes=int(
             getattr(rules, "brand_deal_cooldown_minutes", 0) or 0
         ),
@@ -468,6 +473,7 @@ def _publish_rules_snapshot(
     app.state.steal_radar = snapshot.steal_radar
     app.state.below_lower_bound_broadcast = snapshot.below_lower_bound_broadcast
     app.state.below_lower_bound_daily_public_cap = snapshot.below_lower_bound_daily_public_cap
+    app.state.relative_anomaly_ratio = snapshot.relative_anomaly_ratio
     app.state.brand_deal_cooldown_minutes = snapshot.brand_deal_cooldown_minutes
     app.state.wecom_cover_mode = snapshot.wecom_cover_mode
     app.state.wecom_cover_daily_cap = snapshot.wecom_cover_daily_cap
@@ -682,6 +688,7 @@ def _validate_reload_transition(
         ("require_spec_unit_in_gate", False),
         ("below_lower_bound_broadcast", False),
         ("below_lower_bound_daily_public_cap", 3),
+        ("relative_anomaly_ratio", 0.0),
         ("brand_deal_cooldown_minutes", 0),
     ):
         if field_name in new_present:
@@ -1052,6 +1059,8 @@ def _reprice_improved(outcome: Any) -> bool:
 
 def _reprice_contradicts(outcome: Any) -> bool:
     """True when reprice supplies explicit counter-evidence; never keep stale initial."""
+    if getattr(outcome, "relative_anomaly", False):
+        return True
     decision = str(getattr(outcome, "decision", "") or "")
     reason = str(getattr(outcome, "reason", "") or "")
     if decision == DECISION_DROPPED_UNPRICEABLE and reason in PRICE_CONFLICT_REASONS:
@@ -1814,6 +1823,7 @@ async def _process_pending_event(
     notification: dict[str, Any] | None = None
     card_snapshot: dict[str, Any] | None = None
     blb_flag = False
+    is_relative_anomaly = bool(getattr(outcome, "relative_anomaly", False))
     if outcome.notification is not None:
         payload = outcome.notification
         blb_flag = bool(getattr(payload, "below_lower_bound", False))
@@ -1896,7 +1906,9 @@ async def _process_pending_event(
                             getattr(deal, "title", "") or "",
                             " ".join(safe_steps),
                         )
-                if getattr(media, "buy_url", None):
+                if getattr(media, "buy_url", None) and not bool(
+                    getattr(outcome.notification, "below_lower_bound", False)
+                ):
                     snapshot["buy_url"] = media.buy_url
             if purchase_suppressed:
                 snapshot["purchase_rejected"] = 1
@@ -1928,6 +1940,7 @@ async def _process_pending_event(
     broadcast_notifications: list[dict[str, Any]] = []
     if (
         not public_blocked
+        and not is_relative_anomaly
         and card_snapshot is not None
         and notification is not None
         and runtime.tg_broadcast_chat_ids
@@ -1957,6 +1970,8 @@ async def _process_pending_event(
     wecom_client = getattr(app.state, "wecom_client", None)
     if public_blocked:
         wecom_cancel_reason = "cold_baseline"
+    elif is_relative_anomaly:
+        wecom_cancel_reason = "relative_anomaly_private_only"
     elif notification is not None:
         notification_kind = str(notification.get("kind") or "")
         if card_snapshot is not None and (
@@ -2106,7 +2121,11 @@ async def _process_pending_event(
             watch_seen_for_deal=watch_seen_for_deal,
             watch_direct=watch_direct,
             below_lower_bound=blb_flag,
-            blb_public_enabled=bool(getattr(runtime_rules, "below_lower_bound_broadcast", False)),
+            blb_public_enabled=(
+                False
+                if is_relative_anomaly
+                else bool(getattr(runtime_rules, "below_lower_bound_broadcast", False))
+            ),
             blb_public_cap=int(
                 getattr(runtime_rules, "below_lower_bound_daily_public_cap", 3) or 0
             ),
@@ -2380,7 +2399,7 @@ async def lifespan(app: FastAPI):
     app.state.wecom_client = wecom_client
     wecom_summary = wecom_status(settings, client_available=wecom_client is not None)
 
-    logger.info("deal-monitor v1.1.35 启动（version=%s）", __version__)
+    logger.info("deal-monitor v1.1.36 启动（version=%s）", __version__)
     logger.info(
         "配置：DRY_RUN=%s（%s）| TZ=%s | DB=%s | 日志目录=%s",
         settings.dry_run,
@@ -2738,7 +2757,7 @@ def create_app(
     app = FastAPI(
         title="deal-monitor",
         version=__version__,
-        description="v1.1.35: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
+        description="v1.1.36: local gates -> DeepSeek extraction -> deterministic pricing -> immutable ledger -> native photo cards -> TG private cards + WeCom self-built app public cards (multi-line news/textcard + optional V2 poster cover with public reference market) -> personal purchase ledger, public xianbao search/rank/coupons, community consensus, natural-language buy ledger, monthly report, region/user hardening",
         lifespan=lifespan,
     )
     app.state.settings = settings or load_settings()

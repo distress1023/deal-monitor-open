@@ -171,6 +171,7 @@ class AnalysisOutcome:
     brand_cooldown_precheck: bool = False
     brand_cooldown_minutes: int = 0
     steps_reprice_candidate: bool = False
+    relative_anomaly: bool = False
 
 
 def _positive_finite_float(val: Any) -> float | None:
@@ -328,6 +329,11 @@ def persist_analysis_side_effects(
     calc = outcome.calc
     if calc is None:
         return outcome
+    if (
+        getattr(outcome, "relative_anomaly", False)
+        or bool(getattr(getattr(outcome, "notification", None), "below_lower_bound", False))
+    ):
+        return outcome
     resolved_custom = _resolved_custom_categories(rules, custom_categories)
     if global_product_exclusion_reason(
         title=getattr(deal, "title", "") or "",
@@ -370,6 +376,7 @@ def persist_analysis_side_effects(
         and calc.order_total_known
         and calc.ledger_eligible
         and not calc.display_only
+        and outcome.decision == DECISION_ANALYZED
     ):
         try:
             action, price_id = append_price_history_quote(
@@ -474,17 +481,29 @@ def _prepare_below_lower_bound_alert(
     region_province: str,
     region_city: str,
     region_hard_filter: bool,
+    override_unit_price: float | None = None,
 ) -> tuple[NotificationPayload | None, str]:
     """Build the private below-lower-bound warning; never ledger/memory/purchase."""
-    if calc.out_of_range_side != "below_low":
-        return None, ""
-    computed = calc.computed_unit_price
-    if not (
-        isinstance(computed, (int, float))
-        and math.isfinite(float(computed))
-        and float(computed) > 0
-    ):
-        return None, ";below_lower_bound_not_queued:non_finite_price"
+    computed: Any
+    if override_unit_price is not None:
+        if not (
+            isinstance(override_unit_price, (int, float))
+            and not isinstance(override_unit_price, bool)
+            and math.isfinite(float(override_unit_price))
+            and float(override_unit_price) > 0
+        ):
+            return None, ";below_lower_bound_not_queued:non_finite_price"
+        computed = float(override_unit_price)
+    else:
+        if calc.out_of_range_side != "below_low":
+            return None, ""
+        computed = calc.computed_unit_price
+        if not (
+            isinstance(computed, (int, float))
+            and math.isfinite(float(computed))
+            and float(computed) > 0
+        ):
+            return None, ";below_lower_bound_not_queued:non_finite_price"
     if not calc.brand or not calc.series_or_product or not calc.standard_unit_label:
         return None, ";below_lower_bound_not_queued:missing_identity"
     if dry_run:
@@ -544,6 +563,15 @@ def _prepare_below_lower_bound_alert(
     snapshot["tier"] = "below_lower_bound"
     snapshot["card_kind"] = "below_lower_bound"
     snapshot["order_total_known"] = 0
+    for _money_key in (
+        "cash_total_cents",
+        "rebate_cash_cents",
+        "effective_total_cents",
+        "cash_unit_price",
+        "effective_unit_price",
+        "total_standard_units",
+    ):
+        snapshot[_money_key] = None
     # Never expose a direct-purchase action/link on below-lower-bound warnings.
     snapshot["buy_url"] = None
     html_text = render_card_caption(snapshot, how_open=True)
@@ -932,7 +960,19 @@ async def evaluate_analysis(
         }
         or (calc.invalid_reason == "missing_spec" and _calc_detail.startswith("roll_paper_"))
     )
+    rel_ratio = float(getattr(rules, "relative_anomaly_ratio", 0.0) or 0.0)
+    _defer_memory_check = (
+        not _memory_blocked
+        and calc.ok
+        and calc.order_total_known
+        and calc.ledger_eligible
+        and not calc.display_only
+        and 0.0 < rel_ratio <= 0.8
+    )
+    memory_compare: dict[str, Any] | None = None
     if _memory_blocked:
+        memory_compare = None
+    elif _defer_memory_check:
         memory_compare = None
     elif persist:
         memory_compare = _record_memory_compare(
@@ -1150,6 +1190,67 @@ async def evaluate_analysis(
     benchmark = build_benchmark_snapshot(
         local_stats, calc=calc, xianbao=xianbao_market, cohort_stats=cohort_stats
     )
+    if _defer_memory_check:
+        active_ref: float | None = None
+        if int(getattr(local_stats, "days", 0) or 0) >= COLD_START_MIN_DAYS:
+            active_ref = _positive_finite_float(benchmark.median_unit)
+        elif int(getattr(cohort_stats, "days", 0) or 0) >= COLD_START_MIN_DAYS:
+            active_ref = _positive_finite_float(benchmark.cohort_median_unit)
+        else:
+            rel_baselines = (
+                cold_start_baselines
+                if cold_start_baselines is not None
+                else (
+                    dict(getattr(rules, "cold_start_baselines", {}) or {})
+                    if rules is not None
+                    else None
+                )
+            )
+            active_ref = _positive_finite_float(
+                quote_baseline(calc, rel_baselines, resolved_custom)
+            )
+        eff = _positive_finite_float(calc.effective_unit_price)
+        if (
+            eff is not None
+            and active_ref is not None
+            and eff < active_ref * rel_ratio
+        ):
+            blb_notification, blb_reason = _prepare_below_lower_bound_alert(
+                db_path,
+                deal=deal,
+                analysis=analysis,
+                calc=calc,
+                now=now,
+                dry_run=dry_run,
+                chat_id=chat_id,
+                region_blocked=region_blocked,
+                region_province=region_province,
+                region_city=region_city,
+                region_hard_filter=region_hard_filter,
+                override_unit_price=eff,
+            )
+            return AnalysisOutcome(
+                decision=DECISION_DROPPED_UNPRICEABLE,
+                reason=(
+                    f"relative_anomaly_below_ref:eff={eff:.4f}"
+                    f"<ref={active_ref:.4f}*{rel_ratio:.2f}{blb_reason}"
+                ),
+                calc=calc,
+                benchmark=benchmark,
+                notification=blb_notification,
+                relative_anomaly=True,
+                **meta,
+            )
+        if persist:
+            memory_compare = _record_memory_compare(
+                db_path, deal=deal, analysis=analysis, calc=calc, now=now,
+                event_id=event_id, custom_categories=resolved_custom, rules=rules,
+            )
+        else:
+            memory_compare = _preview_memory_compare(
+                db_path, deal=deal, analysis=analysis, calc=calc, now=now,
+                custom_categories=resolved_custom, rules=rules,
+            )
     category_state = None
     try:
         category_state = get_effective_category_state(db_path, calc.category, now)

@@ -3750,6 +3750,43 @@ def steal_daily_counts(db_path: str | Path, now: int | None = None) -> dict[str,
     }
 
 
+def list_recent_steal_scored_metas(
+    db_path: str | Path, *, since_ts: int, limit: int = 500
+) -> list[tuple[int, str]]:
+    """Read-only recent primary steal_alert metas for scored-history warm-up."""
+    try:
+        limit_i = max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        limit_i = 500
+    if limit_i <= 0:
+        return []
+    since = int(since_ts)
+    with closing(connect(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT created_at, source
+            FROM notify_queue
+            WHERE kind = 'steal_alert'
+              AND status IN ('pending', 'sending', 'sent')
+              AND created_at >= ?
+              AND source IS NOT NULL
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?
+            """,
+            (since, limit_i),
+        ).fetchall()
+    out: list[tuple[int, str]] = []
+    for row in rows:
+        try:
+            ts = int(row["created_at"])
+        except (TypeError, ValueError, IndexError):
+            continue
+        source = row["source"]
+        if isinstance(source, str):
+            out.append((ts, source))
+    return out
+
+
 def reserve_steal_eval(
     db_path: str | Path,
     *,
