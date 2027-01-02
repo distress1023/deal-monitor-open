@@ -217,9 +217,9 @@ class ThreeLayerComparisonTests(unittest.TestCase):
             tier=cls.tier, calc=cur_calc, analysis=cur_analysis, benchmark=benchmark,
             deal=cur_deal, history_low="", classification=cls,
         )
-        self.assertIn("🟢 <b>常规好价", card)
+        self.assertIn("🟢 <b>日常好价", card)
         self.assertIn("同类参考：同品类近90天有3天报价，中位数 ¥10.00", card)
-        self.assertNotIn("破底漏价", card)
+        self.assertNotIn("囤货刚需", card)
         self.assertNotIn("新低", card)
 
     def test_layer2_requires_head_brand_and_15_percent_drop(self):
@@ -346,9 +346,9 @@ class ColdBaselineSampleTests(unittest.TestCase):
             tier=cls.tier, calc=calc, analysis=analysis, benchmark=benchmark, deal=deal,
             history_low="", classification=cls,
         )
-        self.assertIn("🟢 <b>常规好价", card)
+        self.assertIn("🟢 <b>日常好价", card)
         self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥2.30/斤（本地账本积累中）", card)
-        self.assertNotIn("破底漏价", card)
+        self.assertNotIn("囤货刚需", card)
         self.assertNotIn("新低", card)
 
     def test_jierou_missing_size_097_per_100_triggers_with_warning_only_with_baseline(self):
@@ -375,10 +375,10 @@ class ColdBaselineSampleTests(unittest.TestCase):
             tier=cls.tier, calc=calc, analysis=analysis, benchmark=benchmark, deal=deal,
             history_low=deal.history_low, classification=cls,
         )
-        self.assertIn("🟢 <b>常规好价", card)
+        self.assertIn("🟢 <b>日常好价", card)
         self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥1.30/100抽（本地账本积累中）", card)
         self.assertIn("⚠️ 原文未标抽纸尺寸，请点开确认大小", card)
-        self.assertNotIn("破底漏价", card)
+        self.assertNotIn("囤货刚需", card)
         self.assertNotIn("新低", card)
         # Snapshot/photo caption carries the exact same honest reference + warning.
         snapshot = build_card_snapshot_data(
@@ -388,7 +388,7 @@ class ColdBaselineSampleTests(unittest.TestCase):
         caption = render_card_caption(snapshot)
         self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥1.30/100抽（本地账本积累中）", caption)
         self.assertIn("⚠️ 原文未标抽纸尺寸，请点开确认大小", caption)
-        self.assertNotIn("破底漏价", caption)
+        self.assertNotIn("囤货刚需", caption)
         self.assertNotIn("新低", caption)
 
     def test_vinda_roll_389_and_412_trigger_normal(self):
@@ -411,7 +411,7 @@ class ColdBaselineSampleTests(unittest.TestCase):
                 history_low="", classification=cls,
             )
             self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥5.20/斤（本地账本积累中）", card)
-            self.assertNotIn("破底漏价", card)
+            self.assertNotIn("囤货刚需", card)
             self.assertNotIn("新低", card)
 
     def test_vinda_wet_wipes_1042_and_shiyue_425_do_not_trigger(self):
@@ -521,9 +521,9 @@ class ColdBaselinePipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(out.notification)
         self.assertEqual(out.notification.kind, "normal")
         html = out.notification.html_text
-        self.assertIn("常规好价", html)
+        self.assertIn("日常好价", html)
         self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥2.30/斤（本地账本积累中）", html)
-        self.assertNotIn("破底漏价", html)
+        self.assertNotIn("囤货刚需", html)
         self.assertNotIn("新低", html)
         snap = out.notification.snapshot_data
         self.assertAlmostEqual(snap["cold_baseline_unit"], 2.30)
@@ -561,7 +561,7 @@ class ColdBaselinePipelineTests(unittest.IsolatedAsyncioTestCase):
         html = out.notification.html_text
         self.assertIn("▸ 冷启动参考：低于品类常识好价线 ¥1.30/100抽（本地账本积累中）", html)
         self.assertIn("⚠️ 原文未标抽纸尺寸，请点开确认大小", html)
-        self.assertNotIn("破底漏价", html)
+        self.assertNotIn("囤货刚需", html)
         self.assertNotIn("新低", html)
         snap = out.notification.snapshot_data
         self.assertEqual(snap["size_missing_warning"], 1)

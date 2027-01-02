@@ -138,26 +138,26 @@ class ScoredBypassSourceTests(unittest.TestCase):
 class StealBrandDedupeTests(unittest.TestCase):
     def test_tg_and_wecom_dedupe_brand_prefix_with_ascii_boundaries(self):
         cases = (
-            ("示例牌", "示例牌牙刷家庭装", "【大漏】 示例牌牙刷家庭装"),
-            ("示例牌", "软毛牙刷", "【大漏】 示例牌 软毛牙刷"),
-            ("Alpha", "alpha 无线耳机", "【大漏】 alpha 无线耳机"),
-            ("Ａｌｐｈａ", "alpha 无线耳机", "【大漏】 alpha 无线耳机"),
-            ("A", "Apple 耳机", "【大漏】 A Apple 耳机"),
-            ("Mi", "Mini 音箱", "【大漏】 Mi Mini 音箱"),
+            ("示例牌", "示例牌牙刷家庭装", "🔥 囤货刚需｜示例牌牙刷家庭装"),
+            ("示例牌", "软毛牙刷", "🔥 囤货刚需｜示例牌 软毛牙刷"),
+            ("Alpha", "alpha 无线耳机", "🔥 囤货刚需｜alpha 无线耳机"),
+            ("Ａｌｐｈａ", "alpha 无线耳机", "🔥 囤货刚需｜alpha 无线耳机"),
+            ("A", "Apple 耳机", "🔥 囤货刚需｜A Apple 耳机"),
+            ("Mi", "Mini 音箱", "🔥 囤货刚需｜Mi Mini 音箱"),
         )
         for brand, item, expected_title in cases:
             with self.subTest(brand=brand, item=item):
                 self.assertEqual(
                     _dedupe_brand_prefix(brand, item),
-                    expected_title.removeprefix("【大漏】 "),
+                    expected_title.removeprefix("🔥 囤货刚需｜"),
                 )
                 tg = _tg(_alert(brand=brand, item_name=item))
                 self.assertIn(f"<b>{expected_title}</b>", tg)
                 self.assertNotIn("示例牌 示例牌", tg)
                 wx = _wx(_alert(brand=brand, item_name=item))
                 self.assertIsNotNone(wx)
-                self.assertTrue(wx["title"].startswith("【大漏】"))
-                self.assertIn(expected_title.removeprefix("【大漏】 "), wx["title"])
+                self.assertTrue(wx["title"].startswith("🔥 囤货刚需｜"))
+                self.assertIn(expected_title.removeprefix("🔥 囤货刚需｜"), wx["title"])
                 self.assertNotIn("示例牌 示例牌", wx["title"])
 
     def test_tg_and_wecom_clean_empty_xia_dan_stub_but_keep_content(self):
@@ -190,7 +190,7 @@ class StealBrandDedupeTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(app.__version__, "1.1.36")
+        self.assertEqual(app.__version__, "1.1.37")
 
 
 if __name__ == "__main__":

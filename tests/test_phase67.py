@@ -1196,7 +1196,7 @@ class WeComCoverTimeoutReasonTests(unittest.IsolatedAsyncioTestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(app.__version__, "1.1.36")
+        self.assertEqual(app.__version__, "1.1.37")
 
 
 if __name__ == "__main__":

@@ -33,7 +33,9 @@ PLACEHOLDER_WEBHOOK_TOKEN = "replace-with-random-secret"
 
 DEFAULT_WECOM_PROXY_URL = "https://qyapi.weixin.qq.com"
 WECOM_MAX_USERS = 1000
+WECOM_MAX_PARTIES = 100
 WECOM_USER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
+WECOM_PARTY_RE = re.compile(r"[1-9][0-9]*", re.ASCII)
 _WECOM_PLACEHOLDER_MARKERS = (
     "replace", "placeholder", "changeme", "change-me", "change_me",
     "your-", "your_", "yourcorp", "example", "dummy", "xxx", "todo",
@@ -129,6 +131,40 @@ def parse_wecom_to_users(value: Any) -> tuple[tuple[str, ...], str | None]:
         out.append(raw)
         if len(out) > WECOM_MAX_USERS:
             return (), "to_users_too_many"
+    return tuple(out), None
+
+
+def parse_wecom_to_parties(value: Any) -> tuple[tuple[str, ...], str | None]:
+    """Parse WECOM_TO_PARTIES: comma-separated strict ASCII positive department IDs."""
+    if value is None:
+        return (), None
+    if isinstance(value, str):
+        if value == "":
+            return (), None
+        raw_items: list[Any] = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        return (), "to_parties_invalid"
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if not isinstance(raw, str) or not raw or raw.strip() != raw:
+            return (), "to_parties_invalid"
+        if not WECOM_PARTY_RE.fullmatch(raw):
+            return (), "to_parties_invalid"
+        try:
+            number = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return (), "to_parties_invalid"
+        if number > 2147483647:
+            return (), "to_parties_invalid"
+        if raw in seen:
+            continue
+        seen.add(raw)
+        out.append(raw)
+        if len(out) > WECOM_MAX_PARTIES:
+            return (), "to_parties_too_many"
     return tuple(out), None
 
 
@@ -312,6 +348,7 @@ class Settings:
     wecom_agent_id: Any = None
     wecom_secret: str = field(default="", repr=False)
     wecom_to_users: Any = ()
+    wecom_to_parties: Any = ()
     wecom_proxy_url: Any = ""
     xb_host: str = "new.xianbao.fun"
     xb_interval: int = 5
@@ -347,6 +384,7 @@ class Settings:
         raw_agent = self.wecom_agent_id
         raw_secret = self.wecom_secret
         raw_users = self.wecom_to_users
+        raw_parties = self.wecom_to_parties
         raw_proxy = self.wecom_proxy_url
         errors: list[str] = []
         corp, err = parse_wecom_corp_id(raw_corp)
@@ -361,6 +399,9 @@ class Settings:
         users, err = parse_wecom_to_users(raw_users)
         if err:
             errors.append(err)
+        parties, err = parse_wecom_to_parties(raw_parties)
+        if err:
+            errors.append(err)
         proxy, proxy_valid, proxy_custom, err = parse_wecom_proxy_url(raw_proxy)
         if err:
             errors.append(err)
@@ -372,6 +413,7 @@ class Settings:
         self.wecom_agent_id = agent
         self.wecom_secret = secret
         self.wecom_to_users = users
+        self.wecom_to_parties = parties
         self.wecom_proxy_url = proxy
         self._wecom_errors = tuple(errors)
         self._wecom_proxy_custom = bool(proxy_custom)
@@ -381,6 +423,8 @@ class Settings:
             or (isinstance(raw_secret, str) and raw_secret != "")
             or (isinstance(raw_users, str) and raw_users != "")
             or (isinstance(raw_users, (list, tuple)) and len(raw_users) > 0)
+            or (isinstance(raw_parties, str) and raw_parties != "")
+            or (isinstance(raw_parties, (list, tuple)) and len(raw_parties) > 0)
             or (isinstance(raw_proxy, str) and raw_proxy != "")
         )
 
@@ -390,7 +434,7 @@ class Settings:
             self.wecom_corp_id
             and self.wecom_agent_id is not None
             and self.wecom_secret
-            and self.wecom_to_users
+            and (self.wecom_to_users or self.wecom_to_parties)
             and not self._wecom_errors
             and self.wecom_proxy_url
         )
@@ -412,7 +456,7 @@ class Settings:
             missing.append("agent_missing")
         if not self.wecom_secret:
             missing.append("secret_missing")
-        if not self.wecom_to_users:
+        if not self.wecom_to_users and not self.wecom_to_parties:
             missing.append("users_missing")
         return missing[0] if missing else "config_incomplete"
 
@@ -471,6 +515,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = None, *, seed_dotenv
         wecom_agent_id=os.environ.get("WECOM_AGENT_ID", ""),
         wecom_secret=os.environ.get("WECOM_SECRET", ""),
         wecom_to_users=os.environ.get("WECOM_TO_USERS", ""),
+        wecom_to_parties=os.environ.get("WECOM_TO_PARTIES", ""),
         wecom_proxy_url=os.environ.get("WECOM_PROXY_URL", ""),
         xb_host=os.environ.get("XB_HOST", "new.xianbao.fun").strip() or "new.xianbao.fun",
         xb_interval=max(5, _env_int("XB_INTERVAL", 5)),

@@ -680,10 +680,10 @@ def _header_prefix(snapshot: Any) -> tuple[str, str]:
         return "⚠️", "规格不全"
     tier = str(_s(snapshot, "tier", "") or "")
     if tier == "hot":
-        return "🔥", "破底漏价"
+        return "🔥", "囤货刚需"
     if tier == "price_drop":
         return "🟢", "降价提醒"
-    return "🟢", "常规好价"
+    return "🟢", "日常好价"
 
 
 def _assemble_caption(

@@ -1152,6 +1152,7 @@ def _enqueue_watch_alert_conn(
                 source_text=_SOURCE_CN.get(item_source, "线报"),
                 url=wecom_source_url,
                 to_users=effective_wecom_ctx.get("to_users") or (),
+                to_parties=effective_wecom_ctx.get("to_parties") or (),
                 binding=str(effective_wecom_ctx.get("binding") or ""),
                 source_article_id=watch_source_article_id(item),
             )

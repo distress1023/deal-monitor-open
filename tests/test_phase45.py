@@ -897,9 +897,9 @@ class RadarHelpersTests(unittest.TestCase):
                 self.assertEqual(why, expected)
         # Type titles + HTML escaping + row-1-only URL buttons.
         for deal_type, title in (
-            ("brand_steal", "🚨 全品类大漏"),
-            ("bug_price", "⚠️ 疑似标错价"),
-            ("big_coupon", "🎟 大额优惠券"),
+            ("brand_steal", "🔥 囤货刚需"),
+            ("bug_price", "🔥 囤货刚需"),
+            ("big_coupon", "🔥 囤货刚需"),
         ):
             html = build_steal_tg_html(dict(alert, deal_type=deal_type), candidate,
                                        source_url="https://new.xianbao.fun/haodan/123.html")
@@ -918,7 +918,7 @@ class RadarHelpersTests(unittest.TestCase):
         self.assertEqual(card["msgtype"], "textcard")
         self.assertLessEqual(len(card["title"].encode("utf-8")), WECOM_TITLE_MAX_BYTES)
         self.assertLessEqual(len(card["description"].encode("utf-8")), WECOM_DESC_MAX_BYTES)
-        self.assertTrue(card["title"].startswith("🚨 全品类大漏"))
+        self.assertTrue(card["title"].startswith("🔥 囤货刚需"))
         self.assertIsNone(render_wecom_steal_card(
             alert, url="http://new.xianbao.fun/haodan/123.html"))
         settings = _settings(
@@ -1509,7 +1509,7 @@ class IntegrationTests(unittest.TestCase):
             # returning valid; hand off verified through direct helper for dropped_non_target.
             # Healthz exposes sanitized radar/BLB/gate status.
             hz = client.get("/healthz").json()
-            self.assertEqual(hz["version"], "1.1.36")
+            self.assertEqual(hz["version"], "1.1.37")
             self.assertIn("radar", hz)
             self.assertTrue(hz["require_spec_unit_in_gate"])
             self.assertEqual(hz["below_lower_bound"],

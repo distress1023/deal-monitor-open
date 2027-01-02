@@ -1025,7 +1025,7 @@ class NotificationCardTests(unittest.TestCase):
             tier="hot", calc=calc, analysis=analysis, benchmark=benchmark,
             deal=deal, history_low=deal.history_low,
         )
-        self.assertIn("🔥 <b>破底漏价｜柴火大院 五常大米</b>", text)
+        self.assertIn("🔥 <b>囤货刚需｜柴火大院 五常大米</b>", text)
         self.assertIn("<b>¥4.10 / 斤</b>", text)
         self.assertIn("折合实付 ¥40.96（5kg，共 10 斤）", text)
         self.assertIn("含返 ¥5.00 猫超卡", text)
@@ -1065,7 +1065,7 @@ class NotificationCardTests(unittest.TestCase):
             tier="normal", calc=calc_ji, analysis=analysis_ji, benchmark=benchmark, deal=deal,
             history_low="", region_province="示例省", region_city="示例市",
         )
-        self.assertIn("🟢 <b>常规好价｜柴火大院 五常大米</b>", text)
+        self.assertIn("🟢 <b>日常好价｜柴火大院 五常大米</b>", text)
         self.assertNotIn("限区提醒", text)
         # Without configured region the same extracted hint is still shown.
         text_default, _ = build_deal_card(
@@ -1106,7 +1106,7 @@ class NotificationCardTests(unittest.TestCase):
         self.assertIn("⚠️ <b>规格不全｜柴火大院 五常大米</b>", text)
         self.assertIn("不宣称新低", text)
         self.assertNotIn("历史新低", text)
-        self.assertNotIn("破底漏价", text)
+        self.assertNotIn("囤货刚需", text)
         self.assertIsNotNone(markup_json)
         self.assertEqual(extract_taokouling("口令：￥AbCd1234￥ 复制"), "￥AbCd1234￥")
         self.assertEqual(extract_taokouling("无口令"), "")
@@ -1237,7 +1237,7 @@ class PipelineBehaviorTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(out_live.notification)
         self.assertEqual(out_live.notification.kind, "normal")
         self.assertEqual(out_live.notification.chat_id, 42)
-        self.assertIn("常规好价", out_live.notification.html_text)
+        self.assertIn("日常好价", out_live.notification.html_text)
         # Delivery cooldown must NOT be written at decision time (only after confirmed send).
         conn = connect(db2)
         try:

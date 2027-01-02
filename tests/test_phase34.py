@@ -149,7 +149,7 @@ class PriceMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("降价提醒", html)
         self.assertIn("📌 同款上次见过 ¥9.80（2小时前）→ 本次 ¥8.80（少花 ¥1.00）", html)
         self.assertIn("缺克重请确认同包装", html)
-        self.assertNotIn("破底漏价", html)
+        self.assertNotIn("囤货刚需", html)
         self.assertNotIn("破底新低", html)
         self.assertNotIn("创近90天新低", html)
 
@@ -202,7 +202,7 @@ class PriceMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🟢 <b>降价提醒", html)
         self.assertIn("📌 同款上次见过 ¥9.80（2小时前）→ 本次 ¥8.80（少花 ¥1.00）", html)
         self.assertNotIn("缺克重请确认同包装", html)
-        self.assertNotIn("破底漏价", html)
+        self.assertNotIn("囤货刚需", html)
         self.assertEqual(_price_history_count(db), 2)  # strict ledger keeps its own two valid quotes
         row = list_price_memory(db)[0]
         self.assertEqual(row["last_price_cents"], 880)
@@ -284,7 +284,7 @@ class PriceMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out_low.notification.kind, "price_drop")
         self.assertIn("push_queued:price_drop", out_low.reason)
         self.assertIn("降价提醒", out_low.notification.html_text)
-        self.assertNotIn("破底漏价", out_low.notification.html_text)
+        self.assertNotIn("囤货刚需", out_low.notification.html_text)
         self.assertNotIn("cooldown_suppressed", out_low.reason)
 
 

@@ -58,6 +58,7 @@ from app.wecom import (
     WECOM_STEAL_KIND,
     WECOM_WATCH_KIND,
     build_wecom_decided_markup,
+    intersect_parties,
     intersect_recipients,
     parse_wecom_queue_envelope,
     parse_wecom_queue_meta,
@@ -474,10 +475,10 @@ def _money(value: float) -> str:
 
 def _tier_title(tier: str) -> str:
     if tier == "hot":
-        return "🔥 破底漏价"
+        return "🔥 囤货刚需"
     if tier == "price_drop":
         return "🟢 降价提醒"
-    return "🟢 常规好价"
+    return "🟢 日常好价"
 
 
 def _product_display(analysis: Any, limit: int = 72) -> str:
@@ -1566,11 +1567,13 @@ class NotificationDispatcher:
             disabled_reason = "wecom_disabled"
         current_binding = ""
         current_users: tuple[str, ...] = ()
+        current_parties: tuple[str, ...] = ()
         if cfg is not None and bool(getattr(cfg, "wecom_configured", False)):
             current_binding = wecom_binding_fingerprint(
                 getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
             )
             current_users = tuple(getattr(cfg, "wecom_to_users", ()) or ())
+            current_parties = tuple(getattr(cfg, "wecom_to_parties", ()) or ())
         rules = self._latest_rules()
         radar = getattr(rules, "steal_radar", None) if rules is not None else None
         radar = radar if isinstance(radar, dict) else None
@@ -1607,7 +1610,9 @@ class NotificationDispatcher:
                     reason = "wecom_invalid_payload"
                 elif str(meta.get("binding") or "") != current_binding:
                     reason = "wecom_binding_changed"
-                elif not intersect_recipients(meta.get("to_users"), current_users):
+                elif not intersect_recipients(
+                    meta.get("to_users"), current_users
+                ) and not intersect_parties(meta.get("to_parties"), current_parties):
                     reason = "wecom_recipients_removed"
             if reason and cancel_wecom_notification(
                 self.db_path, rid, reason=reason, timeout=timeout
@@ -1692,34 +1697,54 @@ class NotificationDispatcher:
             meta.get("to_users"), tuple(getattr(cfg, "wecom_to_users", ()) or ())
         )
 
+    def _wecom_party_list(self, meta: dict[str, Any]) -> list[str]:
+        cfg = self.wecom_settings
+        if cfg is None:
+            return []
+        return intersect_parties(
+            meta.get("to_parties"), tuple(getattr(cfg, "wecom_to_parties", ()) or ())
+        )
+
     def _wecom_initial_recipients(self, meta: dict[str, Any]) -> list[str]:
         """Initial per-claim recipient intersection (queue snapshot ∩ config ∩ client)."""
         active = self._wecom_recipient_list(meta)
         client_users = getattr(self.wecom_client, "_to_users", None)
-        if isinstance(client_users, (list, tuple)) and client_users:
+        if isinstance(client_users, (list, tuple)):
             active = intersect_recipients(active, client_users)
         return active
 
+    def _wecom_initial_parties(self, meta: dict[str, Any]) -> list[str]:
+        active = self._wecom_party_list(meta)
+        client_parties = getattr(self.wecom_client, "_to_parties", None)
+        if isinstance(client_parties, (list, tuple)):
+            active = intersect_parties(active, client_parties)
+        return active
+
     def _wecom_send_authorization(
-        self, meta: dict[str, Any], active_so_far: list[str]
+        self,
+        meta: dict[str, Any],
+        active_so_far: list[str],
+        active_parties_so_far: list[str] | None = None,
     ) -> dict[str, Any]:
         """Latest dispatcher config/binding authorization for one actual POST."""
         cfg = self.wecom_settings
         if cfg is None:
-            return {"recipients": [], "reason": "wecom_disabled"}
+            return {"recipients": [], "parties": [], "reason": "wecom_disabled"}
         current_users = tuple(getattr(cfg, "wecom_to_users", ()) or ())
+        current_parties = tuple(getattr(cfg, "wecom_to_parties", ()) or ())
         shrunk = intersect_recipients(active_so_far, current_users)
-        if not shrunk:
-            return {"recipients": [], "reason": "wecom_recipients_removed"}
+        shrunk_parties = intersect_parties(active_parties_so_far or [], current_parties)
+        if not shrunk and not shrunk_parties:
+            return {"recipients": [], "parties": [], "reason": "wecom_recipients_removed"}
         binding = wecom_binding_fingerprint(
             getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
         )
         if str(meta.get("binding") or "") != binding:
-            return {"recipients": [], "reason": "wecom_binding_changed"}
+            return {"recipients": [], "parties": [], "reason": "wecom_binding_changed"}
         if not wecom_allowed_to_send(cfg, self.wecom_client):
             reason = "wecom_dry_run" if bool(getattr(cfg, "dry_run", True)) else "wecom_disabled"
-            return {"recipients": [], "reason": reason}
-        return {"recipients": shrunk, "reason": None}
+            return {"recipients": [], "parties": [], "reason": reason}
+        return {"recipients": shrunk, "parties": shrunk_parties, "reason": None}
 
     def _wecom_pre_post_reason(
         self,
@@ -1768,7 +1793,7 @@ class NotificationDispatcher:
         )
         if str(meta.get("binding") or "") != binding:
             return "wecom_binding_changed"
-        if not self._wecom_recipient_list(meta):
+        if not self._wecom_recipient_list(meta) and not self._wecom_party_list(meta):
             return "wecom_recipients_removed"
         return None
 
@@ -3519,6 +3544,7 @@ class NotificationDispatcher:
         meta: dict[str, Any],
         expected_raw: str | None = None,
         active_scope: list[str] | None = None,
+        active_parties_scope: list[str] | None = None,
     ) -> dict[str, Any]:
         try:
             row = await self._sqlite_call(self._cover_fetch_row_sync, int(item["id"]))
@@ -3527,20 +3553,20 @@ class NotificationDispatcher:
         except Exception as exc:
             if is_sqlite_lock_error(exc):
                 wall_now = self._cover_wall_now()
-                return {"reason": "__sqlite_busy__", "busy": True, "row": None, "active": [], "now": wall_now}
+                return {"reason": "__sqlite_busy__", "busy": True, "row": None, "active": [], "active_parties": [], "now": wall_now}
             row = _COVER_ROW_ERROR
         # Time is re-read AFTER the asynchronous DB read (and any lock wait).
         wall_now = self._cover_wall_now()
         if row is _COVER_ROW_ERROR:
-            return {"reason": "cover_db_error", "row": None, "active": [], "now": wall_now}
+            return {"reason": "cover_db_error", "row": None, "active": [], "active_parties": [], "now": wall_now}
         if row is None:
-            return {"reason": "wecom_state_changed", "row": None, "active": [], "now": wall_now}
+            return {"reason": "wecom_state_changed", "row": None, "active": [], "active_parties": [], "now": wall_now}
         try:
             row_version = int(row.get("version") or 1)
             row_claimed = int(row.get("claimed_at") or 0)
             row_expires = int(row.get("expires_at") or 0)
         except (TypeError, ValueError):
-            return {"reason": "wecom_state_changed", "row": row, "active": [], "now": wall_now}
+            return {"reason": "wecom_state_changed", "row": row, "active": [], "active_parties": [], "now": wall_now}
         if (
             str(row.get("status") or "") != "sending"
             or row_version != int(expected_version)
@@ -3550,11 +3576,11 @@ class NotificationDispatcher:
             or str(row.get("kind") or "").strip().lower()
             != str(item.get("kind") or "").strip().lower()
         ):
-            return {"reason": "wecom_state_changed", "row": row, "active": [], "now": wall_now}
+            return {"reason": "wecom_state_changed", "row": row, "active": [], "active_parties": [], "now": wall_now}
         if expected_raw is not None and str(row.get("reply_markup_json") or "") != str(expected_raw):
-            return {"reason": "wecom_state_changed", "row": row, "active": [], "now": wall_now}
+            return {"reason": "wecom_state_changed", "row": row, "active": [], "active_parties": [], "now": wall_now}
         if row_expires <= wall_now:
-            return {"reason": "wecom_expired", "row": row, "active": [], "now": wall_now}
+            return {"reason": "wecom_expired", "row": row, "active": [], "active_parties": [], "now": wall_now}
         cfg = self.wecom_settings
         if cfg is None or not wecom_allowed_to_send(cfg, self.wecom_client):
             reason_biz = (
@@ -3562,21 +3588,32 @@ class NotificationDispatcher:
                 if cfg is not None and bool(getattr(cfg, "dry_run", True))
                 else "wecom_disabled"
             )
-            return {"reason": reason_biz, "row": row, "active": [], "now": wall_now}
+            return {"reason": reason_biz, "row": row, "active": [], "active_parties": [], "now": wall_now}
         binding = wecom_binding_fingerprint(
             getattr(cfg, "wecom_corp_id", ""), getattr(cfg, "wecom_agent_id", None)
         )
         if str(meta.get("binding") or "") != binding:
-            return {"reason": "wecom_binding_changed", "row": row, "active": [], "now": wall_now}
+            return {"reason": "wecom_binding_changed", "row": row, "active": [], "active_parties": [], "now": wall_now}
         active = intersect_recipients(
             meta.get("to_users"), tuple(getattr(cfg, "wecom_to_users", ()) or ())
         )
         if active_scope is not None:
             # Never expand a previously returned smaller scope.
             active = intersect_recipients(active_scope, active)
-        if not active:
-            return {"reason": "wecom_recipients_removed", "row": row, "active": [], "now": wall_now}
-        return {"reason": None, "row": row, "active": active, "now": wall_now}
+        active_parties = intersect_parties(
+            meta.get("to_parties"), tuple(getattr(cfg, "wecom_to_parties", ()) or ())
+        )
+        if active_parties_scope is not None:
+            active_parties = intersect_parties(active_parties_scope, active_parties)
+        if not active and not active_parties:
+            return {"reason": "wecom_recipients_removed", "row": row, "active": [], "active_parties": [], "now": wall_now}
+        return {
+            "reason": None,
+            "row": row,
+            "active": active,
+            "active_parties": active_parties,
+            "now": wall_now,
+        }
 
     async def _cover_terminalize(
         self,
@@ -3673,6 +3710,7 @@ class NotificationDispatcher:
         chosen_picurl: str,
         hosted: bool,
         active_scope: list[str] | None = None,
+        active_parties_scope: list[str] | None = None,
     ) -> dict[str, Any]:
         pre_state = await self._cover_check_state(
             item,
@@ -3681,6 +3719,7 @@ class NotificationDispatcher:
             meta=original_meta,
             expected_raw=original_raw,
             active_scope=active_scope,
+            active_parties_scope=active_parties_scope,
         )
         if pre_state.get("reason"):
             pre_reason = str(pre_state["reason"])
@@ -3692,7 +3731,8 @@ class NotificationDispatcher:
         # Retain the scope returned by the pre-check; later config changes can
         # only shrink this set, never switch to a different recipient.
         pre_active = list(pre_state.get("active") or [])
-        if not pre_active:
+        pre_active_parties = list(pre_state.get("active_parties") or [])
+        if not pre_active and not pre_active_parties:
             return {"ok": False, "business_reason": "wecom_recipients_removed"}
         try:
             built = build_wecom_decided_markup(
@@ -3774,6 +3814,7 @@ class NotificationDispatcher:
                 and meta_r.get("description") == original_meta.get("description")
                 and meta_r.get("url") == original_meta.get("url")
                 and meta_r.get("to_users") == original_meta.get("to_users")
+                and meta_r.get("to_parties") == original_meta.get("to_parties")
                 and meta_r.get("binding") == original_meta.get("binding")
             )
             pic = str(meta_r.get("picurl") or "")
@@ -3799,16 +3840,27 @@ class NotificationDispatcher:
                     )
                     if cfg is not None else []
                 )
+                active_parties = (
+                    intersect_parties(
+                        meta_r.get("to_parties"),
+                        tuple(getattr(cfg, "wecom_to_parties", ()) or ()),
+                    )
+                    if cfg is not None else []
+                )
                 active = intersect_recipients(pre_active, active)
+                active_parties = intersect_parties(pre_active_parties, active_parties)
                 if active_scope is not None:
                     active = intersect_recipients(active, active_scope)
-                if not active:
+                if active_parties_scope is not None:
+                    active_parties = intersect_parties(active_parties, active_parties_scope)
+                if not active and not active_parties:
                     return {"ok": False, "business_reason": "wecom_recipients_removed"}
                 return {
                     "ok": True,
                     "markup": read_markup,
                     "meta": meta_r,
                     "active": active,
+                    "active_parties": active_parties,
                 }
         if read_markup == original_raw or str(fin.get("status") or "") in {
             "error", "invalid", "not_matched"
@@ -3827,6 +3879,7 @@ class NotificationDispatcher:
         round_deadline: float,
         image_access: str | None = None,
         active_scope: list[str] | None = None,
+        active_parties_scope: list[str] | None = None,
     ) -> dict[str, Any] | None:
         raw_markup = item.get("reply_markup_json")
         envelope = parse_wecom_queue_envelope(raw_markup)
@@ -3865,13 +3918,20 @@ class NotificationDispatcher:
             float(round_deadline), self._cover_now() + self._cover_item_budget_seconds
         )
         scope: list[str] | None = list(active_scope) if active_scope is not None else None
+        party_scope: list[str] | None = (
+            list(active_parties_scope) if active_parties_scope is not None else None
+        )
         key_tuple: tuple[Any, ...] | None = None
         image_bytes: bytes | None = None
 
         def _sync_scope(state_result: dict[str, Any]) -> None:
-            nonlocal scope
+            nonlocal scope, party_scope
             if scope is not None and isinstance(state_result.get("active"), list):
                 scope = list(state_result["active"])
+            if party_scope is not None and isinstance(
+                state_result.get("active_parties"), list
+            ):
+                party_scope = list(state_result["active_parties"])
 
         def _requeue_bytes() -> None:
             if key_tuple is not None and image_bytes is not None:
@@ -3900,6 +3960,7 @@ class NotificationDispatcher:
                     "mode": "send",
                     "meta": dec_result["meta"],
                     "active": dec_result["active"],
+                    "active_parties": list(dec_result.get("active_parties") or []),
                     "markup": dec_result["markup"],
                 }
             if dec_result.get("retry_reason"):
@@ -3936,6 +3997,7 @@ class NotificationDispatcher:
                 chosen_picurl=original_picurl,
                 hosted=False,
                 active_scope=scope,
+                active_parties_scope=party_scope,
             )
             return await _finish(dec_result)
 
@@ -4036,6 +4098,7 @@ class NotificationDispatcher:
                 chosen_picurl=cached,
                 hosted=True,
                 active_scope=scope,
+                active_parties_scope=party_scope,
             )
             return await _finish(dec_result)
 
@@ -4091,6 +4154,7 @@ class NotificationDispatcher:
                 chosen_picurl=cached_after,
                 hosted=True,
                 active_scope=scope,
+                active_parties_scope=party_scope,
             )
             return await _finish(dec_result)
 
@@ -4130,6 +4194,7 @@ class NotificationDispatcher:
                 meta=original_meta,
                 expected_raw=original_raw,
                 active_scope=scope,
+                active_parties_scope=party_scope,
             )
             _sync_scope(state)
             if state.get("busy") or state.get("reason") == "__sqlite_busy__":
@@ -4172,6 +4237,7 @@ class NotificationDispatcher:
                     meta=original_meta,
                     expected_raw=original_raw,
                     active_scope=scope,
+                    active_parties_scope=party_scope,
                 )
                 if st.get("busy"):
                     return "wecom_cover_state_busy"
@@ -4251,6 +4317,7 @@ class NotificationDispatcher:
                     meta=original_meta,
                     expected_raw=original_raw,
                     active_scope=scope,
+                    active_parties_scope=party_scope,
                 )
                 if state_final.get("busy"):
                     return "wecom_cover_state_busy"
@@ -4355,6 +4422,7 @@ class NotificationDispatcher:
                     meta=original_meta,
                     expected_raw=original_raw,
                     active_scope=scope,
+                active_parties_scope=party_scope,
                 )
                 _sync_scope(state_after)
                 if state_after.get("busy") or state_after.get("reason") == "__sqlite_busy__":
@@ -4379,6 +4447,7 @@ class NotificationDispatcher:
                     chosen_picurl=hosted_url,
                     hosted=True,
                     active_scope=scope,
+                active_parties_scope=party_scope,
                 )
                 return await _finish(dec_result)
             if category == "cancelled":
@@ -4426,6 +4495,7 @@ class NotificationDispatcher:
         expected_version: int,
         expected_claimed_at: int,
         active_scope: list[str] | None = None,
+        active_parties_scope: list[str] | None = None,
     ) -> dict[str, Any]:
         """After an unexpected cover-path error, never send stale metadata.
 
@@ -4493,6 +4563,7 @@ class NotificationDispatcher:
             and fixed_meta.get("description") == original_meta.get("description")
             and fixed_meta.get("url") == original_meta.get("url")
             and fixed_meta.get("to_users") == original_meta.get("to_users")
+            and fixed_meta.get("to_parties") == original_meta.get("to_parties")
             and fixed_meta.get("binding") == original_meta.get("binding")
         )
         if not same:
@@ -4523,7 +4594,10 @@ class NotificationDispatcher:
         active = self._wecom_recipient_list(fixed_meta)
         if active_scope is not None:
             active = intersect_recipients(active_scope, active)
-        if not active:
+        active_parties = self._wecom_party_list(fixed_meta)
+        if active_parties_scope is not None:
+            active_parties = intersect_parties(active_parties_scope, active_parties)
+        if not active and not active_parties:
             action = await self._cover_terminalize(
                 item, "wecom_recipients_removed", expected_version, expected_claimed_at
             )
@@ -4532,6 +4606,7 @@ class NotificationDispatcher:
             "mode": "send",
             "meta": fixed_meta,
             "active": active,
+            "active_parties": active_parties,
             "markup": read_markup,
         }
 
@@ -4749,7 +4824,8 @@ class NotificationDispatcher:
                 actions.append(f"wecom_cancelled:{item_id}")
                 continue
             active = self._wecom_initial_recipients(meta)
-            if not active:
+            active_parties = self._wecom_initial_parties(meta)
+            if not active and not active_parties:
                 await _strict_terminal("cancelled", "wecom_recipients_removed")
                 actions.append(f"wecom_cancelled:{item_id}")
                 continue
@@ -4800,6 +4876,7 @@ class NotificationDispatcher:
                         round_deadline=cover_round_deadline,
                         image_access=wecom_image_access,
                         active_scope=active,
+                        active_parties_scope=active_parties,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -4816,6 +4893,7 @@ class NotificationDispatcher:
                         expected_version=expected_version,
                         expected_claimed_at=expected_claimed_at,
                         active_scope=active,
+                        active_parties_scope=active_parties,
                     )
                 if cover_outcome is not None:
                     if cover_outcome.get("mode") == "done":
@@ -4826,13 +4904,15 @@ class NotificationDispatcher:
                     if cover_outcome.get("mode") == "send":
                         meta = dict(cover_outcome.get("meta") or {})
                         active = list(cover_outcome.get("active") or [])
+                        active_parties = list(cover_outcome.get("active_parties") or [])
                         item["reply_markup_json"] = str(cover_outcome.get("markup") or "")
-                        if not active:
+                        if not active and not active_parties:
                             await _strict_terminal("cancelled", "wecom_recipients_removed")
                             actions.append(f"wecom_cancelled:{item_id}")
                             continue
 
             supports_resolver = True
+            supports_parties = False
             try:
                 sig = inspect.signature(self.wecom_client.send_card)
                 accepts_kwargs = any(
@@ -4842,8 +4922,12 @@ class NotificationDispatcher:
                 supports_resolver = bool(
                     accepts_kwargs or "recipient_resolver" in sig.parameters
                 )
+                supports_parties = bool(
+                    accepts_kwargs or "parties" in sig.parameters
+                )
             except (TypeError, ValueError):
                 supports_resolver = False
+                supports_parties = False
 
             async def pre_post() -> str | None:
                 now_pre = _round_now()
@@ -4859,11 +4943,19 @@ class NotificationDispatcher:
                     return "wecom_state_busy"
                 if reason_pre:
                     return reason_pre
-                auth_now = self._wecom_send_authorization(meta, active)
+                if active_parties:
+                    auth_now = self._wecom_send_authorization(
+                        meta, active, active_parties
+                    )
+                else:
+                    auth_now = self._wecom_send_authorization(meta, active)
                 if auth_now.get("reason"):
                     return str(auth_now["reason"])
                 shrunk_now = list(auth_now.get("recipients") or [])
-                if shrunk_now != active:
+                shrunk_parties_now = list(auth_now.get("parties") or [])
+                if shrunk_now != active or shrunk_parties_now != active_parties:
+                    if not shrunk_now and not shrunk_parties_now:
+                        return "wecom_recipients_removed"
                     if not supports_resolver:
                         # Legacy client cannot rebuild the request with a smaller
                         # recipient list; abort before POST and schedule a safe retry.
@@ -4871,6 +4963,7 @@ class NotificationDispatcher:
                     # Keep the smaller set for later asynchronous callbacks.  The
                     # standard client also receives the same shrinking resolver.
                     active[:] = shrunk_now
+                    active_parties[:] = shrunk_parties_now
                 rules_pre = self._latest_rules()
                 try:
                     blb_disabled = await self._sqlite_retry(
@@ -4900,19 +4993,40 @@ class NotificationDispatcher:
                         return self._safe_wecom_reason(invalid_late, "steal_liveness_unavailable")
                 return None
 
-            def _recipient_resolver(active_so_far: list[str]) -> dict[str, Any]:
-                auth = self._wecom_send_authorization(meta, active_so_far)
+            def _recipient_resolver(
+                active_so_far: list[str],
+                active_parties_so_far: list[str] | None = None,
+            ) -> dict[str, Any]:
+                party_so_far = (
+                    list(active_parties_so_far)
+                    if active_parties_so_far is not None
+                    else list(active_parties)
+                )
+                if party_so_far:
+                    auth = self._wecom_send_authorization(
+                        meta, active_so_far, party_so_far
+                    )
+                else:
+                    auth = self._wecom_send_authorization(meta, active_so_far)
                 if auth.get("reason"):
                     return auth
                 recipients = intersect_recipients(active, auth.get("recipients") or [])
-                if not recipients:
-                    return {"recipients": [], "reason": "wecom_recipients_removed"}
+                parties = intersect_parties(active_parties, auth.get("parties") or [])
+                if not recipients and not parties:
+                    return {
+                        "recipients": [],
+                        "parties": [],
+                        "reason": "wecom_recipients_removed",
+                    }
                 active[:] = recipients
-                return {"recipients": recipients, "reason": None}
+                active_parties[:] = parties
+                return {"recipients": recipients, "parties": parties, "reason": None}
 
             send_kwargs: dict[str, Any] = {
                 "recipients": active, "pre_post_check": pre_post,
             }
+            if supports_parties:
+                send_kwargs["parties"] = active_parties
             if supports_resolver:
                 send_kwargs["recipient_resolver"] = _recipient_resolver
             try:

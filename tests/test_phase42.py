@@ -328,7 +328,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         if not compose_path.is_file() or not env_path.is_file():
             # Container test sandbox mounts only app/tests/config; verify version there.
             import app
-            self.assertEqual(app.__version__, "1.1.36")
+            self.assertEqual(app.__version__, "1.1.37")
             return
         compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
         core_env = compose["services"]["deal-monitor"]["environment"]
@@ -340,7 +340,7 @@ class WeComConfigAndCardTests(unittest.TestCase):
         env_example = env_path.read_text(encoding="utf-8")
         for key in ("WECOM_CORP_ID", "WECOM_AGENT_ID", "WECOM_SECRET", "WECOM_TO_USERS", "WECOM_PROXY_URL"):
             self.assertIn(f"{key}=\n", env_example)
-        self.assertIn('deal-monitor:1.1.36', json.dumps(compose, ensure_ascii=False))
+        self.assertIn('deal-monitor:1.1.37', json.dumps(compose, ensure_ascii=False))
 
     def test_public_url_validation_and_link_priority(self):
         valid = [
@@ -495,8 +495,8 @@ class WeComConfigAndCardTests(unittest.TestCase):
     def test_multiline_titles_kind_normalization_and_newline_roundtrip(self):
         base = _snapshot()
         for kind, expected_title in (
-            ("hot", "🔥 破底漏价｜示例牌 东北大米"),
-            ("normal", "🟢 常规好价｜示例牌 东北大米"),
+            ("hot", "🔥 囤货刚需｜示例牌 东北大米"),
+            ("normal", "🟢 日常好价｜示例牌 东北大米"),
             ("price_drop", "🟢 降价提醒｜示例牌 东北大米"),
             ("spec_warning", "⚠️ 规格不全｜示例牌 东北大米"),
         ):
@@ -2097,7 +2097,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
             root.addHandler(logging.NullHandler())
-        self.assertEqual(data["version"], "1.1.36")
+        self.assertEqual(data["version"], "1.1.37")
         self.assertEqual(
             set(data["wecom"].keys()),
             {"configured", "partially_configured", "ready", "allowed", "recipients", "custom_proxy", "reason"},
@@ -2181,7 +2181,7 @@ class WeComQueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
         meta = json.loads(row["reply_markup_json"])["wecom"]
         self.assertIn("▸ 近期参考：近90天均价 ¥2.50/斤", meta["description"])
         self.assertIn("\n", meta["description"])
-        self.assertTrue(meta["title"].startswith("🟢 常规好价｜"), meta["title"])
+        self.assertTrue(meta["title"].startswith("🟢 日常好价｜"), meta["title"])
         self.assertNotIn("上次实买", meta["description"])
         self.assertNotIn("历史新低", meta["description"])
 

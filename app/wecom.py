@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html as html_lib
+import inspect
 import ipaddress
 import json
 import logging
@@ -32,7 +33,9 @@ from app.config import (
     DEFAULT_WECOM_PROXY_URL,
     Settings,
     WECOM_MAX_USERS,
+    WECOM_PARTY_RE,
     WECOM_USER_RE,
+    parse_wecom_to_parties,
     parse_wecom_to_users,
 )
 from app.deal_validation import strip_empty_buy_step_stubs
@@ -219,8 +222,13 @@ def wecom_status(settings: Any, *, client_available: bool | None = None) -> dict
     ready = bool(configured and client_available)
     allowed = bool(ready and not dry_run)
     users = getattr(settings, "wecom_to_users", ()) or ()
+    parties = getattr(settings, "wecom_to_parties", ()) or ()
+    recipients = 0
     try:
-        recipients = len(users) if isinstance(users, (tuple, list)) else 0
+        if isinstance(users, (tuple, list)):
+            recipients += len(users)
+        if isinstance(parties, (tuple, list)):
+            recipients += len(parties)
     except TypeError:
         recipients = 0
     custom_proxy = bool(getattr(settings, "wecom_proxy_custom", False))
@@ -261,6 +269,7 @@ def watch_outlet_context(settings: Any, client: Any = None) -> dict[str, Any] | 
         return None
     return {
         "to_users": list(getattr(settings, "wecom_to_users", ()) or ()),
+        "to_parties": list(getattr(settings, "wecom_to_parties", ()) or ()),
         "binding": wecom_binding_fingerprint(
             getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
         ),
@@ -287,6 +296,7 @@ def steal_wecom_context(
             return None
     return {
         "to_users": list(getattr(settings, "wecom_to_users", ()) or ()),
+        "to_parties": list(getattr(settings, "wecom_to_parties", ()) or ()),
         "binding": wecom_binding_fingerprint(
             getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
         ),
@@ -928,8 +938,8 @@ def _risk_flags(snapshot: Any) -> list[str]:
 
 
 _WECOM_TITLE_BADGES = {
-    "hot": "🔥 破底漏价",
-    "normal": "🟢 常规好价",
+    "hot": "🔥 囤货刚需",
+    "normal": "🟢 日常好价",
     "price_drop": "🟢 降价提醒",
     "spec_warning": "⚠️ 规格不全",
 }
@@ -1416,6 +1426,7 @@ def _make_public_meta(
     *,
     to_users: Iterable[str],
     binding: str,
+    to_parties: Iterable[str] = (),
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "version": WECOM_FORMAT_VERSION,
@@ -1427,6 +1438,17 @@ def _make_public_meta(
     if card.get("picurl"):
         meta["picurl"] = card["picurl"]
     meta["to_users"] = list(to_users)
+    party_values: list[str] = []
+    if not isinstance(to_parties, (str, bytes)):
+        try:
+            raw_parties = list(to_parties or ())
+        except TypeError:
+            raw_parties = []
+        parsed_parties, _party_err = parse_wecom_to_parties(raw_parties)
+        if parsed_parties:
+            party_values = list(parsed_parties)
+    if party_values:
+        meta["to_parties"] = party_values
     meta["binding"] = str(binding)
     return meta
 
@@ -1487,7 +1509,10 @@ def build_wecom_product_notification(
         getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
     )
     meta = _make_public_meta(
-        card, to_users=getattr(settings, "wecom_to_users", ()) or (), binding=binding
+        card,
+        to_users=getattr(settings, "wecom_to_users", ()) or (),
+        to_parties=getattr(settings, "wecom_to_parties", ()) or (),
+        binding=binding,
     )
     poster_spec = None
     if (
@@ -1518,7 +1543,8 @@ def build_wecom_watch_notification(
     price_cents: int | None,
     source_text: Any,
     url: Any,
-    to_users: Iterable[str],
+    to_users: Iterable[str] = (),
+    to_parties: Iterable[str] = (),
     binding: str,
     source_article_id: str | None = None,
 ) -> dict[str, Any] | None:
@@ -1527,12 +1553,17 @@ def build_wecom_watch_notification(
     )
     if card is None:
         return None
-    meta = _make_public_meta(card, to_users=to_users, binding=binding)
+    meta = _make_public_meta(
+        card, to_users=to_users, to_parties=to_parties, binding=binding
+    )
+    validated = validate_wecom_meta(meta)
+    if validated is None:
+        return None
     unit_price = round(int(price_cents) / 100.0, 2) if price_cents else None
     return {
         "kind": WECOM_WATCH_KIND,
         "html_text": _plain_preview(card),
-        "reply_markup_json": json.dumps({"wecom": meta}, ensure_ascii=False),
+        "reply_markup_json": json.dumps({"wecom": validated}, ensure_ascii=False),
         "unit_price": unit_price,
         "source_article_id": source_article_id,
     }
@@ -1565,7 +1596,7 @@ def validate_wecom_meta(meta: Any) -> dict[str, Any] | None:
     msgtype = meta.get("msgtype")
     if msgtype not in ("news", "textcard"):
         return None
-    allowed_keys = {"version", "msgtype", "title", "description", "url", "to_users", "binding"}
+    allowed_keys = {"version", "msgtype", "title", "description", "url", "to_users", "to_parties", "binding"}
     if msgtype == "news":
         allowed_keys.add("picurl")
     if set(meta.keys()) - allowed_keys:
@@ -1598,11 +1629,23 @@ def validate_wecom_meta(meta: Any) -> dict[str, Any] | None:
             return None
     elif picurl not in (None, ""):
         return None
-    to_users = meta.get("to_users")
-    parsed_users, err = parse_wecom_to_users(
-        list(to_users) if isinstance(to_users, (list, tuple)) else None
-    )
-    if err or not parsed_users:
+    parsed_users: tuple[str, ...] = ()
+    if "to_users" in meta:
+        to_users = meta.get("to_users")
+        if not isinstance(to_users, (list, tuple)):
+            return None
+        parsed_users, err = parse_wecom_to_users(list(to_users))
+        if err:
+            return None
+    parsed_parties: tuple[str, ...] = ()
+    if "to_parties" in meta:
+        to_parties = meta.get("to_parties")
+        if not isinstance(to_parties, (list, tuple)):
+            return None
+        parsed_parties, err = parse_wecom_to_parties(list(to_parties))
+        if err:
+            return None
+    if not parsed_users and not parsed_parties:
         return None
     binding = meta.get("binding")
     if not isinstance(binding, str) or not binding.startswith("v1:"):
@@ -1616,6 +1659,8 @@ def validate_wecom_meta(meta: Any) -> dict[str, Any] | None:
         "to_users": list(parsed_users),
         "binding": binding,
     }
+    if parsed_parties:
+        normalized["to_parties"] = list(parsed_parties)
     if msgtype == "news":
         normalized["picurl"] = valid_pic
     return normalized
@@ -1736,6 +1781,43 @@ def _canonical_recipients(recipients: Any, configured_users: Iterable[str]) -> l
     return out
 
 
+def _iter_party_values(value: Any) -> list[Any]:
+    """Materialize party iterable while explicitly rejecting bare str/bytes."""
+    if isinstance(value, (str, bytes)):
+        return []
+    try:
+        return list(value or ())
+    except TypeError:
+        return []
+
+
+def _canonical_parties(requested: Any, configured_parties: Any) -> list[str]:
+    requested_list = _iter_party_values(requested)
+    configured_list = _iter_party_values(configured_parties)
+    parsed_requested, err = parse_wecom_to_parties(requested_list)
+    if err or not parsed_requested:
+        return []
+    parsed_configured, err2 = parse_wecom_to_parties(configured_list)
+    if err2 or not parsed_configured:
+        return []
+    configured_set = set(parsed_configured)
+    return [p for p in parsed_requested if p in configured_set]
+
+
+def intersect_parties(stored: Any, current: Any) -> list[str]:
+    """Strict ASCII positive department-ID intersection, preserving stored order."""
+    stored_list = _iter_party_values(stored)
+    current_list = _iter_party_values(current)
+    parsed_stored, err = parse_wecom_to_parties(stored_list)
+    if err or not parsed_stored:
+        return []
+    parsed_current, err2 = parse_wecom_to_parties(current_list)
+    if err2 or not parsed_current:
+        return []
+    current_set = set(parsed_current)
+    return [p for p in parsed_stored if p in current_set]
+
+
 def intersect_recipients(stored: Any, current: Any) -> list[str]:
     """Case-insensitive intersection, preserving stored order (only shrinks)."""
     current_keys = {
@@ -1842,6 +1924,35 @@ def _parse_rejected_users(value: Any) -> set[str]:
     return out
 
 
+def _parse_rejected_parties(value: Any) -> set[str]:
+    out: set[str] = set()
+    if value is None or isinstance(value, bool):
+        return out
+    items: list[Any]
+    if isinstance(value, str):
+        items = WECOM_INVALID_USER_SPLIT_RE.split(value)
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    elif isinstance(value, int):
+        items = [value]
+    else:
+        return out
+    for item in items:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            item = str(item)
+        if isinstance(item, str):
+            text = item.strip()
+            if text and WECOM_PARTY_RE.fullmatch(text):
+                try:
+                    if int(text) <= 2147483647:
+                        out.add(text)
+                except ValueError:
+                    continue
+    return out
+
+
 class _NonClosingAsyncTransport(httpx.AsyncBaseTransport):
     """Forward an injected transport without transferring close ownership.
 
@@ -1868,7 +1979,8 @@ class WeComClient:
         corp_id: str,
         agent_id: int,
         secret: str,
-        to_users: Iterable[str],
+        to_users: Iterable[str] = (),
+        to_parties: Iterable[str] = (),
         proxy_url: str = "",
         transport: Any = None,
         timeout: float = 10.0,
@@ -1879,6 +1991,8 @@ class WeComClient:
         self._agent_id = int(agent_id)
         self._secret = str(secret or "")
         self._to_users = tuple(str(u) for u in (to_users or ()) if isinstance(u, str) and u)
+        parsed_parties, _party_err = parse_wecom_to_parties(_iter_party_values(to_parties))
+        self._to_parties = tuple(parsed_parties)
         base = str(proxy_url or DEFAULT_WECOM_PROXY_URL).rstrip("/")
         self._base_url = base
         self._binding = wecom_binding_fingerprint(self._corp_id, self._agent_id)
@@ -1917,6 +2031,7 @@ class WeComClient:
             agent_id=int(settings.wecom_agent_id),
             secret=str(settings.wecom_secret),
             to_users=tuple(settings.wecom_to_users),
+            to_parties=tuple(getattr(settings, "wecom_to_parties", ()) or ()),
             proxy_url=str(settings.wecom_proxy_url or DEFAULT_WECOM_PROXY_URL),
             transport=transport,
             timeout=timeout,
@@ -2059,15 +2174,22 @@ class WeComClient:
                 self._token_refresh_at = 0.0
 
     def _build_message_payload(
-        self, meta: dict[str, Any], recipients: list[str]
+        self,
+        meta: dict[str, Any],
+        recipients: list[str],
+        parties: Iterable[str] = (),
     ) -> dict[str, Any]:
         # Fixed key order + content for duplicate-check stability across retries.
-        touser = "|".join(recipients)
-        payload: dict[str, Any] = {
-            "touser": touser,
-            "msgtype": meta["msgtype"],
-            "agentid": self._agent_id,
-        }
+        payload: dict[str, Any] = {}
+        if recipients:
+            payload["touser"] = "|".join(recipients)
+        party_list = [
+            str(p) for p in _iter_party_values(parties) if isinstance(p, str) and p
+        ]
+        if party_list:
+            payload["toparty"] = "|".join(party_list)
+        payload["msgtype"] = meta["msgtype"]
+        payload["agentid"] = self._agent_id
         if meta["msgtype"] == "news":
             payload["news"] = {
                 "articles": [
@@ -2393,7 +2515,10 @@ class WeComClient:
             return _upload_result("retry", f"wecom_cover_code:{code}", code=code)
 
     def _classify_message_response(
-        self, data: dict[str, Any], active: list[str]
+        self,
+        data: dict[str, Any],
+        active: list[str],
+        active_parties: Iterable[str] = (),
     ) -> dict[str, Any]:
         code = _numeric_code(data.get("errcode"))
         if code is None:
@@ -2402,21 +2527,27 @@ class WeComClient:
             invalid = _parse_rejected_users(data.get("invaliduser"))
             unlicensed = _parse_rejected_users(data.get("unlicenseduser"))
             rejected_lower = invalid | unlicensed
-            rejected = [u for u in active if u.casefold() in rejected_lower]
-            accepted = [u for u in active if u.casefold() not in rejected_lower]
-            total = len(active)
-            if total and not accepted:
+            rejected_users = [u for u in active if u.casefold() in rejected_lower]
+            accepted_users = [u for u in active if u.casefold() not in rejected_lower]
+            active_party_list = [str(p) for p in (active_parties or ())]
+            rejected_party_ids = _parse_rejected_parties(data.get("invalidparty"))
+            rejected_parties = [p for p in active_party_list if p in rejected_party_ids]
+            accepted_parties = [p for p in active_party_list if p not in rejected_party_ids]
+            rejected_count = len(rejected_users) + len(rejected_parties)
+            accepted_count = len(accepted_users) + len(accepted_parties)
+            total = len(active) + len(active_party_list)
+            if total and accepted_count == 0:
                 return _result(
-                    "permanent", f"wecom_rejected_all:{len(rejected)}/{total}",
-                    accepted_count=0, rejected_count=len(rejected), code=code,
+                    "permanent", f"wecom_rejected_all:{rejected_count}/{total}",
+                    accepted_count=0, rejected_count=rejected_count, code=code,
                 )
-            if rejected:
+            if rejected_count:
                 return _result(
-                    "ok", f"wecom_partial:{len(accepted)}/{total}",
-                    accepted_count=len(accepted), rejected_count=len(rejected), code=code,
+                    "ok", f"wecom_partial:{accepted_count}/{total}",
+                    accepted_count=accepted_count, rejected_count=rejected_count, code=code,
                 )
             return _result(
-                "ok", "", accepted_count=len(accepted), rejected_count=0, code=code
+                "ok", "", accepted_count=accepted_count, rejected_count=0, code=code
             )
         if code == WECOM_SECRET_INVALID_CODE:
             return _result("permanent", f"wecom_permanent:{code}", code=code)
@@ -2434,41 +2565,80 @@ class WeComClient:
 
     async def _authorize_recipients(
         self,
-        resolver: Callable[[list[str]], Any] | None,
+        resolver: Callable[..., Any] | None,
         active_so_far: list[str],
-    ) -> tuple[list[str], str | None]:
-        """Re-evaluate dynamic authorization; the result can only shrink."""
+        active_parties: Iterable[str] = (),
+    ) -> tuple[list[str], list[str], str | None]:
+        """Re-evaluate dynamic authorization; both user and party sets can only shrink."""
+        active_party_list = [str(p) for p in (active_parties or ())]
         if resolver is None:
-            return list(active_so_far), None
+            return list(active_so_far), list(active_party_list), None
+        supports_two = False
         try:
-            value = resolver(list(active_so_far))
+            params = inspect.signature(resolver).parameters
+            positional = sum(
+                1 for p in params.values()
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            )
+            has_varargs = any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+            )
+            supports_two = positional >= 2 or has_varargs
+        except (TypeError, ValueError):
+            supports_two = False
+        try:
+            if supports_two:
+                value = resolver(list(active_so_far), list(active_party_list))
+            else:
+                value = resolver(list(active_so_far))
             if isinstance(value, Awaitable):
                 value = await value
         except asyncio.CancelledError:
             raise
         except Exception:
-            return [], "wecom_state_invalid"
-        reason: Any = None
-        candidates: Any = value
+            return [], [], "wecom_state_invalid"
+        if value is None:
+            return [], [], "wecom_recipients_removed"
         if isinstance(value, dict):
             reason = value.get("reason")
-            candidates = value.get("recipients")
-        if reason:
-            return [], str(reason)
-        if candidates is None:
-            return [], "wecom_recipients_removed"
-        shrunk = _canonical_recipients(candidates, active_so_far)
-        if not shrunk:
-            return [], "wecom_recipients_removed"
-        return shrunk, None
+            if reason:
+                return [], [], str(reason)
+            if "recipients" not in value and "parties" not in value:
+                return [], [], "wecom_recipients_removed"
+            if ("parties" not in value and value.get("recipients") is None) or (
+                "parties" in value and value.get("parties") is None
+            ):
+                return [], [], "wecom_recipients_removed"
+            if "recipients" in value:
+                shrunk_users = _canonical_recipients(value.get("recipients"), active_so_far)
+            else:
+                shrunk_users = []
+            if "parties" in value:
+                shrunk_parties = _canonical_parties(
+                    value.get("parties"), active_party_list
+                )
+            else:
+                shrunk_parties = list(active_party_list)
+        elif isinstance(value, (list, tuple)):
+            shrunk_users = _canonical_recipients(value, active_so_far)
+            shrunk_parties = list(active_party_list)
+        else:
+            return [], [], "wecom_recipients_removed"
+        if not shrunk_users and not shrunk_parties:
+            return [], [], "wecom_recipients_removed"
+        return shrunk_users, shrunk_parties, None
 
     async def send_card(
         self,
         meta_raw: Any,
         *,
         recipients: Iterable[str] | None = None,
+        parties: Iterable[str] | None = None,
         pre_post_check: Callable[[], Any] | None = None,
-        recipient_resolver: Callable[[list[str]], Any] | None = None,
+        recipient_resolver: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Validate + send one public WeCom card; returns fixed structured outcome."""
         meta = validate_wecom_meta(meta_raw)
@@ -2477,8 +2647,10 @@ class WeComClient:
         if meta.get("binding") != self._binding:
             return _result("cancelled", "wecom_binding_changed")
         requested = meta.get("to_users") if recipients is None else recipients
+        requested_parties = meta.get("to_parties", ()) if parties is None else parties
         active = _canonical_recipients(requested, self._to_users)
-        if not active:
+        active_parties = _canonical_parties(requested_parties, self._to_parties)
+        if not active and not active_parties:
             return _result("permanent", "wecom_no_recipients")
         token, token_err = await self._get_token()
         if token_err is not None or not token:
@@ -2486,14 +2658,16 @@ class WeComClient:
         changed = await self._call_pre_post(pre_post_check)
         if changed:
             return _result("cancelled", changed)
-        active, auth_reason = await self._authorize_recipients(recipient_resolver, active)
+        active, active_parties, auth_reason = await self._authorize_recipients(
+            recipient_resolver, active, active_parties
+        )
         if auth_reason:
             return _result("cancelled", auth_reason)
-        payload = self._build_message_payload(meta, active)
+        payload = self._build_message_payload(meta, active, active_parties)
         data, post_err = await self._post_message(token, payload)
         if post_err is not None:
             return post_err
-        outcome = self._classify_message_response(data or {}, active)
+        outcome = self._classify_message_response(data or {}, active, active_parties)
         if outcome["category"] != "token_expired":
             return outcome
         # Only send-side 40014/42001 invalidates the token used by this request.
@@ -2504,16 +2678,18 @@ class WeComClient:
         changed = await self._call_pre_post(pre_post_check)
         if changed:
             return _result("cancelled", changed)
-        active, auth_reason = await self._authorize_recipients(recipient_resolver, active)
+        active, active_parties, auth_reason = await self._authorize_recipients(
+            recipient_resolver, active, active_parties
+        )
         if auth_reason:
             return _result("cancelled", auth_reason)
         # Re-send the exact same public content once with the new token and the
         # latest authorized recipient subset.
-        payload = self._build_message_payload(meta, active)
+        payload = self._build_message_payload(meta, active, active_parties)
         data2, post_err2 = await self._post_message(token2, payload)
         if post_err2 is not None:
             return _result("permanent", "wecom_token_retry_exhausted")
-        outcome2 = self._classify_message_response(data2 or {}, active)
+        outcome2 = self._classify_message_response(data2 or {}, active, active_parties)
         if outcome2["category"] == "ok":
             return outcome2
         return _result("permanent", "wecom_token_retry_exhausted")
@@ -2554,13 +2730,8 @@ def render_wecom_steal_card(
     deal_type = str(alert.get("deal_type") or "brand_steal")
     score = alert.get("score")
     has_score = isinstance(score, int) and not isinstance(score, bool)
-    badge = {
-        "brand_steal": "🚨 全品类大漏",
-        "bug_price": "⚠️ 疑似标错价",
-        "big_coupon": "🎟 大额优惠券",
-    }.get(deal_type, "🚨 全品类大漏")
-    if has_score:
-        badge = "【大漏】"
+    _ = deal_type
+    badge = "🔥 囤货刚需"
     brand_text = _wecom_plain(alert.get("brand") or "")
     item_text = _wecom_plain(alert.get("item_name") or alert.get("title") or "")
     name = _steal_title_brand_item(brand_text, item_text) or "好价线索"
@@ -2603,6 +2774,7 @@ def build_wecom_steal_notification(
     *,
     url: str | None = None,
     to_users: Iterable[str] | None = None,
+    to_parties: Iterable[str] | None = None,
     binding: str | None = None,
     source_article_id: str | None = None,
 ) -> dict[str, Any] | None:
@@ -2611,10 +2783,17 @@ def build_wecom_steal_notification(
     if bool(getattr(settings, "dry_run", True)):
         return None
     configured_users = list(getattr(settings, "wecom_to_users", ()) or ())
-    requested = list(to_users) if to_users is not None else configured_users
+    configured_parties = list(getattr(settings, "wecom_to_parties", ()) or ())
+    if to_users is None and to_parties is None:
+        requested_users: Any = configured_users
+        requested_parties: Any = configured_parties
+    else:
+        requested_users = to_users if to_users is not None else ()
+        requested_parties = to_parties if to_parties is not None else ()
     # Recipients only shrink against the current configured allowlist; @all never passes.
-    users = intersect_recipients(requested, configured_users)
-    if not users:
+    users = intersect_recipients(requested_users, configured_users)
+    parties = intersect_parties(requested_parties, configured_parties)
+    if not users and not parties:
         return None
     bind = binding or wecom_binding_fingerprint(
         getattr(settings, "wecom_corp_id", ""), getattr(settings, "wecom_agent_id", None)
@@ -2622,7 +2801,7 @@ def build_wecom_steal_notification(
     card = render_wecom_steal_card(alert, url=url)
     if card is None:
         return None
-    meta = _make_public_meta(card, to_users=users, binding=bind)
+    meta = _make_public_meta(card, to_users=users, to_parties=parties, binding=bind)
     if validate_wecom_meta(meta) is None:
         return None
     return {

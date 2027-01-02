@@ -470,10 +470,10 @@ class ScoredValidationAndCardsTests(unittest.TestCase):
         )
         tg_strict = build_steal_tg_html(strict_alert, candidate, source_url=candidate["url"])
         tg_scored = build_steal_tg_html(scored_alert, candidate, source_url=candidate["url"])
-        self.assertIn("🚨 全品类大漏", tg_strict)
+        self.assertIn("🔥 囤货刚需", tg_strict)
         self.assertNotIn("好价评分", tg_strict)
         self.assertNotIn("【大漏】", tg_strict)
-        self.assertIn("<b>【大漏】 合成牌 合成清洁液</b>", tg_scored)
+        self.assertIn("<b>🔥 囤货刚需｜合成牌 合成清洁液</b>", tg_scored)
         self.assertIn("▸ <b>好价评分</b>：8 分", tg_scored)
         self.assertLess(tg_scored.index("好价评分"), tg_scored.index("价格亮点"))
 
@@ -483,9 +483,9 @@ class ScoredValidationAndCardsTests(unittest.TestCase):
         wx_scored = render_wecom_steal_card(
             {**scored_alert, "source_label": "合成来源"}, url=candidate["url"]
         )
-        self.assertTrue(wx_strict["title"].startswith("🚨 全品类大漏"))
+        self.assertTrue(wx_strict["title"].startswith("🔥 囤货刚需"))
         self.assertNotIn("好价评分", wx_strict["description"])
-        self.assertTrue(wx_scored["title"].startswith("【大漏】"))
+        self.assertTrue(wx_scored["title"].startswith("🔥 囤货刚需"))
         self.assertIn("好价评分：8 分", wx_scored["description"])
 
 
@@ -664,7 +664,7 @@ class ScoredRollingWindowTests(unittest.IsolatedAsyncioTestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_and_unchanged_steal_prompt(self):
-        self.assertEqual(app.__version__, "1.1.36")
+        self.assertEqual(app.__version__, "1.1.37")
         self.assertIn("全品类大漏鉴宝器", STEAL_SYSTEM_PROMPT)
         self.assertNotIn('"score"', STEAL_SYSTEM_PROMPT)
 

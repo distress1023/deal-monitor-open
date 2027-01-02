@@ -476,7 +476,7 @@ class ImageSelectionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(card["msgtype"], "textcard")
         self.assertNotIn("picurl", card)
-        self.assertEqual(card["title"], "🟢 常规好价｜示例牌 东北大米")
+        self.assertEqual(card["title"], "🟢 日常好价｜示例牌 东北大米")
         self.assertEqual(card["description"], wecom.render_wecom_product_card(
             _snapshot(main_image_url=spoof), photo_enabled=False, kind="normal",
         )["description"])
@@ -557,7 +557,7 @@ class PosterSpecAndStyleTests(unittest.TestCase):
         self.assertEqual(set(spec.keys()), set(wecom_poster.POSTER_SPEC_KEYS))
         self.assertTrue(all(isinstance(v, str) and len(v) <= 120 for v in spec.values()))
         self.assertEqual(spec["tier_kind"], "normal")
-        self.assertEqual(spec["badge"], "常规好价")
+        self.assertEqual(spec["badge"], "日常好价")
         self.assertEqual(spec["price_big"], "实付 ¥39.90")
         self.assertEqual(spec["unit_price"], "¥3.49/斤")
         self.assertEqual(spec["ref_line"], "返 ¥5.00 · 折合 ¥34.90")
@@ -576,7 +576,7 @@ class PosterSpecAndStyleTests(unittest.TestCase):
             cash_total_cents=None, rebate_cash_cents=None, effective_total_cents=3490,
         ), "hot")
         self.assertEqual(spec_eff["price_big"], "折合 ¥34.90")
-        self.assertEqual(spec_eff["badge"], "破底漏价")
+        self.assertEqual(spec_eff["badge"], "囤货刚需")
         # no cash/effective, price_drop memory-only
         spec_mem = build_wecom_poster_spec(_snapshot(
             tier="price_drop", cash_total_cents=None, rebate_cash_cents=None,
@@ -717,8 +717,8 @@ class PosterSpecAndStyleTests(unittest.TestCase):
 
     def test_poster_render_four_badges_sources_and_bytes(self):
         cases = [
-            ("hot", "破底漏价", "#DC2626", _jpeg()),
-            ("normal", "常规好价", "#16A34A", _webp()),
+            ("hot", "囤货刚需", "#DC2626", _jpeg()),
+            ("normal", "日常好价", "#16A34A", _webp()),
             ("price_drop", "降价提醒", "#EA580C", _png()),
             ("spec_warning", "规格不全", "#D97706", _exif_jpeg()),
         ]
@@ -2262,7 +2262,7 @@ class ConfigHealthAndCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             r = client.get("/healthz")
             self.assertEqual(r.status_code, 200)
             body = r.json()
-            self.assertEqual(body["version"], "1.1.36")
+            self.assertEqual(body["version"], "1.1.37")
             self.assertEqual(set(body["wecom"].keys()), {
                 "configured", "partially_configured", "ready", "allowed",
                 "recipients", "custom_proxy", "reason",

@@ -69,14 +69,14 @@ POSTER_SPEC_KEYS: tuple[str, ...] = (
     "ref_line",
 )
 POSTER_KIND_META: dict[str, tuple[str, str]] = {
-    "hot": ("破底漏价", "#DC2626"),
-    "normal": ("常规好价", "#16A34A"),
+    "hot": ("囤货刚需", "#DC2626"),
+    "normal": ("日常好价", "#16A34A"),
     "price_drop": ("降价提醒", "#EA580C"),
     "spec_warning": ("规格不全", "#D97706"),
 }
 POSTER_LEGACY_BADGES: dict[str, tuple[str, ...]] = {
-    "hot": ("破底漏价", "🔥 破底漏价"),
-    "normal": ("常规好价", "🟢 常规好价"),
+    "hot": ("囤货刚需", "🔥 囤货刚需", "破底漏价", "🔥 破底漏价"),
+    "normal": ("日常好价", "🟢 日常好价", "常规好价", "🟢 常规好价"),
     "price_drop": ("降价提醒", "🟢 降价提醒"),
     "spec_warning": ("规格不全", "⚠️ 规格不全"),
 }

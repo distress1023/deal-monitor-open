@@ -189,7 +189,7 @@ class BroadcastCardSanitizationTests(unittest.TestCase):
         self.assertIn("破个人实买史低", private_caption)
         broadcast_caption = render_card_caption(snap, how_open=True, broadcast=True)
         visible = _plain(broadcast_caption)
-        self.assertIn("🟢 常规好价｜示例牌 猪肉水饺", visible)
+        self.assertIn("🟢 日常好价｜示例牌 猪肉水饺", visible)
         self.assertIn("怎么买", visible)
         self.assertNotIn("上次实买", visible)
         self.assertNotIn("个人实买", visible)

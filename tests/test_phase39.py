@@ -208,7 +208,7 @@ class FrozenMeatCalculationTests(unittest.TestCase):
                     deal=deal, history_low="", classification=cls,
                 )
                 self.assertIn(f"冷启动参考：低于品类常识好价线 ¥{baseline:.2f}/斤", card)
-                self.assertNotIn("破底漏价", card)
+                self.assertNotIn("囤货刚需", card)
                 self.assertNotIn("调理拼接肉", card)
 
     def test_frozen_ranges_and_grams_conversion(self):

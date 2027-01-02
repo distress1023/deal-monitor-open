@@ -672,7 +672,7 @@ class Phase21NotificationTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("创近90天新低", html_hot)
         self.assertIn("低于近期均价 25.2%", html_hot)
-        self.assertIn("破底漏价", html_hot)
+        self.assertIn("囤货刚需", html_hot)
         # cold-start card with explicit history_low is normal and never claims our 90d new low
         bench_cold = BenchmarkSnapshot(
             local_days=0, local_count=0, local_min_unit=None, local_avg_unit=None, cold_start=True,
@@ -686,7 +686,7 @@ class Phase21NotificationTests(TempDirMixin, unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("创近90天新低", html_cold)
         self.assertNotIn("低于近期均价", html_cold)
-        self.assertIn("常规好价", html_cold)
+        self.assertIn("日常好价", html_cold)
 
     def test_html_builders_clip_raw_before_escape_and_chunks_balance_tags(self) -> None:
         long_title = "<script>" + "超长标题&<>" * 600

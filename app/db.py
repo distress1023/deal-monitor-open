@@ -1861,6 +1861,27 @@ def _intersect_wecom_users(old_users: Any, new_users: Any) -> list[str]:
     return out
 
 
+def _intersect_wecom_parties(old_parties: Any, new_parties: Any) -> list[str]:
+    """Strict ASCII positive department-ID intersection; reject bare str/bytes."""
+    if isinstance(old_parties, (str, bytes)) or isinstance(new_parties, (str, bytes)):
+        return []
+    try:
+        old_list = list(old_parties or ())
+        new_list = list(new_parties or ())
+    except TypeError:
+        return []
+    from app.config import parse_wecom_to_parties
+
+    parsed_old, old_err = parse_wecom_to_parties(old_list)
+    if old_err or not parsed_old:
+        return []
+    parsed_new, new_err = parse_wecom_to_parties(new_list)
+    if new_err or not parsed_new:
+        return []
+    new_set = set(parsed_new)
+    return [p for p in parsed_old if p in new_set]
+
+
 def _sync_wecom_row_tx(
     conn: sqlite3.Connection,
     *,
@@ -1956,7 +1977,10 @@ def _sync_wecom_row_tx(
         intersection = _intersect_wecom_users(
             old_meta.get("to_users"), new_meta.get("to_users")
         )
-        if not intersection:
+        party_intersection = _intersect_wecom_parties(
+            old_meta.get("to_parties"), new_meta.get("to_parties")
+        )
+        if not intersection and not party_intersection:
             return _cancel_pending(active_id, "wecom_recipients_removed")
         try:
             from app.wecom import build_wecom_queue_markup, parse_wecom_queue_envelope
@@ -1966,6 +1990,10 @@ def _sync_wecom_row_tx(
                 return _cancel_pending(active_id, "wecom_invalid_payload")
             merged_meta = dict(new_meta)
             merged_meta["to_users"] = intersection
+            if party_intersection:
+                merged_meta["to_parties"] = party_intersection
+            else:
+                merged_meta.pop("to_parties", None)
             markup = build_wecom_queue_markup(
                 merged_meta, spec=envelope.get("spec"), decided=False
             )

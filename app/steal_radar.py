@@ -83,9 +83,9 @@ LIVENESS_CACHE_SECONDS = 15
 
 STEAL_DEAL_TYPES = frozenset({"brand_steal", "bug_price", "big_coupon"})
 STEAL_TYPE_LABELS = {
-    "brand_steal": "🚨 全品类大漏",
-    "bug_price": "⚠️ 疑似标错价",
-    "big_coupon": "🎟 大额优惠券",
+    "brand_steal": "🔥 囤货刚需",
+    "bug_price": "🔥 囤货刚需",
+    "big_coupon": "🔥 囤货刚需",
 }
 _TRACKING_QUERY_KEYS = frozenset({
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
@@ -798,7 +798,7 @@ def build_steal_tg_html(alert: dict[str, Any], candidate: dict[str, Any], *, sou
     """Public pure HTML steal alert (escaped fields, status disclaimer, no callbacks)."""
     _ = source_url
     deal_type = str(alert.get("deal_type") or "brand_steal")
-    badge = STEAL_TYPE_LABELS.get(deal_type, "🚨 全品类大漏")
+    badge = STEAL_TYPE_LABELS.get(deal_type, "🔥 囤货刚需")
     score = alert.get("score")
     has_score = isinstance(score, int) and not isinstance(score, bool)
     raw_brand = str(alert.get("brand") or "")
@@ -810,7 +810,11 @@ def build_steal_tg_html(alert: dict[str, Any], candidate: dict[str, Any], *, sou
     how = _escape_alert_field(strip_empty_buy_step_stubs(alert.get("how_to_buy") or ""), 180)
     source_label = html.escape(_source_label(candidate.get("source")), quote=True)
     published = _escape_alert_field(candidate.get("published_text"), 30)
-    title = f"【大漏】 {brand_item}".strip() if has_score else f"{badge}｜{cat} · {brand_item}".strip("｜ ·")
+    if has_score:
+        title = f"🔥 囤货刚需｜{brand_item}" if brand_item else "🔥 囤货刚需"
+    else:
+        tail = " · ".join(p for p in (cat, brand_item) if p)
+        title = f"{badge}｜{tail}" if tail else badge
     lines = [f"<b>{title}</b>", ""]
     if has_score:
         lines.append(f"▸ <b>好价评分</b>：{score} 分")
@@ -2076,6 +2080,7 @@ class StealRadarManager:
                         self.settings,
                         url=source_url,
                         to_users=ctx.get("to_users"),
+                        to_parties=ctx.get("to_parties"),
                         binding=ctx.get("binding"),
                         source_article_id=candidate.get("article_id"),
                     )
